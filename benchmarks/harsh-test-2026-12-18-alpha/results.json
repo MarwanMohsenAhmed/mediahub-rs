@@ -420,5 +420,657 @@
    "yt_n": 10,
    "overlap10": 4
   }
- ]
+ ],
+ "yt_dlp_arms": {
+  "nojs": {
+   "fixtures": [
+    {
+     "name": "first-video",
+     "id": "jNQXAC9IVRw",
+     "rc": 0,
+     "secs": 4.481,
+     "formats": 24,
+     "hls": 8,
+     "subs": 2,
+     "auto": 2,
+     "chapters": 3,
+     "err": ""
+    },
+    {
+     "name": "4k60",
+     "id": "aqz-KE-bpKQ",
+     "rc": 0,
+     "secs": 5.112,
+     "formats": 53,
+     "hls": 17,
+     "subs": 0,
+     "auto": 157,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "hdr",
+     "id": "LXb3EKWsInQ",
+     "rc": 0,
+     "secs": 4.664,
+     "formats": 69,
+     "hls": 25,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "8k",
+     "id": "1La4QzGeaaQ",
+     "rc": 0,
+     "secs": 4.764,
+     "formats": 69,
+     "hls": 25,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "multi-audio",
+     "id": "0e3GPea1Tyg",
+     "rc": 0,
+     "secs": 5.278,
+     "formats": 204,
+     "hls": 62,
+     "subs": 17,
+     "auto": 157,
+     "chapters": 7,
+     "err": ""
+    },
+    {
+     "name": "subs-chapters",
+     "id": "aircAruvnKk",
+     "rc": 0,
+     "secs": 4.643,
+     "formats": 98,
+     "hls": 31,
+     "subs": 30,
+     "auto": 162,
+     "chapters": 12,
+     "err": ""
+    },
+    {
+     "name": "long-asr",
+     "id": "rfscVS0vtbw",
+     "rc": 0,
+     "secs": 5.047,
+     "formats": 64,
+     "hls": 21,
+     "subs": 14,
+     "auto": 14,
+     "chapters": 35,
+     "err": ""
+    },
+    {
+     "name": "standard",
+     "id": "dQw4w9WgXcQ",
+     "rc": 0,
+     "secs": 4.615,
+     "formats": 48,
+     "hls": 17,
+     "subs": 5,
+     "auto": 160,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "live",
+     "id": "jfKfPfyJRdk",
+     "rc": 1,
+     "secs": 3.845,
+     "formats": 0,
+     "hls": 0,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": "ERROR: [youtube] jfKfPfyJRdk: This live stream recording is not available."
+    },
+    {
+     "name": "short",
+     "id": "KUwRvvyc-n0",
+     "rc": 0,
+     "secs": 5.312,
+     "formats": 17,
+     "hls": 8,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "kids",
+     "id": "XqZsoesa55w",
+     "rc": 0,
+     "secs": 5.818,
+     "formats": 20,
+     "hls": 8,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "age",
+     "id": "Emn143O0H1Y",
+     "rc": 1,
+     "secs": 6.968,
+     "formats": 0,
+     "hls": 0,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": "ERROR: [youtube] Emn143O0H1Y: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authe"
+    },
+    {
+     "name": "fake",
+     "id": "00000000000",
+     "rc": 1,
+     "secs": 3.155,
+     "formats": 0,
+     "hls": 0,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": "ERROR: [youtube] 00000000000: This video is unavailable"
+    }
+   ],
+   "search": [
+    {
+     "q": "الوايلي",
+     "rc": 0,
+     "n": 10,
+     "secs": 3.489
+    },
+    {
+     "q": "el waili",
+     "rc": 0,
+     "n": 10,
+     "secs": 3.479
+    },
+    {
+     "q": "wegz dorak gai",
+     "rc": 0,
+     "n": 10,
+     "secs": 3.492
+    },
+    {
+     "q": "rick astley never gonna",
+     "rc": 0,
+     "n": 10,
+     "secs": 3.906
+    },
+    {
+     "q": "rick astly nevre gona",
+     "rc": 0,
+     "n": 10,
+     "secs": 4.173
+    }
+   ],
+   "hostile": [
+    {
+     "input": "",
+     "rc": 1,
+     "secs": 2.064,
+     "panic": false,
+     "err": "ERROR: [generic] '' is not a valid URL"
+    },
+    {
+     "input": "not a url",
+     "rc": 1,
+     "secs": 1.905,
+     "panic": false,
+     "err": "ERROR: [generic] 'not a url' is not a valid URL"
+    },
+    {
+     "input": "https://",
+     "rc": 1,
+     "secs": 1.955,
+     "panic": false,
+     "err": "ERROR: [generic] https:: Unable to download webpage: <urlopen error no host given> (caused by TransportError('<urlopen error no host given>'))"
+    },
+    {
+     "input": "https://www.youtube.com/watch?v=",
+     "rc": 0,
+     "secs": 5.354,
+     "panic": false,
+     "err": ""
+    },
+    {
+     "input": "https://www.youtube.com/watch?v=!!!",
+     "rc": 1,
+     "secs": 7.267,
+     "panic": false,
+     "err": "ERROR: Unsupported URL: https://www.youtube.com/watch?v=!!!"
+    },
+    {
+     "input": "ftp://example.com/x",
+     "rc": 1,
+     "secs": 1.988,
+     "panic": false,
+     "err": "ERROR: [generic] x: Unable to download webpage: Remote end closed connection without response (caused by TransportError('Remote end closed connection without re"
+    },
+    {
+     "input": "https://example.com/video",
+     "rc": 1,
+     "secs": 3.005,
+     "panic": false,
+     "err": "ERROR: [generic] video: Unable to download webpage: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)"
+    },
+    {
+     "input": "youtube.com/watch?v=dQw4w9WgXcQ",
+     "rc": 0,
+     "secs": 5.749,
+     "panic": false,
+     "err": ""
+    },
+    {
+     "input": "dQw4w9WgXcQ",
+     "rc": 0,
+     "secs": 4.081,
+     "panic": false,
+     "err": ""
+    },
+    {
+     "input": "https://www.youtube.com/watch?v=../../etc/passwd",
+     "rc": 1,
+     "secs": 6.761,
+     "panic": false,
+     "err": "ERROR: Unsupported URL: https://www.youtube.com/watch?v=../../etc/passwd"
+    }
+   ],
+   "cold": {
+    "p50": 0.96,
+    "min": 0.928
+   },
+   "offline": {
+    "rc": 1,
+    "secs": 1.559
+   },
+   "concurrency3": {
+    "ok": 3,
+    "wall_secs": 7.07
+   },
+   "soak6": {
+    "ok": 6,
+    "secs": [
+     3.662,
+     3.714,
+     3.78,
+     3.482,
+     3.796,
+     3.674
+    ]
+   },
+   "download_360_subs": {
+    "rc": 0,
+    "secs": 11.172,
+    "files": {
+     "dQw4w9WgXcQ.mkv": 9101400,
+     "dQw4w9WgXcQ.en.vtt": 4263
+    },
+    "err": ""
+   },
+   "resume_360": {
+    "killed": true,
+    "part_bytes_at_kill": 4193280,
+    "rerun_rc": 0,
+    "rerun_secs": 9.061,
+    "files": {
+     "dQw4w9WgXcQ.mkv": 9101400
+    }
+   }
+  },
+  "deno": {
+   "fixtures": [
+    {
+     "name": "first-video",
+     "id": "jNQXAC9IVRw",
+     "rc": 0,
+     "secs": 9.629,
+     "formats": 25,
+     "hls": 8,
+     "subs": 2,
+     "auto": 2,
+     "chapters": 3,
+     "err": ""
+    },
+    {
+     "name": "4k60",
+     "id": "aqz-KE-bpKQ",
+     "rc": 0,
+     "secs": 9.11,
+     "formats": 61,
+     "hls": 17,
+     "subs": 0,
+     "auto": 157,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "hdr",
+     "id": "LXb3EKWsInQ",
+     "rc": 0,
+     "secs": 9.299,
+     "formats": 72,
+     "hls": 25,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "8k",
+     "id": "1La4QzGeaaQ",
+     "rc": 0,
+     "secs": 8.334,
+     "formats": 72,
+     "hls": 25,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "multi-audio",
+     "id": "0e3GPea1Tyg",
+     "rc": 0,
+     "secs": 10.268,
+     "formats": 209,
+     "hls": 62,
+     "subs": 17,
+     "auto": 157,
+     "chapters": 7,
+     "err": ""
+    },
+    {
+     "name": "subs-chapters",
+     "id": "aircAruvnKk",
+     "rc": 0,
+     "secs": 9.235,
+     "formats": 105,
+     "hls": 31,
+     "subs": 30,
+     "auto": 162,
+     "chapters": 12,
+     "err": ""
+    },
+    {
+     "name": "long-asr",
+     "id": "rfscVS0vtbw",
+     "rc": 0,
+     "secs": 9.752,
+     "formats": 69,
+     "hls": 21,
+     "subs": 14,
+     "auto": 14,
+     "chapters": 35,
+     "err": ""
+    },
+    {
+     "name": "standard",
+     "id": "dQw4w9WgXcQ",
+     "rc": 0,
+     "secs": 9.28,
+     "formats": 49,
+     "hls": 17,
+     "subs": 5,
+     "auto": 160,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "live",
+     "id": "jfKfPfyJRdk",
+     "rc": 1,
+     "secs": 4.652,
+     "formats": 0,
+     "hls": 0,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": "ERROR: [youtube] jfKfPfyJRdk: This live stream recording is not available."
+    },
+    {
+     "name": "short",
+     "id": "KUwRvvyc-n0",
+     "rc": 0,
+     "secs": 10.723,
+     "formats": 43,
+     "hls": 14,
+     "subs": 0,
+     "auto": 157,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "kids",
+     "id": "XqZsoesa55w",
+     "rc": 0,
+     "secs": 12.193,
+     "formats": 42,
+     "hls": 14,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": ""
+    },
+    {
+     "name": "age",
+     "id": "Emn143O0H1Y",
+     "rc": 1,
+     "secs": 7.636,
+     "formats": 0,
+     "hls": 0,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": "ERROR: [youtube] Emn143O0H1Y: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authe"
+    },
+    {
+     "name": "fake",
+     "id": "00000000000",
+     "rc": 1,
+     "secs": 3.817,
+     "formats": 0,
+     "hls": 0,
+     "subs": 0,
+     "auto": 0,
+     "chapters": 0,
+     "err": "ERROR: [youtube] 00000000000: This video is unavailable"
+    }
+   ],
+   "search": [
+    {
+     "q": "الوايلي",
+     "rc": 0,
+     "n": 10,
+     "secs": 3.581
+    },
+    {
+     "q": "el waili",
+     "rc": 0,
+     "n": 10,
+     "secs": 3.82
+    },
+    {
+     "q": "wegz dorak gai",
+     "rc": 0,
+     "n": 10,
+     "secs": 3.361
+    },
+    {
+     "q": "rick astley never gonna",
+     "rc": 0,
+     "n": 10,
+     "secs": 3.825
+    },
+    {
+     "q": "rick astly nevre gona",
+     "rc": 0,
+     "n": 10,
+     "secs": 3.473
+    }
+   ],
+   "hostile": [
+    {
+     "input": "",
+     "rc": 1,
+     "secs": 1.953,
+     "panic": false,
+     "err": "ERROR: [generic] '' is not a valid URL"
+    },
+    {
+     "input": "not a url",
+     "rc": 1,
+     "secs": 1.967,
+     "panic": false,
+     "err": "ERROR: [generic] 'not a url' is not a valid URL"
+    },
+    {
+     "input": "https://",
+     "rc": 1,
+     "secs": 1.964,
+     "panic": false,
+     "err": "ERROR: [generic] https:: Unable to download webpage: <urlopen error no host given> (caused by TransportError('<urlopen error no host given>'))"
+    },
+    {
+     "input": "https://www.youtube.com/watch?v=",
+     "rc": 0,
+     "secs": 5.381,
+     "panic": false,
+     "err": ""
+    },
+    {
+     "input": "https://www.youtube.com/watch?v=!!!",
+     "rc": 1,
+     "secs": 7.085,
+     "panic": false,
+     "err": "ERROR: Unsupported URL: https://www.youtube.com/watch?v=!!!"
+    },
+    {
+     "input": "ftp://example.com/x",
+     "rc": 1,
+     "secs": 2.008,
+     "panic": false,
+     "err": "ERROR: [generic] x: Unable to download webpage: Remote end closed connection without response (caused by TransportError('Remote end closed connection without re"
+    },
+    {
+     "input": "https://example.com/video",
+     "rc": 1,
+     "secs": 3.06,
+     "panic": false,
+     "err": "ERROR: [generic] video: Unable to download webpage: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)"
+    },
+    {
+     "input": "youtube.com/watch?v=dQw4w9WgXcQ",
+     "rc": 0,
+     "secs": 9.437,
+     "panic": false,
+     "err": ""
+    },
+    {
+     "input": "dQw4w9WgXcQ",
+     "rc": 0,
+     "secs": 9.523,
+     "panic": false,
+     "err": ""
+    },
+    {
+     "input": "https://www.youtube.com/watch?v=../../etc/passwd",
+     "rc": 1,
+     "secs": 7.299,
+     "panic": false,
+     "err": "ERROR: Unsupported URL: https://www.youtube.com/watch?v=../../etc/passwd"
+    }
+   ],
+   "cold": {
+    "p50": 0.936,
+    "min": 0.923
+   },
+   "offline": {
+    "rc": 1,
+    "secs": 1.629
+   },
+   "concurrency3": {
+    "ok": 3,
+    "wall_secs": 18.19
+   },
+   "soak6": {
+    "ok": 6,
+    "secs": [
+     3.924,
+     3.633,
+     3.472,
+     3.416,
+     3.332,
+     3.549
+    ]
+   },
+   "download_360_subs": {
+    "rc": 0,
+    "secs": 16.412,
+    "files": {
+     "dQw4w9WgXcQ.mkv": 9101400,
+     "dQw4w9WgXcQ.en.vtt": 4263
+    },
+    "err": ""
+   },
+   "resume_360": {
+    "killed": true,
+    "part_bytes_at_kill": 4193280,
+    "rerun_rc": 0,
+    "rerun_secs": 20.482,
+    "files": {
+     "dQw4w9WgXcQ.mkv": 9101400
+    }
+   }
+  }
+ },
+ "yt_dlp_meta": {
+  "yt_version": "2026.11.23",
+  "deno": "2.9.9",
+  "note": "existing alpha yt fixtures/search/cold were no-JS; this run completes both arms"
+ },
+ "yt_dlp_scores_alpha_rubric": {
+  "mh": {
+   "core22": 19,
+   "subs12": 7,
+   "download16": 15,
+   "hls10": 8,
+   "search10": 8,
+   "perf12": 10,
+   "concurrency10": 9,
+   "crossplatform8": 6,
+   "total": 82
+  },
+  "yt_nojs": {
+   "core22": 21,
+   "subs12": 12,
+   "download16": 15,
+   "hls10": 8,
+   "search10": 9,
+   "perf12": 5,
+   "concurrency10": 8,
+   "crossplatform8": 8,
+   "total": 86
+  },
+  "yt_deno": {
+   "core22": 21,
+   "subs12": 12,
+   "download16": 15,
+   "hls10": 8,
+   "search10": 9,
+   "perf12": 4,
+   "concurrency10": 7,
+   "crossplatform8": 7,
+   "total": 83
+  }
+ }
 }

@@ -37,3 +37,52 @@ Per-process RSS not measured (`/usr/bin/time` absent in sandbox) — skipped.
 - `jfKfPfyJRdk` lofi live has ended; both engines fail it identically.
 - Harness results-overwrite bug lost fixtures/search rows mid-run;
   reconstructed verbatim from harness stdout, harness now persists.
+
+## yt-dlp scored on the same alpha rubric (added 2026-12-18)
+
+yt-dlp 2026.11.23, two arms run on the same fixtures with 2 s pacing:
+no-JS (`--no-js-runtimes`) and +Deno 2.9.9 (`--js-runtimes deno:<path>`).
+Raw per-arm data merged into `results.json` under `yt_dlp_arms`.
+
+| Category | Max | mh | yt-dlp no-JS | yt-dlp +Deno |
+|---|---:|---:|---:|---:|
+| Core extraction | 22 | 19 | 21 | 21 |
+| Subtitles & chapters | 12 | 7 | 12 | 12 |
+| Download & resume | 16 | 15 | 15 | 15 |
+| HLS | 10 | 8 | 8 | 8 |
+| Search | 10 | 8 | 9 | 9 |
+| Performance | 12 | 10 | 5 | 4 |
+| Concurrency/Soak/Hostile | 10 | 9 | 8 | 7 |
+| Cross-platform | 8 | 6 | 8 | 7 |
+| **Total** | **100** | **82** | **86** | **83** |
+
+Evidence / scoring notes (honest deductions):
+- Core: both yt arms 10/10 playable fixtures, age/fake correctly rejected,
+  live fixture failed identically (stream ended) — same -1 as mh. Deno adds
+  formats (short 43 vs 17, kids 42 vs 20, 4K60 61 vs 53) but no extra
+  fixture passes, so no extra point.
+- Subtitles/chapters: yt is the oracle — manual parity plus ~157–162
+  auto-translated caption languages and full chapters (35/35 long course,
+  7/7 multi-audio) where mh scores 7.
+- Download: 360p+subs valid MKV 9,101,400 B + 4,263 B en.vtt both arms
+  (11.2 s no-JS, 16.4 s Deno); kill/resume at 360p proven both arms
+  (4,193,280 B part → exact same final bytes). -1: resume tested at 360p,
+  not 1080p, and no adversarial-mock evidence in this run.
+- HLS: 222 (no-JS) / 234 (Deno) HLS formats across fixtures; live HLS
+  recording untested (fixture ended) — same deduction as mh.
+- Search: 5/5 queries × 10 results both arms; yt is the overlap oracle but
+  slower (3.4–4.2 s vs mh 1.3–1.7 s), hence 9 not 10.
+- Performance: cold start p50 960/936 ms vs mh 3.5 ms; info p50 4.91 s
+  (no-JS) / 9.46 s (Deno) vs mh ~1.5 s; zipapp 3.07 MB is smaller than mh
+  5.2 MB but excludes the Python (and Deno) runtime.
+- Concurrency/hostile: concurrency-3 ok both arms (7.1 s / 18.2 s wall vs
+  mh 2.26 s), soak 6/6; hostile inputs never panic and bare-ID/schemeless
+  URLs are accepted (usability plus mh lacks), but rejections take 2–7 s
+  vs mh ≤10 ms; offline typed fail 1.56/1.63 s vs mh 0.21 s.
+- Cross-platform: yt-dlp is mature on Windows/Linux/macOS/Termux (8);
+  Deno arm needs the extra runtime installed (7). mh: CI artifacts on
+  3 OSes, Termux documented-not-tested, macOS unsigned (6).
+
+Verdict: on the alpha rubric yt-dlp no-JS (86) and +Deno (83) still lead
+mh (82), entirely on subtitles/chapters completeness and cross-platform
+maturity; mh leads decisively on performance and hostile-input latency.
