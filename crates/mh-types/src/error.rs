@@ -1,0 +1,85 @@
+//! Strongly typed errors shared across plugins, networking, caching, and core rou
+use thiserror::Error;
+/// Convenience result alias used across all MediaHub library crates.
+pub type PluginResult<T> = Result<T, PluginError>;
+/// Exhaustive, structured error type for extraction, networking, and plugin execu
+#[derive(Debug, Error)]
+pub enum PluginError {
+    /// The input URL could not be parsed or is missing required identifiers.
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+
+    /// No registered plugin handles the host in the given URL.
+    #[error("unsupported domain: {0}")]
+    UnsupportedDomain(String),
+    /// An HTTP or transport-level failure occurred.
+    #[error("network error (status {status:?}): {message}")]
+    Network {
+        message: String,
+        status: Option<u16>,
+        retryable: bool,
+    },
+    /// The upstream site rejected requests due to rate limiting (e.g. HTTP 429).
+    #[error("rate limited by upstream (retry after {retry_after_secs:?}s)")]
+    RateLimited { retry_after_secs: Option<u64> },
+    /// Failed to parse an upstream payload or extract an expected field.
+    #[error("parse error in {context}: {message}")]
+    Parse { context: String, message: String },
+    /// The requested video, channel, playlist, or resource does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// Content is blocked in the caller's region.
+    #[error("geo-restricted: {0}")]
+    GeoRestricted(String),
+    /// Content requires an authenticated session or cookies.
+    #[error("authentication required: {0}")]
+    AuthRequired(String),
+    /// Content is age-gated and requires verification or signed-in cookies.
+    #[error("age-restricted: {0}")]
+    AgeRestricted(String),
+    /// A live stream has not started yet or has already ended without a VOD.
+    #[error("live stream offline: {0}")]
+    LiveStreamOffline(String),
+    /// Upstream marked the media item as unplayable or removed.
+    #[error("media unavailable: {reason}")]
+    Unavailable { reason: String },
+    /// The stream URL is obfuscated via signature cipher (intentionally unsupport
+    #[error("decipher required for client '{client}': {detail}")]
+    DecipherRequired { client: String, detail: String },
+    /// Upstream requires a Proof-of-Origin (PO) token (intentionally unsupported
+    #[error("PO token required for client '{client}': {detail}")]
+    PoTokenRequired { client: String, detail: String },
+    /// Upstream only returned SABR streaming endpoints (intentionally unsupported
+    #[error("SABR streaming required for client '{client}': {detail}")]
+    SabrRequired { client: String, detail: String },
+    /// Every client profile in a fallback matrix failed to extract playable forma
+    #[error("all client profiles failed: {0:?}")]
+    AllClientsFailed(Vec<String>),
+    /// Cache read/write failure.
+    #[error("cache error: {0}")]
+    Cache(String),
+    /// Filesystem or OS I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Catch-all for unexpected plugin or runtime errors.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl PluginError {
+    /// Returns `true` if a caller (such as a client-matrix fallback loop) should
+    /// an alternative client profile instead of aborting immediately.
+    pub fn should_try_next_client(&self) -> bool {
+        matches!(
+            self,
+            Self::DecipherRequired { .. }
+                | Self::PoTokenRequired { .. }
+                | Self::SabrRequired { .. }
+                | Self::AuthRequired(_)
+                | Self::AgeRestricted(_)
+                | Self::Unavailable { .. }
+                | Self::Network { .. }
+                | Self::RateLimited { .. }
+        )
+    }
+}

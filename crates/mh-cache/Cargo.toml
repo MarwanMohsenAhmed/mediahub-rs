@@ -1,0 +1,17 @@
+[package]
+name = "mh-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mh-types.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

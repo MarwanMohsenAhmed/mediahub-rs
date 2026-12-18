@@ -1,0 +1,128 @@
+//! Core `SitePlugin` and `HostServices` traits defining the plugin boundary.
+use crate::error::{PluginError, PluginResult};
+use crate::manifest::PluginManifest;
+use crate::media::{ExtractResult, FeedPage};
+use async_trait::async_trait;
+use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
+/// Supported HTTP methods for plugin requests via [`HostServices`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Head,
+}
+/// Transport-agnostic HTTP request issued by a plugin to [`HostServices`].
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Option<Vec<u8>>,
+    pub timeout_secs: Option<u64>,
+}
+impl HttpRequest {
+    /// Creates a `GET` request with default headers and no body.
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            method: HttpMethod::Get,
+            url: url.into(),
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_secs: None,
+        }
+    }
+    /// Creates a `POST` request with a JSON payload and `Content-Type: applicatio
+    pub fn post_json(url: impl Into<String>, json_body: &serde_json::Value) -> PluginResult<Self> {
+        let bytes = serde_json::to_vec(json_body).map_err(|err| PluginError::Parse {
+            context: "serialize request JSON".to_string(),
+            message: err.to_string(),
+        })?;
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        Ok(Self {
+            method: HttpMethod::Post,
+            url: url.into(),
+            headers,
+            body: Some(bytes),
+            timeout_secs: None,
+        })
+    }
+    /// Inserts or replaces an HTTP header on this request.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+    /// Overrides the per-request timeout in seconds.
+    pub fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout_secs = Some(secs);
+        self
+    }
+}
+
+/// Transport-agnostic HTTP response returned by [`HostServices::http`].
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+    pub final_url: String,
+}
+
+impl HttpResponse {
+    /// Decodes the response body as UTF-8 text.
+    pub fn text(&self) -> PluginResult<String> {
+        String::from_utf8(self.body.clone()).map_err(|err| PluginError::Parse {
+            context: format!("UTF-8 decode from {}", self.final_url),
+            message: err.to_string(),
+        })
+    }
+    /// Deserializes the response body as JSON.
+    pub fn json<T: DeserializeOwned>(&self) -> PluginResult<T> {
+        serde_json::from_slice(&self.body).map_err(|err| PluginError::Parse {
+            context: format!("JSON decode from {}", self.final_url),
+            message: err.to_string(),
+        })
+    }
+}
+
+/// Capabilities injected by the host runtime into every plugin call.
+///
+/// Plugins never construct raw `reqwest::Client` instances or touch the filesyste
+/// directly; instead they call `HostServices` so cookies, retries, proxies, and
+/// disk caching are managed uniformly.
+#[async_trait]
+pub trait HostServices: Send + Sync {
+    /// Executes an HTTP request with host-configured TLS, cookies, and retry poli
+    async fn http(&self, req: HttpRequest) -> PluginResult<HttpResponse>;
+    /// Looks up a cached binary value by key, returning `None` on miss or expiry
+    async fn cache_get(&self, key: &str) -> PluginResult<Option<Vec<u8>>>;
+    /// Stores a binary value in the host cache with a time-to-live in seconds.
+    async fn cache_set(&self, key: &str, value: &[u8], ttl_secs: u64) -> PluginResult<()>;
+}
+
+/// Trait implemented by every site extractor plugin in MediaHub.
+#[async_trait]
+pub trait SitePlugin: Send + Sync {
+    /// Returns static manifest metadata and capability flags for this plugin.
+    fn manifest(&self) -> &PluginManifest;
+    /// Fast synchronous check for whether this plugin can handle a given URL.
+    fn can_handle(&self, url: &str) -> bool;
+    /// Extracts metadata and playable/downloadable formats for a media URL.
+    async fn extract(&self, url: &str, host: &dyn HostServices) -> PluginResult<ExtractResult>;
+
+    /// Searches the site and returns a page of [`MediaCard`] entries.
+    async fn search(
+        &self,
+        query: &str,
+        continuation: Option<&str>,
+        host: &dyn HostServices,
+    ) -> PluginResult<FeedPage>;
+    /// Browses a channel, playlist, or feed URL/identifier with optional paginati
+    async fn browse(
+        &self,
+        url_or_id: &str,
+        continuation: Option<&str>,
+        host: &dyn HostServices,
+    ) -> PluginResult<FeedPage>;
+}

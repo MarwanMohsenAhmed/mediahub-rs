@@ -1,0 +1,15 @@
+//! Shared domain types, traits, manifests, and typed errors for MediaHub.
+//!
+//! All plugins and core crates depend on `mh-types` so that extractors remain
+//! decoupled from HTTP transport, caching, downloading, and UI frontends.
+pub mod error;
+pub mod manifest;
+pub mod media;
+pub mod plugin;
+pub use error::{PluginError, PluginResult};
+pub use manifest::{AppKind, Capabilities, LauncherAppManifest, PluginManifest};
+pub use media::{
+    ExtractResult, FeedPage, FormatProvenance, MediaCard, MediaCardKind, MediaFormat, MediaItem,
+    Thumbnail,
+};
+pub use plugin::{HostServices, HttpMethod, HttpRequest, HttpResponse, SitePlugin};

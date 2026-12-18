@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.pdb
+*.part
+*.part.*
+.mediahub-cache/
+test-downloads/
+manifests/
+.env
+.DS_Store
+Thumbs.db

@@ -1,0 +1,186 @@
+//! Netscape `cookies.txt` parser and lightweight domain/path/expiry matcher.
+use mh_types::{PluginError, PluginResult};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
+/// A single cookie parsed from a Netscape-format cookie file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookieEntry {
+    /// Cookie domain (normalized lowercase, without leading dot).
+    pub domain: String,
+    /// Whether subdomains of `domain` should also receive this cookie.
+    pub include_subdomains: bool,
+    /// URL path prefix (e.g. `"/"`).
+    pub path: String,
+    /// Only transmit over HTTPS when `true`.
+    pub secure: bool,
+    /// Unix expiration timestamp in seconds (`0` indicates a session cookie).
+    pub expires: u64,
+    pub name: String,
+    pub value: String,
+}
+/// Read-only cookie store loaded from a Netscape `cookies.txt` file.
+#[derive(Debug, Clone, Default)]
+pub struct CookieJar {
+    entries: Vec<CookieEntry>,
+}
+impl CookieJar {
+    /// Creates an empty cookie jar.
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Loads cookies from a Netscape `cookies.txt` file on disk.
+    pub fn from_netscape_file(path: &Path) -> PluginResult<Self> {
+        let content = std::fs::read_to_string(path).map_err(|err| {
+            PluginError::Other(format!(
+                "failed to read cookie file {}: {err}",
+                path.display()
+            ))
+        })?;
+        Ok(Self::from_netscape_str(&content))
+    }
+    /// Parses cookies from Netscape `cookies.txt` text content.
+    ///
+    /// Supports `#HttpOnly_` prefixed lines emitted by browser export extensions
+    pub fn from_netscape_str(content: &str) -> Self {
+        let mut entries = Vec::new();
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let line = if let Some(stripped) = trimmed.strip_prefix("#HttpOnly_") {
+                stripped
+            } else if trimmed.starts_with('#') {
+                continue;
+            } else {
+                trimmed
+            };
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() < 7 {
+                continue;
+            }
+            let raw_domain = fields[0].trim();
+            let include_subdomains =
+                fields[1].eq_ignore_ascii_case("TRUE") || raw_domain.starts_with('.');
+            let domain = raw_domain.trim_start_matches('.').to_ascii_lowercase();
+            let path = fields[2].trim().to_string();
+
+            let secure = fields[3].eq_ignore_ascii_case("TRUE");
+            let expires = fields[4].trim().parse::<u64>().unwrap_or(0);
+            let name = fields[5].trim().to_string();
+            let value = fields[6].trim().to_string();
+            if domain.is_empty() || name.is_empty() {
+                continue;
+            }
+            entries.push(CookieEntry {
+                domain,
+                include_subdomains,
+                path,
+                secure,
+                expires,
+                name,
+                value,
+            });
+        }
+        Self { entries }
+    }
+
+    /// Returns the number of loaded cookie entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    /// Returns `true` if no cookies are loaded.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    /// Builds a `Cookie` HTTP header value for `url`, or `None` if no cookies mat
+    pub fn header_for_url(&self, url: &Url) -> Option<String> {
+        self.header_for_url_at(url, current_unix_secs())
+    }
+    fn header_for_url_at(&self, url: &Url, now_secs: u64) -> Option<String> {
+        let host = url.host_str()?.to_ascii_lowercase();
+        let req_path = url.path();
+        let is_https = url.scheme().eq_ignore_ascii_case("https");
+        let mut pairs = Vec::new();
+        for cookie in &self.entries {
+            if cookie.expires != 0 && cookie.expires <= now_secs {
+                continue;
+            }
+            if cookie.secure && !is_https {
+                continue;
+            }
+            if !domain_matches(&host, &cookie.domain, cookie.include_subdomains) {
+                continue;
+            }
+            if !path_matches(req_path, &cookie.path) {
+                continue;
+            }
+            pairs.push(format!("{}={}", cookie.name, cookie.value));
+        }
+        if pairs.is_empty() {
+            None
+        } else {
+            Some(pairs.join("; "))
+        }
+    }
+}
+
+fn domain_matches(host: &str, cookie_domain: &str, include_subdomains: bool) -> bool {
+    if host == cookie_domain {
+        return true;
+    }
+    if include_subdomains && host.ends_with(cookie_domain) {
+        let prefix_len = host.len().saturating_sub(cookie_domain.len());
+        return host.as_bytes().get(prefix_len.saturating_sub(1)) == Some(&b'.');
+    }
+    false
+}
+fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() || cookie_path == "/" {
+        return true;
+    }
+    req_path == cookie_path
+        || (req_path.starts_with(cookie_path)
+            && (cookie_path.ends_with('/')
+                || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
+}
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_netscape_and_matches_urls() -> Result<(), Box<dyn std::error::Error>> {
+        let sample = "\
+# Netscape HTTP Cookie File
+.youtube.com\tTRUE\t/\tTRUE\t4102444800\tCONSENT\tYES+1
+#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc123
+.youtube.com\tTRUE\t/\tTRUE\t1000\tEXPIRED\tdead
+example.com\tFALSE\t/api\tFALSE\t0\tSID\txyz
+";
+        let jar = CookieJar::from_netscape_str(sample);
+        assert_eq!(jar.len(), 4);
+        let yt_https = Url::parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ")?;
+        let header = jar.header_for_url_at(&yt_https, 1_700_000_000);
+        assert_eq!(header.as_deref(), Some("CONSENT=YES+1; SAPISID=abc123"));
+        let yt_http = Url::parse("http://www.youtube.com/watch?v=dQw4w9WgXcQ")?;
+        assert_eq!(jar.header_for_url_at(&yt_http, 1_700_000_000), None);
+        let ex_api = Url::parse("http://example.com/api/v1")?;
+        assert_eq!(
+            jar.header_for_url_at(&ex_api, 1_700_000_000).as_deref(),
+            Some("SID=xyz")
+        );
+        let ex_other = Url::parse("http://example.com/other")?;
+        assert_eq!(jar.header_for_url_at(&ex_other, 1_700_000_000), None);
+        Ok(())
+    }
+}

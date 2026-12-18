@@ -1,0 +1,93 @@
+//! Plugin registry and high-level dispatcher coordinating plugins and host servic
+use crate::router::DomainRouter;
+use mh_types::{
+    ExtractResult, FeedPage, HostServices, PluginError, PluginManifest, PluginResult, SitePlugin,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tracing::debug;
+/// Stores registered plugins by ID and indexes their domains in a [`DomainRouter`
+#[derive(Default)]
+pub struct PluginRegistry {
+    by_id: HashMap<String, Arc<dyn SitePlugin>>,
+    order: Vec<String>,
+    router: DomainRouter,
+}
+impl PluginRegistry {
+    /// Creates an empty plugin registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Registers a plugin, indexing both its ID and all declared domains.
+    pub fn register(&mut self, plugin: Arc<dyn SitePlugin>) {
+        let id = plugin.manifest().id.clone();
+        if !self.by_id.contains_key(&id) {
+            self.order.push(id.clone());
+        }
+        self.router.register(Arc::clone(&plugin));
+        self.by_id.insert(id, plugin);
+    }
+    /// Looks up a plugin by its manifest ID (e.g. `"youtube"`).
+    pub fn get(&self, plugin_id: &str) -> Option<Arc<dyn SitePlugin>> {
+        self.by_id.get(plugin_id).cloned()
+    }
+
+    /// Resolves a URL to its handling plugin via the O(1) domain router.
+    pub fn resolve_url(&self, url: &str) -> PluginResult<Arc<dyn SitePlugin>> {
+        self.router.resolve(url)
+    }
+    /// Lists manifests of all registered plugins in registration order.
+    pub fn list_manifests(&self) -> Vec<&PluginManifest> {
+        self.order
+            .iter()
+            .filter_map(|id| self.by_id.get(id).map(|p| p.manifest()))
+            .collect()
+    }
+}
+
+/// Top-level facade combining a [`PluginRegistry`] with [`HostServices`].
+pub struct Dispatcher {
+    registry: PluginRegistry,
+    host: Arc<dyn HostServices>,
+}
+impl Dispatcher {
+    /// Creates a new `Dispatcher`.
+    pub fn new(registry: PluginRegistry, host: Arc<dyn HostServices>) -> Self {
+        Self { registry, host }
+    }
+    /// Accesses the underlying plugin registry.
+    pub fn registry(&self) -> &PluginRegistry {
+        &self.registry
+    }
+    /// Extracts metadata and formats for `url` using the matching plugin.
+    pub async fn extract(&self, url: &str) -> PluginResult<ExtractResult> {
+        let plugin = self.registry.resolve_url(url)?;
+        debug!(plugin_id = %plugin.manifest().id, url, "dispatching extract");
+        plugin.extract(url, self.host.as_ref()).await
+    }
+    /// Searches a specific plugin by ID (e.g. `"youtube"`).
+    pub async fn search(
+        &self,
+        plugin_id: &str,
+        query: &str,
+        continuation: Option<&str>,
+    ) -> PluginResult<FeedPage> {
+        let plugin = self
+            .registry
+            .get(plugin_id)
+            .ok_or_else(|| PluginError::NotFound(format!("plugin '{plugin_id}' not found")))?;
+        if !plugin.manifest().capabilities.search {
+            return Err(PluginError::Other(format!(
+                "plugin '{plugin_id}' does not support search"
+            )));
+        }
+        debug!(plugin_id, query, "dispatching search");
+        plugin.search(query, continuation, self.host.as_ref()).await
+    }
+    /// Browses a channel or playlist URL using the matching plugin.
+    pub async fn browse(&self, url: &str, continuation: Option<&str>) -> PluginResult<FeedPage> {
+        let plugin = self.registry.resolve_url(url)?;
+        debug!(plugin_id = %plugin.manifest().id, url, "dispatching browse");
+        plugin.browse(url, continuation, self.host.as_ref()).await
+    }
+}

@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mh-types",
+    "crates/mh-net",
+    "crates/mh-cache",
+    "crates/mh-core",
+    "crates/mh-dl",
+    "plugins/mh-plugin-youtube",
+    "apps/mh-cli",
+    "apps/mh-launcher",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Marwan Mohsen"]
+repository = "https://github.com/MarwanMohsenAhmed/mediahub-rs"
+rust-version = "1.75"
+
+[workspace.dependencies]
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream", "cookies"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+mh-types = { path = "crates/mh-types" }
+mh-net = { path = "crates/mh-net" }
+mh-cache = { path = "crates/mh-cache" }
+mh-core = { path = "crates/mh-core" }
+mh-dl = { path = "crates/mh-dl" }
+mh-plugin-youtube = { path = "plugins/mh-plugin-youtube" }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
