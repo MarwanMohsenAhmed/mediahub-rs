@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Async-Tokio-000000?style=for-the-badge&amp;logo=tokio&amp;logoColor=white" alt="Tokio" />
   <img src="https://img.shields.io/badge/TLS-Rustls%20(No%20OpenSSL)-22c55e?style=for-the-badge&amp;logo=letsencrypt&amp;logoColor=white" alt="Rustls" />
-  <img src="https://img.shields.io/badge/Tests-73%2F73%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="73/73 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-81%2F81%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="81/81 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="MIT License" />
 </p>
 
@@ -52,7 +52,7 @@
 
 | Cold Start (`p50`) | Info Latency (`p50`) | Release Binary | Alpha.3 Gauntlet Score | Test Suite |
 | :---: | :---: | :---: | :---: | :---: |
-| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`82 / 100`** | **`73 / 73`** |
+| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`82 / 100`** | **`81 / 81`** |
 | `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` | vs `yt-dlp` no-JS 78 | passing · zero hard fails |
 
 </div>
@@ -60,7 +60,7 @@
 > [!IMPORTANT]
 > **Latest release: Public Alpha (`v0.1.0-alpha.3`).** Core YouTube extraction, search, manual + auto-translated subtitles (~155 languages), `/next` + description chapters, multi-audio/DRC selection, playlist batch downloads with archive skip, subtitle/chapter embedding, `--audio-lang`, a pluggable PO-token provider, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below.
 >
-> **Alpha.4 is a candidate on `main`, not a release yet.** It adds dash-leading video-ID handling, explicit ASR subtitle warnings instead of silent drops, a lazy progressive-format probe, per-second download progress logging with ETA, and adaptive range-download concurrency that backs off under googlevideo throttling. No `v0.1.0-alpha.4` release will be cut until the ASR/info-latency gates re-verify on a non-rate-limited network (see [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md)).
+> **Alpha.4 is a candidate on `main`, not a release yet.** It adds dash-leading video-ID handling, explicit ASR subtitle warnings instead of silent drops, a lazy progressive-format probe, per-second download progress logging with ETA, and adaptive range-download concurrency that backs off under googlevideo throttling. P0 downloader hardening on the same candidate adds `--merge-format <auto|mp4|mkv|webm>` (real MP4 with AAC verified live), `--audio-codec <copy|opus|aac|mp3|flac>`, exact `--download-sections` clip cuts, `--hl ar --gl EG` Arabic/Egypt locale, URL refresh on 403/410 mid-download with resume from byte offset, dynamic throttling-aware chunk planning (1MB→32MB), and subtitle hardening (JSON3 timedtext, `--all-subs`, `ar-orig` naming, empty-output rejection). No `v0.1.0-alpha.4` release will be cut until the ASR/info-latency gates re-verify on a non-rate-limited network (see [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md)).
 
 ---
 
@@ -269,6 +269,12 @@ mh download "dQw4w9WgXcQ" audio --json -o downloads
 mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 720p \
   --write-subs --write-auto-subs --sub-langs en,ar --sub-format srt -o downloads
 
+# Choose container/audio codec, cut an exact clip, or search in Arabic/Egypt locale
+mh download dQw4w9WgXcQ 360p --merge-format mp4
+mh download dQw4w9WgXcQ 720p --download-sections "*00:10-00:25" -o downloads
+mh download dQw4w9WgXcQ audio --audio-codec mp3 -o downloads
+mh --hl ar --gl EG search "الوايلي" --limit 5
+
 # Interrupted downloads resume automatically from .part + .part.meta (disable with --no-resume)
 mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 1080p -j 4 -o downloads
 ```
@@ -335,7 +341,7 @@ Alpha.2 improved this rubric to **89** and Alpha.3 scored **88** (search overlap
       <ul>
         <li><strong>Alpha.2:</strong> ~155 YouTube <code>tlang</code> ASR auto-translations, structured <code>/youtubei/v1/next</code> chapters (35/35 and 7/7 verified) + emoji-safe description fallback, multi-audio &amp; DRC format IDs with explicit <code>-f</code> selection, end-to-end <code>mh-dl</code> cookie isolation, HLS fMP4 + <code>#EXT-X-KEY</code> handling, sibling resume skip.</li>
         <li><strong>Alpha.3:</strong> playlist/channel batch downloads with <code>--playlist-items</code>, ignore-errors and archive skip; subtitle/chapter embedding (ffprobe-verified MKV); <code>--audio-lang</code> dub selection; pluggable PO-token provider (static + <code>bgutil</code> HTTP); clean typed <code>DiskLimit</code> error instead of a SIGXFSZ kill at file-size limits.</li>
-        <li><strong>Alpha.4 candidate (unreleased):</strong> dash-leading video IDs, explicit ASR-drop warnings in JSON/stderr, lazy progressive-format probe with a clear error when no true progressive stream exists, per-second progress log with ETA on stderr, and adaptive range-download concurrency with resume-from-offset retries. Release gated on ASR/info re-verification off the rate-limited network.</li>
+        <li><strong>Alpha.4 candidate (unreleased):</strong> dash-leading video IDs, explicit ASR-drop warnings in JSON/stderr, lazy progressive-format probe with a clear error when no true progressive stream exists, per-second progress log with ETA on stderr, adaptive range-download concurrency with resume-from-offset retries, and P0 hardening (`--merge-format`, `--audio-codec`, `--download-sections`, `--hl/--gl`, 403/410 URL refresh, dynamic chunk planning, subtitle hardening). Release gated on ASR/info re-verification off the rate-limited network.</li>
       </ul>
     </td>
   </tr>
