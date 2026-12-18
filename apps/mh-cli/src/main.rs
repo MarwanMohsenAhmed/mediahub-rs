@@ -7,6 +7,7 @@
 //! - `mh browse <url>`
 //! - `mh download <url> [preset]`
 //! - `mh plugins list`
+
 use clap::{Parser, Subcommand};
 use mh_cache::DiskCache;
 use mh_core::{select_formats, Dispatcher, FormatPreset, PluginRegistry, SelectedStream};
@@ -20,6 +21,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "mh",
@@ -34,12 +36,15 @@ struct Cli {
     /// Directory for disk TTL cache (defaults to ./.mediahub-cache).
     #[arg(long, global = true)]
     cache_dir: Option<PathBuf>,
+
     /// Emit machine-readable JSON output where supported.
     #[arg(long, global = true)]
     json: bool,
+
     /// Enable verbose debug logging.
     #[arg(short, long, global = true)]
     verbose: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -66,7 +71,7 @@ enum Commands {
         /// Optional pagination continuation token from a previous search.
         #[arg(long)]
         continuation: Option<String>,
-        /// Maximum number of cards to print.
+        /// Maximum number of cards to return.
         #[arg(long, default_value_t = 15)]
         limit: usize,
     },
@@ -77,11 +82,11 @@ enum Commands {
         /// Optional continuation token.
         #[arg(long)]
         continuation: Option<String>,
-        /// Maximum number of cards to print.
+        /// Maximum number of cards to return.
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Download a media URL using a format preset (best, progressive, audio, 1080
+    /// Download a media URL using a format preset (best, progressive, audio, 1080p, 720p, 360p).
     Download {
         /// Media URL to download.
         url: String,
@@ -107,16 +112,18 @@ enum Commands {
         action: PluginCommands,
     },
 }
+
 #[derive(Debug, Subcommand)]
 enum PluginCommands {
     /// List all registered site plugins, domains, and capabilities.
     List,
 }
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing(cli.verbose);
-    // Fast path: `plugins list` requires zero network/runtime startup.
 
+    // Fast path: `plugins list` requires zero network/runtime startup.
     if let Commands::Plugins {
         action: PluginCommands::List,
     } = &cli.command
@@ -164,6 +171,7 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -182,6 +190,7 @@ fn main() -> ExitCode {
         }
     }
 }
+
 async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let cookies = match &cli.cookies {
         Some(path) => CookieJar::from_netscape_file(path)?,
@@ -197,6 +206,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let host = Arc::new(NetHost::new(net_client.clone(), Some(cache)));
     let dispatcher = Dispatcher::new(build_registry(), host);
+
     match cli.command {
         Commands::Info { url } => {
             let result = dispatcher.extract(&url).await?;
@@ -250,13 +260,15 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             continuation,
             limit,
         } => {
-            let page = dispatcher
+            let mut page = dispatcher
                 .search(&plugin, &query, continuation.as_deref())
                 .await?;
+            // Honor `--limit` uniformly in both `--json` and text output modes.
+            page.items.truncate(limit);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&page)?);
             } else {
-                for (idx, card) in page.items.iter().take(limit).enumerate() {
+                for (idx, card) in page.items.iter().enumerate() {
                     let dur = card.duration_text.as_deref().unwrap_or("-");
                     let ch = card.channel_name.as_deref().unwrap_or("-");
                     println!("{:>2}. [{}] {} ({})", idx + 1, dur, card.title, ch);
@@ -272,14 +284,16 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             continuation,
             limit,
         } => {
-            let page = dispatcher.browse(&url, continuation.as_deref()).await?;
+            let mut page = dispatcher.browse(&url, continuation.as_deref()).await?;
+            // Honor `--limit` uniformly in both `--json` and text output modes.
+            page.items.truncate(limit);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&page)?);
             } else {
                 if let Some(title) = &page.title {
                     println!("=== {title} ===\n");
                 }
-                for (idx, card) in page.items.iter().take(limit).enumerate() {
+                for (idx, card) in page.items.iter().enumerate() {
                     let dur = card.duration_text.as_deref().unwrap_or("-");
                     println!("{:>2}. [{}] {}", idx + 1, dur, card.title);
                     println!("   {}", card.url);
@@ -294,7 +308,6 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             preset,
             output,
             concurrency,
-
             ffmpeg,
             no_resume,
         } => {
@@ -386,11 +399,13 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
 fn build_registry() -> PluginRegistry {
     let mut registry = PluginRegistry::new();
     registry.register(Arc::new(YouTubePlugin::new()));
     registry
 }
+
 fn init_tracing(verbose: bool) {
     let filter = if verbose {
         EnvFilter::new("debug")
@@ -398,10 +413,12 @@ fn init_tracing(verbose: bool) {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"))
     };
     let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
 }
+
 fn print_format_row(fmt: &MediaFormat) {
     let res = match (fmt.width, fmt.height) {
         (Some(w), Some(h)) => format!("{w}x{h}"),
@@ -435,13 +452,22 @@ fn print_format_row(fmt: &MediaFormat) {
         fmt.provenance.client_name
     );
 }
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
+
+/// UTF-8 safe character-boundary truncation.
+fn truncate(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let char_count = s.chars().count();
+    if char_count <= max_chars {
         s.to_string()
     } else {
-        format!("{}…", &s[..max_len.saturating_sub(1)])
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
     }
 }
+
 fn format_duration(secs: u64) -> String {
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
@@ -450,5 +476,18 @@ fn format_duration(secs: u64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(truncate("avc1.640028", 15), "avc1.640028");
+        assert_eq!(truncate("الوايلي - أغنية جديدة", 8), "الوايلي…");
+        assert_eq!(truncate("🔥🚀🎵🎬", 3), "🔥🚀…");
+        assert_eq!(truncate("abc", 0), "");
     }
 }

@@ -9,3 +9,6 @@ manifests/
 .env
 .DS_Store
 Thumbs.db
+harsh-test/
+harsh-test-rerun/
+__pycache__/

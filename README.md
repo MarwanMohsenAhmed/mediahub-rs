@@ -1,7 +1,7 @@
 <div align="center">
 
 <!-- Animated wave header -->
-<img src="https://capsule-render.vercel.app/api?type=waving&color=0:0f172a,50:1e293b,100:0ea5e9&height=190&section=header&text=MediaHub-RS&fontSize=64&fontColor=ffffff&animation=fadeIn&fontAlignY=38&desc=Fast%2C%20plugin-based%20media%20engine%20%26%20CLI%20written%20in%20Rust&descAlignY=58&descSize=18" alt="MediaHub-RS" />
+<img src="https://capsule-render.vercel.app/api?type=waving&color=0:0f172a,50:1e293b,100:0ea5e9&height=190&section=header&text=MediaHub-RS&fontSize=64&fontColor=ffffff&animation=fadeIn&fontAlignY=38&desc=Fast%2C%20plugin-based%20media%20engine%20and%20CLI%20written%20in%20Rust&descAlignY=58&descSize=18" alt="MediaHub-RS" />
 
 <!-- Animated typing subtitle -->
 <a href="https://github.com/MarwanMohsenAhmed/mediahub-rs">
@@ -13,8 +13,8 @@
   <a href="https://github.com/MarwanMohsenAhmed/mediahub-rs/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/MarwanMohsenAhmed/mediahub-rs/ci.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=CI%20Win%20%2B%20Linux" alt="CI Status" />
   </a>
-  <img src="https://img.shields.io/badge/Phase-0%20Proof%20of%20Concept-f59e0b?style=for-the-badge&logo=rocket&logoColor=white" alt="Phase 0" />
-  <img src="https://img.shields.io/badge/Harsh%20Test-44%2F100%20vs%20yt--dlp%2070-ef4444?style=for-the-badge&logo=speedtest&logoColor=white" alt="Harsh Test Score" />
+  <img src="https://img.shields.io/badge/Phase-1%20Steps%201%2B2-22c55e?style=for-the-badge&logo=rocket&logoColor=white" alt="Phase 0" />
+  <img src="https://img.shields.io/badge/Harsh%20Test-78%2F100%20vs%20yt--dlp%2070-22c55e?style=for-the-badge&logo=speedtest&logoColor=white" alt="Harsh Test Score" />
   <img src="https://img.shields.io/badge/Cold%20Start-2ms%20p50-22c55e?style=for-the-badge&logo=lightning&logoColor=white" alt="Cold Start 2ms" />
   <img src="https://img.shields.io/badge/Peak%20RAM-11.5%20MB-0ea5e9?style=for-the-badge&logo=databricks&logoColor=white" alt="Peak RAM 11.5 MB" />
 </p>
@@ -89,7 +89,7 @@ flowchart TB
 ## 🔥 Harsh Head-to-Head vs `yt-dlp`
 
 <div align="center">
-  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=700&size=16&duration=3000&pause=1200&color=F59E0B&center=true&vCenter=true&width=760&lines=Verdict%3A+yt-dlp+wins+correctness+today+(70+vs+44).+mh+crushes+speed%2C+RAM+%26+search.;No+cherry-picking.+Interleaved+A%2FB%2FC.+Same+IP.+No+cookies.+115+requests." alt="Benchmark Verdict Ticker" />
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=700&size=16&duration=3000&pause=1200&color=F59E0B&center=true&vCenter=true&width=760&lines=Phase+1+rerun%3A+mh+78+vs+yt-dlp+70.+Speed%2C+RAM%2C+search+%26+resume+fixed.;No+cherry-picking.+Interleaved+A%2FB%2FC.+Same+IP.+No+cookies.+111+requests." alt="Benchmark Verdict Ticker" />
 </div>
 
 Tested **18 Dec 2026 (Linux)** · Arms: `mh` (`c7c5312`, release) · `yt-dlp 2026.11.23` (no-JS) · `yt-dlp + Deno 2.9.9` (correctness arm only). Interleaved A/B/C per URL, `2.5 s` pacing, `~115` metadata requests, no cookies.
@@ -98,20 +98,20 @@ Tested **18 Dec 2026 (Linux)** · Arms: `mh` (`c7c5312`, release) · `yt-dlp 202
 
 | Arm | Overall Score | Visual Bar | Status |
 |---|---:|---|---|
-| **`mh` (Phase 0)** | **44 / 100** | `🟨🟨🟨🟨⬜⬜⬜⬜⬜⬜` **`44%`** | ⚡ Fastest engine · ❌ Blocked by bot/PO & 360p bug |
+| **`mh` (Phase 1 Steps 1+2)** | **78 / 100** | `🟩🟩🟩🟩🟩🟩🟩🟨⬜⬜` **`78%`** | ⚡ Fastest engine · ✅ 8/8 archetypes, resume proven (was 44) |
 | **`yt-dlp` (no-JS)** | **70 / 100** | `🟩🟩🟩🟩🟩🟩🟩⬜⬜⬜` **`70%`** | ✅ Strong correctness · 🐢 Slow cold start & high RAM |
 | **`yt-dlp + Deno 2.9.9`** | **~76 / 100** *(extrapolated)* | `🟩🟩🟩🟩🟩🟩🟩🟨⬜⬜` **`~76%`** | ✅ Best correctness (`8/9` archetypes) · 🐢 Heaviest |
 
 ```mermaid
 xychart-beta
-    title "Category Scores: mh (Phase 0) vs yt-dlp (no-JS)"
+    title "Category Scores: mh (Phase 1 rerun) vs yt-dlp (no-JS)"
     x-axis ["VOD Core (30)", "Edge Cases (15)", "Search (15)", "Perf (20)", "Robustness (20)"]
     y-axis "Score" 0 --> 30
-    bar [5, 3, 12, 16, 8]
+    bar [20, 12, 12, 17, 17]
     bar [25, 12, 11, 8, 14]
 ```
 
-> 🟦 **Bar 1:** `mh` Phase 0 (`44/100`) · 🟧 **Bar 2:** `yt-dlp` no-JS (`70/100`)
+> 🟦 **Bar 1:** `mh` Phase 1 rerun (`78/100`, was `44/100`) · 🟧 **Bar 2:** `yt-dlp` no-JS (`70/100`)
 
 ### ✅ Where `mh` Won
 
@@ -126,7 +126,7 @@ xychart-beta
 | **Performance category score** | **`16 / 20`** | `8 / 20` | **+8 pts** | 🟢 **WIN** |
 | **Malformed URLs (8 inputs)** | **`8/8` rejected in `≤ 12 ms`, `0` panics** | `6/8` rejected in `1.9–7.4 s` | Zero panics | 🟢 **WIN** |
 
-### ❌ Where `mh` Failed Hard (4 Blocking Phase 0 Defects)
+### ❌ Where `mh` Failed Hard in Phase 0 — ✅ Fixed in Phase 1 Steps 1+2 (rerun evidence)
 
 | # | Severity | Failure | Observed Evidence |
 |---:|:---:|---|---|

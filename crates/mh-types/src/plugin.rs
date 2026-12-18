@@ -1,10 +1,12 @@
 //! Core `SitePlugin` and `HostServices` traits defining the plugin boundary.
+
 use crate::error::{PluginError, PluginResult};
 use crate::manifest::PluginManifest;
 use crate::media::{ExtractResult, FeedPage};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
+
 /// Supported HTTP methods for plugin requests via [`HostServices`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
@@ -12,6 +14,7 @@ pub enum HttpMethod {
     Post,
     Head,
 }
+
 /// Transport-agnostic HTTP request issued by a plugin to [`HostServices`].
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -21,6 +24,7 @@ pub struct HttpRequest {
     pub body: Option<Vec<u8>>,
     pub timeout_secs: Option<u64>,
 }
+
 impl HttpRequest {
     /// Creates a `GET` request with default headers and no body.
     pub fn get(url: impl Into<String>) -> Self {
@@ -32,7 +36,8 @@ impl HttpRequest {
             timeout_secs: None,
         }
     }
-    /// Creates a `POST` request with a JSON payload and `Content-Type: applicatio
+
+    /// Creates a `POST` request with a JSON payload and `Content-Type: application/json`.
     pub fn post_json(url: impl Into<String>, json_body: &serde_json::Value) -> PluginResult<Self> {
         let bytes = serde_json::to_vec(json_body).map_err(|err| PluginError::Parse {
             context: "serialize request JSON".to_string(),
@@ -48,11 +53,13 @@ impl HttpRequest {
             timeout_secs: None,
         })
     }
+
     /// Inserts or replaces an HTTP header on this request.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name.into(), value.into());
         self
     }
+
     /// Overrides the per-request timeout in seconds.
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout_secs = Some(secs);
@@ -64,12 +71,35 @@ impl HttpRequest {
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
+    /// Single-value view of response headers (lowercase keys; last value wins).
     pub headers: BTreeMap<String, String>,
+    /// Multi-value view of response headers (preserves duplicate headers such as `set-cookie`).
+    pub multi_headers: BTreeMap<String, Vec<String>>,
     pub body: Vec<u8>,
     pub final_url: String,
 }
 
 impl HttpResponse {
+    /// Returns the first (or canonical) value for a case-insensitive header name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Returns all values for a case-insensitive header name (e.g. `"set-cookie"`).
+    pub fn header_values(&self, name: &str) -> &[String] {
+        self.multi_headers
+            .get(&name.to_ascii_lowercase())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Convenience accessor for all `Set-Cookie` header values returned by upstream.
+    pub fn set_cookies(&self) -> &[String] {
+        self.header_values("set-cookie")
+    }
+
     /// Decodes the response body as UTF-8 text.
     pub fn text(&self) -> PluginResult<String> {
         String::from_utf8(self.body.clone()).map_err(|err| PluginError::Parse {
@@ -77,6 +107,7 @@ impl HttpResponse {
             message: err.to_string(),
         })
     }
+
     /// Deserializes the response body as JSON.
     pub fn json<T: DeserializeOwned>(&self) -> PluginResult<T> {
         serde_json::from_slice(&self.body).map_err(|err| PluginError::Parse {
@@ -88,14 +119,14 @@ impl HttpResponse {
 
 /// Capabilities injected by the host runtime into every plugin call.
 ///
-/// Plugins never construct raw `reqwest::Client` instances or touch the filesyste
+/// Plugins never construct raw `reqwest::Client` instances or touch the filesystem
 /// directly; instead they call `HostServices` so cookies, retries, proxies, and
 /// disk caching are managed uniformly.
 #[async_trait]
 pub trait HostServices: Send + Sync {
-    /// Executes an HTTP request with host-configured TLS, cookies, and retry poli
+    /// Executes an HTTP request with host-configured TLS, cookies, and retry policy.
     async fn http(&self, req: HttpRequest) -> PluginResult<HttpResponse>;
-    /// Looks up a cached binary value by key, returning `None` on miss or expiry
+    /// Looks up a cached binary value by key, returning `None` on miss or expiry.
     async fn cache_get(&self, key: &str) -> PluginResult<Option<Vec<u8>>>;
     /// Stores a binary value in the host cache with a time-to-live in seconds.
     async fn cache_set(&self, key: &str, value: &[u8], ttl_secs: u64) -> PluginResult<()>;
@@ -118,7 +149,8 @@ pub trait SitePlugin: Send + Sync {
         continuation: Option<&str>,
         host: &dyn HostServices,
     ) -> PluginResult<FeedPage>;
-    /// Browses a channel, playlist, or feed URL/identifier with optional paginati
+
+    /// Browses a channel, playlist, or feed URL/identifier with optional pagination.
     async fn browse(
         &self,
         url_or_id: &str,
