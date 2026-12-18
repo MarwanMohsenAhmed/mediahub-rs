@@ -57,8 +57,26 @@ impl NetClient {
     /// Builds a new `NetClient` using `rustls-tls` (no OpenSSL dependency) and an
     /// in-memory session cookie store so upstream `Set-Cookie` headers persist across calls.
     pub fn new(config: NetConfig) -> PluginResult<Self> {
-        let inner = reqwest::Client::builder()
-            .use_rustls_tls()
+        let mut builder = reqwest::Client::builder().use_rustls_tls();
+        // Root certificates are Mozilla's bundled store (webpki-roots), which
+        // works identically on every OS including Termux. Additionally honor
+        // SSL_CERT_FILE when set, so users behind a corporate/sandbox proxy
+        // with a custom CA can add their roots without a rebuild.
+        if let Ok(cert_path) = std::env::var("SSL_CERT_FILE") {
+            if let Ok(pem) = std::fs::read(&cert_path) {
+                match reqwest::Certificate::from_pem_bundle(&pem) {
+                    Ok(certs) => {
+                        for cert in certs {
+                            builder = builder.add_root_certificate(cert);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(path = %cert_path, error = %err, "ignoring unparsable SSL_CERT_FILE");
+                    }
+                }
+            }
+        }
+        let inner = builder
             .cookie_store(true)
             .connect_timeout(config.connect_timeout)
             .timeout(config.timeout)

@@ -259,6 +259,38 @@ cargo run -p mh-launcher -- launch mh-cli
 
 ---
 
+## 🖥️ Platforms
+
+The workspace contains zero OS-specific code, and CI builds, tests, and
+lints it on **Windows, Linux, and macOS** on every push. Each green CI run
+uploads ready-to-run `mh` + `mh-launcher` binaries as workflow artifacts
+(`mediahub-rs-ubuntu-latest`, `mediahub-rs-windows-latest`,
+`mediahub-rs-macos-latest`) — grab them from the
+[Actions tab](https://github.com/MarwanMohsenAhmed/mediahub-rs/actions)
+instead of building from source.
+
+- **Windows / Linux / macOS**: download the artifact for your OS, or
+  `cargo build --release`. macOS binaries are not yet code-signed or
+  notarized, so Gatekeeper may ask you to allow them on first run.
+- **Termux (Android)**: build natively inside Termux:
+
+  ```bash
+  pkg install rust ffmpeg git
+  git clone https://github.com/MarwanMohsenAhmed/mediahub-rs
+  cd mediahub-rs
+  cargo build --release
+  ./target/release/mh plugins list
+  ```
+
+  TLS root certificates are bundled into the binary (Mozilla's store via
+  `webpki-roots`), so HTTPS works in Termux with no system cert setup.
+
+**ffmpeg note**: `ffmpeg` must be on `PATH` only for muxing separate
+adaptive audio+video streams. Progressive single-file downloads and all
+metadata/search commands work without it.
+
+---
+
 ## 📄 License
 
 Licensed under the **MIT License** — see [LICENSE](LICENSE).
