@@ -1,10 +1,47 @@
 //! Format selection engine supporting best video+audio muxing, progressive streams,
 //! audio-only extraction, maximum height constraints, explicit format IDs (`137+251`),
-//! `--audio-lang` selection, multi-audio default-language & non-DRC prioritization,
-//! and HLS fallback.
+//! `--audio-lang` selection, `--audio-codec` preference (Opus/AAC/MP3/FLAC),
+//! multi-audio default-language & non-DRC prioritization, and HLS fallback.
 
 use mh_types::{MediaFormat, PluginError, PluginResult};
 use std::collections::BTreeSet;
+
+/// User-facing audio codec preference used when ranking candidate audio streams.
+///
+/// Selecting [`AudioCodecPref::Aac`] prefers native `mp4a` (`m4a`) streams so
+/// MP4 merges can stay lossless (`-c copy`) whenever possible. Choosing
+/// [`AudioCodecPref::Mp3`] or [`AudioCodecPref::Flac`] selects the highest-quality
+/// source audio track (Opus/AAC) for clean `ffmpeg` transcoding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AudioCodecPref {
+    /// Default ranking (prefers Opus over AAC/M4A).
+    #[default]
+    Auto,
+    /// Prefer Opus (`webm`) source audio streams.
+    Opus,
+    /// Prefer AAC (`mp4a` / `m4a`) source audio streams.
+    Aac,
+    /// Transcode target MP3 (picks highest-quality source audio).
+    Mp3,
+    /// Transcode target FLAC (picks highest-quality source audio).
+    Flac,
+}
+
+impl AudioCodecPref {
+    /// Parses a CLI audio codec specifier (`auto`, `copy`, `opus`, `aac`, `m4a`, `mp3`, `flac`).
+    pub fn parse(input: &str) -> PluginResult<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "copy" => Ok(Self::Auto),
+            "opus" => Ok(Self::Opus),
+            "aac" | "m4a" | "mp4a" => Ok(Self::Aac),
+            "mp3" => Ok(Self::Mp3),
+            "flac" => Ok(Self::Flac),
+            other => Err(PluginError::Other(format!(
+                "unknown audio codec '{other}' (expected: copy, auto, opus, aac, m4a, mp3, flac)"
+            ))),
+        }
+    }
+}
 
 /// User-facing format selection presets and explicit format ID selectors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,20 +137,31 @@ pub fn select_formats(
     formats: &[MediaFormat],
     preset: FormatPreset,
 ) -> PluginResult<SelectedStream> {
-    select_formats_with_lang(formats, preset, None)
+    select_formats_with_options(formats, preset, None, AudioCodecPref::Auto)
 }
 
 /// Selects the optimal format(s) from `formats` according to `preset` and an optional
 /// preferred audio language (`--audio-lang`, e.g. `"en"`, `"es"`, `"ar"`, `"orig"`).
+pub fn select_formats_with_lang(
+    formats: &[MediaFormat],
+    preset: FormatPreset,
+    audio_lang: Option<&str>,
+) -> PluginResult<SelectedStream> {
+    select_formats_with_options(formats, preset, audio_lang, AudioCodecPref::Auto)
+}
+
+/// Selects the optimal format(s) from `formats` according to `preset`, optional
+/// preferred audio language (`--audio-lang`), and audio codec preference (`--audio-codec`).
 ///
 /// Explicit format IDs (`FormatId` / `FormatPair`) search across both direct and HLS
 /// formats verbatim. For presets, direct HTTP streams are preferred over HLS when they
 /// satisfy the preset and language constraint; if no direct stream qualifies, expanded
 /// HLS formats are checked automatically.
-pub fn select_formats_with_lang(
+pub fn select_formats_with_options(
     formats: &[MediaFormat],
     preset: FormatPreset,
     audio_lang: Option<&str>,
+    audio_codec: AudioCodecPref,
 ) -> PluginResult<SelectedStream> {
     let lang = audio_lang.map(str::trim).filter(|s| !s.is_empty());
 
@@ -147,7 +195,7 @@ pub fn select_formats_with_lang(
 
     let direct: Vec<&MediaFormat> = formats.iter().filter(|f| !f.is_hls).collect();
     if !direct.is_empty() {
-        if let Ok(selected) = select_from_pool(&direct, &preset, lang) {
+        if let Ok(selected) = select_from_pool(&direct, &preset, lang, audio_codec) {
             return Ok(selected);
         }
     }
@@ -158,7 +206,7 @@ pub fn select_formats_with_lang(
         .filter(|f| f.is_hls && f.format_id != "hls")
         .collect();
     if !hls_expanded.is_empty() {
-        if let Ok(selected) = select_from_pool(&hls_expanded, &preset, lang) {
+        if let Ok(selected) = select_from_pool(&hls_expanded, &preset, lang, audio_codec) {
             return Ok(selected);
         }
     }
@@ -167,7 +215,7 @@ pub fn select_formats_with_lang(
     if lang.is_none() {
         let hls_all: Vec<&MediaFormat> = formats.iter().filter(|f| f.is_hls).collect();
         if !hls_all.is_empty() {
-            return select_from_pool(&hls_all, &preset, None);
+            return select_from_pool(&hls_all, &preset, None, audio_codec);
         }
     }
 
@@ -240,6 +288,7 @@ fn select_from_pool(
     pool: &[&MediaFormat],
     preset: &FormatPreset,
     audio_lang: Option<&str>,
+    audio_codec: AudioCodecPref,
 ) -> PluginResult<SelectedStream> {
     match preset {
         FormatPreset::Progressive => pick_best_progressive(pool, None, audio_lang)
@@ -249,7 +298,7 @@ fn select_from_pool(
                 reason: "no progressive (single-file video+audio) format available from JS-less clients; use 360p or best (requires ffmpeg)".to_string(),
             }),
         FormatPreset::AudioOnly => {
-            if let Some(audio) = pick_best_audio(pool, audio_lang) {
+            if let Some(audio) = pick_best_audio(pool, audio_lang, audio_codec) {
                 return Ok(SelectedStream::AudioOnly(audio.clone()));
             }
             pick_best_progressive(pool, None, audio_lang)
@@ -259,8 +308,10 @@ fn select_from_pool(
                     reason: "no audio format available".to_string(),
                 })
         }
-        FormatPreset::Best => pick_best_video_and_audio(pool, None, audio_lang),
-        FormatPreset::MaxHeight(max_h) => pick_best_video_and_audio(pool, Some(*max_h), audio_lang),
+        FormatPreset::Best => pick_best_video_and_audio(pool, None, audio_lang, audio_codec),
+        FormatPreset::MaxHeight(max_h) => {
+            pick_best_video_and_audio(pool, Some(*max_h), audio_lang, audio_codec)
+        }
         FormatPreset::FormatId(_) | FormatPreset::FormatPair { .. } => {
             Err(PluginError::Unavailable {
                 reason: "format ID selection handled at top level".to_string(),
@@ -273,17 +324,20 @@ fn pick_best_video_and_audio(
     formats: &[&MediaFormat],
     max_height: Option<u32>,
     audio_lang: Option<&str>,
+    audio_codec: AudioCodecPref,
 ) -> PluginResult<SelectedStream> {
     let best_video = pick_best_video_only(formats, max_height);
-    let best_audio = pick_best_audio(formats, audio_lang);
+    let best_audio = pick_best_audio(formats, audio_lang, audio_codec);
     let best_prog = pick_best_progressive(formats, max_height, audio_lang);
     match (best_video, best_audio) {
         (Some(video), Some(audio)) => {
             // If a progressive stream matches or exceeds the adaptive video's quality
-            // (and satisfies any requested audio language), prefer progressive to avoid muxing.
-            if let Some(prog) = best_prog {
-                if video_score(prog) >= video_score(video) {
-                    return Ok(SelectedStream::Progressive(prog.clone()));
+            // (and satisfies any requested audio language and default codec), prefer progressive.
+            if audio_codec == AudioCodecPref::Auto {
+                if let Some(prog) = best_prog {
+                    if video_score(prog) >= video_score(video) {
+                        return Ok(SelectedStream::Progressive(prog.clone()));
+                    }
                 }
             }
             Ok(SelectedStream::VideoAndAudio {
@@ -351,6 +405,7 @@ fn pick_best_progressive<'a>(
 fn pick_best_audio<'a>(
     formats: &[&'a MediaFormat],
     audio_lang: Option<&str>,
+    audio_codec: AudioCodecPref,
 ) -> Option<&'a MediaFormat> {
     formats
         .iter()
@@ -360,7 +415,7 @@ fn pick_best_audio<'a>(
             Some(lang) => format_matches_audio_lang(f, lang),
             None => true,
         })
-        .max_by_key(|f| audio_score(f))
+        .max_by_key(|f| audio_score(f, audio_codec))
 }
 
 /// Composite ranking tuple: `(height, fps_int, codec_rank, container_rank, bitrate)`.
@@ -390,13 +445,34 @@ fn video_score(fmt: &MediaFormat) -> (u32, u32, u8, u8, u64) {
 /// Prioritizing `is_default_audio` ensures multi-audio dubbed videos always pick
 /// the original/default language track rather than an arbitrary higher-bitrate dub,
 /// and preferring `!is_drc` avoids dynamic-range-compressed tracks by default.
-fn audio_score(fmt: &MediaFormat) -> (u8, u8, u8, u64, u32) {
+fn audio_score(fmt: &MediaFormat, pref: AudioCodecPref) -> (u8, u8, u8, u64, u32) {
     let default_rank = u8::from(fmt.is_default_audio);
     let non_drc_rank = u8::from(!fmt.is_drc);
-    let codec_rank = match fmt.audio_codec.as_deref() {
-        Some(c) if c.starts_with("opus") => 3,
-        Some(c) if c.starts_with("mp4a") => 2,
-        _ => 1,
+    let codec = fmt.audio_codec.as_deref().unwrap_or("");
+    let is_opus = codec.starts_with("opus");
+    let is_aac = codec.starts_with("mp4a") || fmt.container.eq_ignore_ascii_case("m4a");
+    let codec_rank = match pref {
+        AudioCodecPref::Aac => {
+            if is_aac {
+                3
+            } else if is_opus {
+                2
+            } else {
+                1
+            }
+        }
+        AudioCodecPref::Auto
+        | AudioCodecPref::Opus
+        | AudioCodecPref::Mp3
+        | AudioCodecPref::Flac => {
+            if is_opus {
+                3
+            } else if is_aac {
+                2
+            } else {
+                1
+            }
+        }
     };
     let bitrate = fmt.bitrate_bps.unwrap_or(0);
     let sample_rate = fmt.audio_sample_rate.unwrap_or(0);
@@ -483,6 +559,41 @@ mod tests {
 
         let audio = select_formats(&formats, FormatPreset::AudioOnly)?;
         assert!(matches!(audio, SelectedStream::AudioOnly(f) if f.format_id == "251"));
+        Ok(())
+    }
+
+    #[test]
+    fn prefers_aac_audio_when_audio_codec_pref_is_aac() -> Result<(), Box<dyn std::error::Error>> {
+        let formats = vec![
+            mk_fmt("137", "mp4", Some("avc1"), None, Some(1080), 3_000_000),
+            mk_fmt("140", "m4a", None, Some("mp4a.40.2"), None, 128_000),
+            mk_fmt("251", "webm", None, Some("opus"), None, 160_000),
+        ];
+
+        let selected =
+            select_formats_with_options(&formats, FormatPreset::Best, None, AudioCodecPref::Aac)?;
+        match selected {
+            SelectedStream::VideoAndAudio { video, audio } => {
+                assert_eq!(video.format_id, "137");
+                assert_eq!(audio.format_id, "140");
+            }
+            other => {
+                assert!(false, "expected AAC VideoAndAudio, got {other:?}");
+                return Ok(());
+            }
+        }
+
+        let audio_only = select_formats_with_options(
+            &formats,
+            FormatPreset::AudioOnly,
+            None,
+            AudioCodecPref::Aac,
+        )?;
+        assert!(matches!(audio_only, SelectedStream::AudioOnly(f) if f.format_id == "140"));
+        assert_eq!(AudioCodecPref::parse("m4a")?, AudioCodecPref::Aac);
+        assert_eq!(AudioCodecPref::parse("mp3")?, AudioCodecPref::Mp3);
+        assert_eq!(AudioCodecPref::parse("flac")?, AudioCodecPref::Flac);
+        assert!(AudioCodecPref::parse("wav-invalid").is_err());
         Ok(())
     }
 

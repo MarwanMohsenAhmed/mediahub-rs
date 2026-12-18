@@ -1,7 +1,8 @@
 //! HTTP media downloader with hard integrity verification, real `.part`
-//! positioned-write resume lifecycle, per-chunk retries, strict `Content-Range`
-//! validation, HLS fragment streaming, paced subtitle downloading (VTT/SRT), and
-//! atomic `ffmpeg` muxing for adaptive streams.
+//! positioned-write resume lifecycle, dynamic concurrent range chunking,
+//! mid-download HTTP 403 URL refresh, strict `Content-Range` validation,
+//! HLS fragment streaming, hardened subtitle downloading (VTT/SRT/JSON3),
+//! and atomic `ffmpeg` muxing/clipping/transcoding.
 
 pub mod hls;
 pub mod io;
@@ -13,7 +14,7 @@ pub mod subtitles;
 mod tests;
 
 pub use io::sanitize_filename;
-pub use subtitles::{vtt_to_srt, SubtitleDownloadResult};
+pub use subtitles::{json3_to_vtt, vtt_to_srt, SubtitleDownloadResult};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Instant;
 
+use async_trait::async_trait;
 use mh_core::SelectedStream;
 use mh_net::NetClient;
 use mh_types::classify_io_error;
@@ -32,7 +34,8 @@ use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, warn};
 
 use crate::mux::{
-    choose_mux_extension, mux_video_audio_with_extras, remux_single_with_extras, MuxExtras,
+    audio_output_extension, choose_mux_extension_with_pref, mux_video_audio_with_extras,
+    remux_single_with_extras, MuxExtras,
 };
 use crate::progress::{DownloadPhase, DownloadProgress};
 
@@ -41,6 +44,9 @@ use range::RangeRunError;
 
 /// Maximum per-chunk / per-fragment retry attempts on transient network or 5xx/429 errors.
 pub(crate) const MAX_CHUNK_RETRIES: u32 = 6;
+
+/// Maximum mid-download URL refreshes attempted after HTTP 403 Forbidden.
+pub(crate) const MAX_URL_REFRESHES: u32 = 2;
 
 /// Base backoff duration for chunk/fragment retries.
 pub(crate) const CHUNK_RETRY_BASE_MS: u64 = 1_000;
@@ -51,12 +57,28 @@ pub const DEFAULT_SUBTITLE_SLEEP_MS: u64 = 1_200;
 /// Monotonic counter for unique `.part.meta.*.tmp` / subtitle atomic save files.
 pub(crate) static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Fresh stream coordinates returned by [`UrlRefresher::refresh`] when an upstream
+/// signed media URL expires (HTTP 403) mid-download.
+#[derive(Debug, Clone)]
+pub struct RefreshedStream {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub send_cookies: bool,
+}
+
+/// Async callback invoked by [`Downloader`] when a media stream returns HTTP 403
+/// mid-download, allowing seamless `.part` resume with a freshly extracted URL.
+#[async_trait]
+pub trait UrlRefresher: Send + Sync {
+    async fn refresh(&self, format_id: &str) -> PluginResult<RefreshedStream>;
+}
+
 /// Configuration controlling concurrency, chunk sizing, resume, subtitle pacing, and muxing.
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
     /// Maximum concurrent range or fragment requests (default: `4`).
     pub concurrency: usize,
-    /// Byte size per range chunk (default: 1 MiB to minimize lost work on interrupt).
+    /// Base byte size per range chunk (default: 1 MiB; dynamically scaled for large files).
     pub chunk_size_bytes: u64,
     /// Path or binary name of `ffmpeg` (default: `"ffmpeg"`).
     pub ffmpeg_bin: String,
@@ -134,11 +156,12 @@ impl Downloader {
         base_name: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
-        self.download_selected_with_extras(
+        self.download_selected_with_refresher(
             selected,
             output_dir,
             base_name,
             &MuxExtras::default(),
+            None,
             None,
             progress_tx,
         )
@@ -146,7 +169,7 @@ impl Downloader {
     }
 
     /// Downloads a [`SelectedStream`] into `output_dir` using `base_name`, optionally
-    /// embedding chapters and subtitle tracks via `ffmpeg`.
+    /// embedding chapters/subtitles, overriding container/codec, or trimming a section.
     pub async fn download_selected_with_extras(
         &self,
         selected: &SelectedStream,
@@ -156,39 +179,79 @@ impl Downloader {
         duration_secs: Option<u64>,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
+        self.download_selected_with_refresher(
+            selected,
+            output_dir,
+            base_name,
+            extras,
+            duration_secs,
+            None,
+            progress_tx,
+        )
+        .await
+    }
+
+    /// Downloads a [`SelectedStream`] with full [`MuxExtras`] and an optional
+    /// [`UrlRefresher`] for seamless mid-download HTTP 403 recovery.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_selected_with_refresher(
+        &self,
+        selected: &SelectedStream,
+        output_dir: &Path,
+        base_name: &str,
+        extras: &MuxExtras,
+        duration_secs: Option<u64>,
+        refresher: Option<&Arc<dyn UrlRefresher>>,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<PathBuf> {
         fs::create_dir_all(output_dir)
             .await
             .map_err(classify_io_error)?;
         let safe_stem = sanitize_filename(base_name);
         match selected {
             SelectedStream::Progressive(fmt) => {
-                let ext = effective_container(fmt);
-                let dest = output_dir.join(format!("{safe_stem}.{ext}"));
-                let check_container = if fmt.is_hls { "hls" } else { ext };
+                let src_ext = effective_container(fmt);
+                let final_ext = extras.merge_format.extension().unwrap_or(src_ext);
+                let src_path = if src_ext == final_ext {
+                    output_dir.join(format!("{safe_stem}.{src_ext}"))
+                } else {
+                    output_dir.join(format!("{safe_stem}.progressive.{src_ext}"))
+                };
+                let dest = output_dir.join(format!("{safe_stem}.{final_ext}"));
+                let check_src = if fmt.is_hls { "hls" } else { src_ext };
                 if !self
                     .is_already_complete(
-                        &dest,
+                        &src_path,
                         fmt.content_length.filter(|&n| n > 0),
-                        check_container,
+                        check_src,
                     )
                     .await
                 {
-                    self.download_format(fmt, &dest, "progressive", progress_tx.clone())
-                        .await?;
+                    self.download_format_with_refresher(
+                        fmt,
+                        &src_path,
+                        "progressive",
+                        refresher,
+                        progress_tx.clone(),
+                    )
+                    .await?;
                 } else {
-                    debug!(path = %dest.display(), "progressive file already complete; skipping download");
+                    debug!(path = %src_path.display(), "progressive file already complete; skipping download");
                 }
-                if !extras.is_empty() {
+                if !extras.is_empty() || src_path != dest {
                     emit_phase(&progress_tx, "mux", DownloadPhase::Muxing, 0, None);
                     remux_single_with_extras(
                         &self.options.ffmpeg_bin,
-                        &dest,
+                        &src_path,
                         &dest,
                         extras,
                         duration_secs,
                     )
                     .await?;
-                    verify_file_integrity(&dest, None, check_container).await?;
+                    verify_file_integrity(&dest, None, final_ext).await?;
+                    if src_path != dest {
+                        let _ = fs::remove_file(&src_path).await;
+                    }
                 }
                 emit_phase(
                     &progress_tx,
@@ -200,33 +263,48 @@ impl Downloader {
                 Ok(dest)
             }
             SelectedStream::AudioOnly(fmt) => {
-                let ext = effective_container(fmt);
-                let dest = output_dir.join(format!("{safe_stem}.{ext}"));
-                let check_container = if fmt.is_hls { "hls" } else { ext };
+                let src_ext = effective_container(fmt);
+                let final_ext = audio_output_extension(src_ext, extras.audio_codec);
+                let src_path = if src_ext == final_ext {
+                    output_dir.join(format!("{safe_stem}.{src_ext}"))
+                } else {
+                    output_dir.join(format!("{safe_stem}.audio_src.{src_ext}"))
+                };
+                let dest = output_dir.join(format!("{safe_stem}.{final_ext}"));
+                let check_src = if fmt.is_hls { "hls" } else { src_ext };
                 if !self
                     .is_already_complete(
-                        &dest,
+                        &src_path,
                         fmt.content_length.filter(|&n| n > 0),
-                        check_container,
+                        check_src,
                     )
                     .await
                 {
-                    self.download_format(fmt, &dest, "audio", progress_tx.clone())
-                        .await?;
+                    self.download_format_with_refresher(
+                        fmt,
+                        &src_path,
+                        "audio",
+                        refresher,
+                        progress_tx.clone(),
+                    )
+                    .await?;
                 } else {
-                    debug!(path = %dest.display(), "audio file already complete; skipping download");
+                    debug!(path = %src_path.display(), "audio file already complete; skipping download");
                 }
-                if !extras.is_empty() {
+                if !extras.is_empty() || src_path != dest {
                     emit_phase(&progress_tx, "mux", DownloadPhase::Muxing, 0, None);
                     remux_single_with_extras(
                         &self.options.ffmpeg_bin,
-                        &dest,
+                        &src_path,
                         &dest,
                         extras,
                         duration_secs,
                     )
                     .await?;
-                    verify_file_integrity(&dest, None, check_container).await?;
+                    verify_file_integrity(&dest, None, final_ext).await?;
+                    if src_path != dest {
+                        let _ = fs::remove_file(&src_path).await;
+                    }
                 }
                 emit_phase(&progress_tx, "audio", DownloadPhase::Finished, 0, None);
                 Ok(dest)
@@ -236,7 +314,7 @@ impl Downloader {
                 let a_ext = effective_container(audio);
                 let video_tmp = output_dir.join(format!("{safe_stem}.video.{v_ext}"));
                 let audio_tmp = output_dir.join(format!("{safe_stem}.audio.{a_ext}"));
-                let final_ext = choose_mux_extension(v_ext, a_ext);
+                let final_ext = choose_mux_extension_with_pref(v_ext, a_ext, extras.merge_format);
                 let final_path = output_dir.join(format!("{safe_stem}.{final_ext}"));
 
                 if extras.is_empty() && self.is_already_complete(&final_path, None, final_ext).await
@@ -271,19 +349,43 @@ impl Downloader {
                     }
                     (true, false) => {
                         debug!(video = %video_tmp.display(), "video sibling already complete; resuming audio only");
-                        self.download_format(audio, &audio_tmp, "audio", progress_tx.clone())
-                            .await?;
+                        self.download_format_with_refresher(
+                            audio,
+                            &audio_tmp,
+                            "audio",
+                            refresher,
+                            progress_tx.clone(),
+                        )
+                        .await?;
                     }
                     (false, true) => {
                         debug!(audio = %audio_tmp.display(), "audio sibling already complete; resuming video only");
-                        self.download_format(video, &video_tmp, "video", progress_tx.clone())
-                            .await?;
+                        self.download_format_with_refresher(
+                            video,
+                            &video_tmp,
+                            "video",
+                            refresher,
+                            progress_tx.clone(),
+                        )
+                        .await?;
                     }
                     (false, false) => {
                         // Download adaptive video and audio concurrently.
                         tokio::try_join!(
-                            self.download_format(video, &video_tmp, "video", progress_tx.clone()),
-                            self.download_format(audio, &audio_tmp, "audio", progress_tx.clone()),
+                            self.download_format_with_refresher(
+                                video,
+                                &video_tmp,
+                                "video",
+                                refresher,
+                                progress_tx.clone(),
+                            ),
+                            self.download_format_with_refresher(
+                                audio,
+                                &audio_tmp,
+                                "audio",
+                                refresher,
+                                progress_tx.clone(),
+                            ),
                         )?;
                     }
                 }
@@ -316,6 +418,20 @@ impl Downloader {
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
+        self.download_format_with_refresher(format, dest_path, label, None, progress_tx)
+            .await
+    }
+
+    /// Downloads a single [`MediaFormat`] to `dest_path` with optional HTTP 403 mid-download
+    /// URL refresh so expired signed URLs resume seamlessly from `.part` + `.part.meta`.
+    pub async fn download_format_with_refresher(
+        &self,
+        format: &MediaFormat,
+        dest_path: &Path,
+        label: &str,
+        refresher: Option<&Arc<dyn UrlRefresher>>,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<PathBuf> {
         if format.is_hls {
             return self
                 .download_hls_format(format, dest_path, label, progress_tx)
@@ -333,121 +449,180 @@ impl Downloader {
             let _ = fs::remove_file(&meta_path).await;
         }
 
-        let existing_meta = if self.options.resume {
-            PartMeta::load(&meta_path).await
-        } else {
-            None
-        };
-        let existing_len = if self.options.resume {
-            fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
+        let mut current_url = format.url.clone();
+        let mut current_extra_headers = format.headers.clone();
+        let mut current_send_cookies = format.send_cookies;
+        let mut refreshes_used: u32 = 0;
 
-        let initial_bytes = existing_meta
-            .as_ref()
-            .map(PartMeta::completed_bytes)
-            .unwrap_or(existing_len);
-        emit_phase(
-            &progress_tx,
-            label,
-            DownloadPhase::Starting,
-            initial_bytes,
-            format.content_length.filter(|&n| n > 0),
-        );
-
-        let send_cookies = format.send_cookies;
-        let headers = self.build_headers(&format.url, &format.headers, send_cookies)?;
-
-        // Use concurrent positioned byte-ranges whenever total_len > 0 is known
-        // AND either we are starting fresh or resuming an existing `.part.meta` session.
-        let can_use_ranges = existing_meta.is_some() || existing_len == 0;
-        if can_use_ranges {
-            let probed = match format.content_length {
-                Some(total) if total > 0 => Some(total),
-                _ => {
-                    self.probe_range_support(&format.url, &headers, send_cookies)
-                        .await
-                }
+        loop {
+            let existing_meta = if self.options.resume || refreshes_used > 0 {
+                PartMeta::load(&meta_path).await
+            } else {
+                None
             };
-            if let Some(total_len) = probed.filter(|&n| n > 0) {
-                debug!(
-                    url = %format.url,
-                    total_len,
-                    concurrency = self.options.concurrency,
-                    resuming = existing_meta.is_some(),
-                    send_cookies,
-                    "using positioned byte-range download"
+            let existing_len = if self.options.resume || refreshes_used > 0 {
+                fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
+
+            if refreshes_used == 0 {
+                let initial_bytes = existing_meta
+                    .as_ref()
+                    .map(PartMeta::completed_bytes)
+                    .unwrap_or(existing_len);
+                emit_phase(
+                    &progress_tx,
+                    label,
+                    DownloadPhase::Starting,
+                    initial_bytes,
+                    format.content_length.filter(|&n| n > 0),
                 );
-                match self
-                    .download_concurrent_ranges(
-                        &format.url,
-                        &headers,
-                        send_cookies,
-                        &part_path,
-                        &meta_path,
+            }
+
+            let headers =
+                self.build_headers(&current_url, &current_extra_headers, current_send_cookies)?;
+
+            // Use concurrent positioned byte-ranges whenever total_len > 0 is known
+            // AND either we are starting fresh or resuming an existing `.part.meta` session.
+            let can_use_ranges = existing_meta.is_some() || existing_len == 0;
+            if can_use_ranges {
+                let probed = match format.content_length {
+                    Some(total) if total > 0 => Some(total),
+                    _ => {
+                        self.probe_range_support(&current_url, &headers, current_send_cookies)
+                            .await
+                    }
+                };
+                if let Some(total_len) = probed.filter(|&n| n > 0) {
+                    debug!(
+                        url = %current_url,
                         total_len,
-                        existing_meta,
-                        label,
-                        progress_tx.clone(),
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        validate_and_commit_part(
+                        concurrency = self.options.concurrency,
+                        resuming = existing_meta.is_some(),
+                        send_cookies = current_send_cookies,
+                        refreshes_used,
+                        "using dynamic positioned byte-range download"
+                    );
+                    match self
+                        .download_concurrent_ranges(
+                            &current_url,
+                            &headers,
+                            current_send_cookies,
                             &part_path,
                             &meta_path,
-                            dest_path,
-                            Some(total_len),
-                            &format.container,
+                            total_len,
+                            existing_meta,
+                            label,
+                            progress_tx.clone(),
                         )
-                        .await?;
-                        return Ok(dest_path.to_path_buf());
-                    }
-                    Err(RangeRunError::ServerIgnoredRange) => {
-                        warn!(
-                            url = %format.url,
-                            "server ignored Range requests (HTTP 200); falling back to single stream"
-                        );
-                        let _ = fs::remove_file(&meta_path).await;
-                        let _ = fs::remove_file(&part_path).await;
-                    }
-                    Err(RangeRunError::Fatal(err)) => {
-                        // NEVER delete `.part` or `.part.meta` on transient or mid-download errors,
-                        // so the next invocation resumes from all completed chunks on disk.
-                        return Err(err);
+                        .await
+                    {
+                        Ok(()) => {
+                            validate_and_commit_part(
+                                &part_path,
+                                &meta_path,
+                                dest_path,
+                                Some(total_len),
+                                &format.container,
+                            )
+                            .await?;
+                            return Ok(dest_path.to_path_buf());
+                        }
+                        Err(RangeRunError::UrlExpired { status }) => {
+                            if let Some(r) = refresher {
+                                if refreshes_used < MAX_URL_REFRESHES {
+                                    refreshes_used += 1;
+                                    warn!(
+                                        label,
+                                        format_id = %format.format_id,
+                                        status,
+                                        attempt = refreshes_used,
+                                        "stream returned HTTP 403 mid-download; refreshing signed URL and resuming .part"
+                                    );
+                                    let refreshed = r.refresh(&format.format_id).await?;
+                                    current_url = refreshed.url;
+                                    current_extra_headers = refreshed.headers;
+                                    current_send_cookies = refreshed.send_cookies;
+                                    continue;
+                                }
+                            }
+                            return Err(PluginError::Network {
+                                message: format!(
+                                    "range download returned HTTP {status} (URL expired; refreshes used: {refreshes_used})"
+                                ),
+                                status: Some(status),
+                                retryable: false,
+                            });
+                        }
+                        Err(RangeRunError::ServerIgnoredRange) => {
+                            warn!(
+                                url = %current_url,
+                                "server ignored Range requests (HTTP 200); falling back to single stream"
+                            );
+                            let _ = fs::remove_file(&meta_path).await;
+                            let _ = fs::remove_file(&part_path).await;
+                        }
+                        Err(RangeRunError::Fatal(err)) => {
+                            // NEVER delete `.part` or `.part.meta` on transient or mid-download errors,
+                            // so the next invocation resumes from all completed chunks on disk.
+                            return Err(err);
+                        }
                     }
                 }
             }
+
+            let single_existing =
+                if (self.options.resume || refreshes_used > 0) && !meta_path.exists() {
+                    fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
+                } else {
+                    0
+                };
+            match self
+                .download_single_stream(
+                    &current_url,
+                    &headers,
+                    current_send_cookies,
+                    &part_path,
+                    single_existing,
+                    format.content_length.filter(|&n| n > 0),
+                    label,
+                    progress_tx.clone(),
+                )
+                .await
+            {
+                Ok(expected_len) => {
+                    validate_and_commit_part(
+                        &part_path,
+                        &meta_path,
+                        dest_path,
+                        expected_len,
+                        &format.container,
+                    )
+                    .await?;
+                    return Ok(dest_path.to_path_buf());
+                }
+                Err(PluginError::Network {
+                    status: Some(403), ..
+                }) if refresher.is_some() && refreshes_used < MAX_URL_REFRESHES => {
+                    if let Some(r) = refresher {
+                        refreshes_used += 1;
+                        warn!(
+                            label,
+                            format_id = %format.format_id,
+                            attempt = refreshes_used,
+                            "single-stream download returned HTTP 403; refreshing signed URL and resuming .part"
+                        );
+                        let refreshed = r.refresh(&format.format_id).await?;
+                        current_url = refreshed.url;
+                        current_extra_headers = refreshed.headers;
+                        current_send_cookies = refreshed.send_cookies;
+                        continue;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
-
-        let single_existing = if self.options.resume && !meta_path.exists() {
-            fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
-        let expected_len = self
-            .download_single_stream(
-                &format.url,
-                &headers,
-                send_cookies,
-                &part_path,
-                single_existing,
-                format.content_length.filter(|&n| n > 0),
-                label,
-                progress_tx,
-            )
-            .await?;
-
-        validate_and_commit_part(
-            &part_path,
-            &meta_path,
-            dest_path,
-            expected_len,
-            &format.container,
-        )
-        .await?;
-        Ok(dest_path.to_path_buf())
     }
 
     pub(crate) fn build_headers(

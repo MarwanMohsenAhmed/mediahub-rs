@@ -349,3 +349,30 @@ fn parse_video_id_accepts_leading_dash_id() -> Result<(), Box<dyn std::error::Er
     );
     Ok(())
 }
+
+#[test]
+fn locale_config_sets_arabic_hl_optional_gl_and_accept_language(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::clients::{LocaleConfig, VISIONOS};
+
+    let ar_eg = LocaleConfig::new(Some("ar"), Some("eg"));
+    assert_eq!(ar_eg.hl, "ar");
+    assert_eq!(ar_eg.gl.as_deref(), Some("EG"));
+    assert_eq!(ar_eg.accept_language_header(), "ar-EG,ar;q=0.9,en;q=0.8");
+
+    let ctx = VISIONOS.build_context_with_locale(None, &ar_eg);
+    assert_eq!(ctx["client"]["hl"], "ar");
+    assert_eq!(ctx["client"]["gl"], "EG");
+
+    let req = VISIONOS.post_request_with_locale("player", &ctx, None, &ar_eg)?;
+    assert_eq!(
+        req.headers.get("accept-language").map(String::as_str),
+        Some("ar-EG,ar;q=0.9,en;q=0.8")
+    );
+
+    let default_locale = LocaleConfig::default();
+    let default_ctx = VISIONOS.build_context_with_locale(None, &default_locale);
+    assert_eq!(default_ctx["client"]["hl"], "en");
+    assert!(default_ctx["client"].get("gl").is_none());
+    Ok(())
+}

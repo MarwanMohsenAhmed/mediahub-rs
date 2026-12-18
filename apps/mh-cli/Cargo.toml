@@ -12,6 +12,7 @@ name = "mh"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 clap.workspace = true
 mh-cache.workspace = true
 mh-core.workspace = true

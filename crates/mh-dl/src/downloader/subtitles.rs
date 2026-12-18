@@ -1,5 +1,6 @@
-//! Subtitle downloading (VTT/SRT) with inter-track pacing, `Retry-After` + 429
-//! exponential backoff, safe `fmt=vtt` query normalization, and surfaced warnings.
+//! Hardened subtitle downloading (VTT/SRT/JSON3) with adaptive inter-track pacing,
+//! `Retry-After` + HTTP 429 exponential backoff, `fmt=json3` automatic fallback,
+//! HTML entity decoding, rolling ASR line deduplication, and surfaced warnings.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use mh_types::{PluginResult, SubtitleTrack};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
+use serde_json::Value;
 use tokio::fs;
 use tracing::warn;
 use url::Url;
@@ -27,18 +29,28 @@ const SUBTITLE_TRANSIENT_BASE_MS: u64 = 500;
 /// Maximum `Retry-After` sleep honored per attempt (seconds).
 const MAX_RETRY_AFTER_SECS: u64 = 30;
 
+/// Maximum adaptive inter-track cooldown after repeated HTTP 429 hits (milliseconds).
+const MAX_ADAPTIVE_SLEEP_MS: u64 = 10_000;
+
 /// Outcome of [`Downloader::download_subtitles_with_warnings`]: saved sidecar paths plus
 /// any non-fatal warnings for tracks that failed (e.g. HTTP 429) or produced empty output.
 #[derive(Debug, Clone, Default)]
 pub struct SubtitleDownloadResult {
-    /// Successfully written `.vtt` / `.srt` sidecar file paths.
+    /// Successfully written `.vtt` / `.srt` / `.json3` sidecar file paths.
     pub saved: Vec<PathBuf>,
     /// Human-readable warnings for skipped or failed subtitle tracks.
     pub warnings: Vec<String>,
 }
 
+/// Internal fetch result carrying whether a rate-limit (HTTP 429) was observed so
+/// multi-track batches can adaptively slow down subsequent requests.
+struct FetchOutcome {
+    body: String,
+    saw_429: bool,
+}
+
 impl Downloader {
-    /// Downloads matching manual and/or auto-generated subtitle tracks as VTT or SRT files.
+    /// Downloads matching manual and/or auto-generated subtitle tracks as VTT, SRT, or JSON3 files.
     ///
     /// Thin wrapper over [`Self::download_subtitles_with_warnings`] retained for API compatibility.
     #[allow(clippy::too_many_arguments)]
@@ -66,8 +78,9 @@ impl Downloader {
         Ok(res.saved)
     }
 
-    /// Downloads matching manual and/or auto-generated subtitle tracks with inter-track pacing,
-    /// `Retry-After` / HTTP 429 backoff, and explicit per-track failure warnings.
+    /// Downloads matching manual and/or auto-generated subtitle tracks with adaptive inter-track
+    /// pacing, `Retry-After` / HTTP 429 backoff, automatic `fmt=json3` fallback when WebVTT is
+    /// empty/malformed, and explicit per-track failure warnings.
     #[allow(clippy::too_many_arguments)]
     pub async fn download_subtitles_with_warnings(
         &self,
@@ -86,6 +99,8 @@ impl Downloader {
         let safe_stem = sanitize_filename(base_name);
         let target_fmt = if sub_format.eq_ignore_ascii_case("srt") {
             "srt"
+        } else if sub_format.eq_ignore_ascii_case("json3") {
+            "json3"
         } else {
             "vtt"
         };
@@ -99,6 +114,8 @@ impl Downloader {
             .collect();
 
         let mut attempted_requests: usize = 0;
+        let base_sleep_ms = self.options.subtitle_sleep_ms;
+        let mut effective_sleep_ms = base_sleep_ms;
 
         for track in tracks {
             if track.is_auto && !write_auto_subs {
@@ -115,17 +132,66 @@ impl Downloader {
                 continue;
             }
 
-            // Pace back-to-back timedtext requests to avoid YouTube HTTP 429 bursts.
-            if attempted_requests > 0 && self.options.subtitle_sleep_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(self.options.subtitle_sleep_ms)).await;
+            // Pace back-to-back timedtext requests adaptively to avoid YouTube HTTP 429 bursts.
+            if attempted_requests > 0 && effective_sleep_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(effective_sleep_ms)).await;
             }
             attempted_requests += 1;
 
             let kind_label = if track.is_auto { "auto" } else { "manual" };
+
+            if target_fmt == "json3" {
+                let json3_url = ensure_fmt_query(&track.url, "json3");
+                match self.fetch_subtitle_text(&track.lang, &json3_url).await {
+                    Ok(outcome) => {
+                        adjust_adaptive_sleep(
+                            &mut effective_sleep_ms,
+                            base_sleep_ms,
+                            outcome.saw_429,
+                        );
+                        if outcome.body.trim().is_empty() {
+                            let msg = format!(
+                                "subtitle '{}' ({kind_label}): empty json3 response body; skipped",
+                                track.lang
+                            );
+                            warn!(lang = %track.lang, kind = kind_label, "{msg}");
+                            out.warnings.push(msg);
+                            continue;
+                        }
+                        let dest = build_sub_path(
+                            output_dir,
+                            &safe_stem,
+                            &track.lang,
+                            track.is_auto,
+                            write_subs,
+                            &manual_langs,
+                            &lang_key,
+                            "json3",
+                        );
+                        atomic_write_file(&dest, outcome.body.as_bytes()).await?;
+                        out.saved.push(dest);
+                    }
+                    Err((reason, saw_429)) => {
+                        adjust_adaptive_sleep(&mut effective_sleep_ms, base_sleep_ms, saw_429);
+                        let msg = format!(
+                            "subtitle '{}' ({kind_label}): {reason}; skipped",
+                            track.lang
+                        );
+                        warn!(lang = %track.lang, kind = kind_label, "{msg}");
+                        out.warnings.push(msg);
+                    }
+                }
+                continue;
+            }
+
             let fetch_url = ensure_vtt_query(&track.url);
-            let body = match self.fetch_subtitle_text(&track.lang, &fetch_url).await {
-                Ok(text) => text,
-                Err(reason) => {
+            let mut vtt_body = match self.fetch_subtitle_text(&track.lang, &fetch_url).await {
+                Ok(outcome) => {
+                    adjust_adaptive_sleep(&mut effective_sleep_ms, base_sleep_ms, outcome.saw_429);
+                    outcome.body
+                }
+                Err((reason, saw_429)) => {
+                    adjust_adaptive_sleep(&mut effective_sleep_ms, base_sleep_ms, saw_429);
                     let msg = format!(
                         "subtitle '{}' ({kind_label}): {reason}; skipped",
                         track.lang
@@ -135,7 +201,23 @@ impl Downloader {
                     continue;
                 }
             };
-            if body.trim().is_empty() {
+
+            // If VTT returned empty or non-WebVTT content (e.g. XML/JSON quirk), fall back to `fmt=json3`.
+            if vtt_body.trim().is_empty() || !looks_like_webvtt(&vtt_body) {
+                let json3_url = ensure_fmt_query(&track.url, "json3");
+                if let Ok(json3_outcome) = self.fetch_subtitle_text(&track.lang, &json3_url).await {
+                    adjust_adaptive_sleep(
+                        &mut effective_sleep_ms,
+                        base_sleep_ms,
+                        json3_outcome.saw_429,
+                    );
+                    if let Some(converted) = json3_to_vtt(&json3_outcome.body) {
+                        vtt_body = converted;
+                    }
+                }
+            }
+
+            if vtt_body.trim().is_empty() {
                 let msg = format!(
                     "subtitle '{}' ({kind_label}): empty response body; skipped",
                     track.lang
@@ -146,9 +228,9 @@ impl Downloader {
             }
 
             let content = if target_fmt == "srt" {
-                vtt_to_srt(&body)
+                vtt_to_srt(&vtt_body)
             } else {
-                body
+                vtt_body
             };
             if content.trim().is_empty() {
                 let msg = format!(
@@ -160,13 +242,16 @@ impl Downloader {
                 continue;
             }
 
-            let safe_lang = sanitize_filename(&track.lang);
-            let file_name = if track.is_auto && write_subs && manual_langs.contains(&lang_key) {
-                format!("{safe_stem}.{safe_lang}.auto.{target_fmt}")
-            } else {
-                format!("{safe_stem}.{safe_lang}.{target_fmt}")
-            };
-            let dest = output_dir.join(file_name);
+            let dest = build_sub_path(
+                output_dir,
+                &safe_stem,
+                &track.lang,
+                track.is_auto,
+                write_subs,
+                &manual_langs,
+                &lang_key,
+                target_fmt,
+            );
             atomic_write_file(&dest, content.as_bytes()).await?;
             out.saved.push(dest);
         }
@@ -174,15 +259,25 @@ impl Downloader {
         Ok(out)
     }
 
-    async fn fetch_subtitle_text(&self, lang: &str, url: &str) -> Result<String, String> {
+    async fn fetch_subtitle_text(
+        &self,
+        lang: &str,
+        url: &str,
+    ) -> Result<FetchOutcome, (String, bool)> {
         let client = self.net.cookieless_client();
+        let mut saw_429 = false;
         for attempt in 0..=MAX_SUBTITLE_RETRIES {
             match client.get(url).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if resp.status().is_success() {
                         match resp.text().await {
-                            Ok(text) => return Ok(text),
+                            Ok(text) => {
+                                return Ok(FetchOutcome {
+                                    body: text,
+                                    saw_429,
+                                })
+                            }
                             Err(err) => {
                                 if attempt < MAX_SUBTITLE_RETRIES {
                                     let delay = subtitle_backoff(attempt, false, None);
@@ -196,11 +291,14 @@ impl Downloader {
                                     tokio::time::sleep(delay).await;
                                     continue;
                                 }
-                                return Err(format!("body read failed: {err}"));
+                                return Err((format!("body read failed: {err}"), saw_429));
                             }
                         }
                     }
                     let is_rate_limited = status == 429;
+                    if is_rate_limited {
+                        saw_429 = true;
+                    }
                     let retryable = is_rate_limited || status >= 500;
                     if retryable && attempt < MAX_SUBTITLE_RETRIES {
                         let retry_after = parse_retry_after_secs(resp.headers());
@@ -215,7 +313,7 @@ impl Downloader {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(format!("HTTP {status} after {attempt} retries"));
+                    return Err((format!("HTTP {status} after {attempt} retries"), saw_429));
                 }
                 Err(err) => {
                     if attempt < MAX_SUBTITLE_RETRIES {
@@ -230,12 +328,50 @@ impl Downloader {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(format!("request failed: {err}"));
+                    return Err((format!("request failed: {err}"), saw_429));
                 }
             }
         }
-        Err("exhausted subtitle retries".to_string())
+        Err(("exhausted subtitle retries".to_string(), saw_429))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sub_path(
+    output_dir: &Path,
+    safe_stem: &str,
+    track_lang: &str,
+    is_auto: bool,
+    write_subs: bool,
+    manual_langs: &HashSet<String>,
+    lang_key: &str,
+    target_fmt: &str,
+) -> PathBuf {
+    let safe_lang = sanitize_filename(track_lang);
+    let file_name = if is_auto && write_subs && manual_langs.contains(lang_key) {
+        format!("{safe_stem}.{safe_lang}.auto.{target_fmt}")
+    } else {
+        format!("{safe_stem}.{safe_lang}.{target_fmt}")
+    };
+    output_dir.join(file_name)
+}
+
+fn adjust_adaptive_sleep(effective_sleep_ms: &mut u64, base_sleep_ms: u64, saw_429: bool) {
+    if base_sleep_ms == 0 {
+        return;
+    }
+    if saw_429 {
+        *effective_sleep_ms = effective_sleep_ms
+            .saturating_mul(2)
+            .clamp(base_sleep_ms, MAX_ADAPTIVE_SLEEP_MS);
+    } else if *effective_sleep_ms > base_sleep_ms {
+        *effective_sleep_ms = (*effective_sleep_ms / 2).max(base_sleep_ms);
+    }
+}
+
+fn looks_like_webvtt(body: &str) -> bool {
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
+    trimmed.starts_with("WEBVTT") || trimmed.contains("-->")
 }
 
 /// Parses a numeric `Retry-After` header in seconds, clamped to `1..=30` seconds.
@@ -269,11 +405,16 @@ fn subtitle_backoff(attempt: u32, is_429: bool, retry_after_secs: Option<u64>) -
 /// Ensures the timedtext URL requests `fmt=vtt`, replacing any pre-existing `fmt=` value
 /// (such as `fmt=srv3` or `fmt=json3`) so WebVTT parsing and SRT conversion never receive XML/JSON.
 pub(crate) fn ensure_vtt_query(raw_url: &str) -> String {
+    ensure_fmt_query(raw_url, "vtt")
+}
+
+/// Replaces or appends `fmt=<target>` on a YouTube timedtext URL cleanly.
+pub(crate) fn ensure_fmt_query(raw_url: &str, target_fmt: &str) -> String {
     let Ok(mut parsed) = Url::parse(raw_url) else {
         return if raw_url.contains('?') {
-            format!("{raw_url}&fmt=vtt")
+            format!("{raw_url}&fmt={target_fmt}")
         } else {
-            format!("{raw_url}?fmt=vtt")
+            format!("{raw_url}?fmt={target_fmt}")
         };
     };
     let pairs: Vec<(String, String)> = parsed
@@ -287,7 +428,7 @@ pub(crate) fn ensure_vtt_query(raw_url: &str) -> String {
         for (k, v) in pairs {
             qp.append_pair(&k, &v);
         }
-        qp.append_pair("fmt", "vtt");
+        qp.append_pair("fmt", target_fmt);
     }
     parsed.into()
 }
@@ -307,11 +448,72 @@ fn sub_lang_matches(track_lang: &str, requested: &[String]) -> bool {
     })
 }
 
-/// Converts a WebVTT subtitle document into standard SubRip (`.srt`) format.
+/// Converts a YouTube `json3` timedtext payload into a valid WebVTT document.
+///
+/// Returns `None` if the input is not valid JSON or contains no textual subtitle events.
+pub fn json3_to_vtt(raw_json: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(raw_json).ok()?;
+    let events = root.get("events")?.as_array()?;
+    let mut out = String::from("WEBVTT\n\n");
+    let mut count = 0usize;
+
+    for ev in events {
+        let Some(start_ms) = ev.get("tStartMs").and_then(Value::as_u64) else {
+            continue;
+        };
+        let dur_ms = ev
+            .get("dDurationMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(2_000)
+            .max(100);
+        let Some(segs) = ev.get("segs").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut text = String::new();
+        for seg in segs {
+            if let Some(piece) = seg.get("utf8").and_then(Value::as_str) {
+                text.push_str(piece);
+            }
+        }
+        let cleaned = decode_html_entities(text.trim());
+        if cleaned.is_empty() {
+            continue;
+        }
+        let start_ts = format_vtt_ms(start_ms);
+        let end_ts = format_vtt_ms(start_ms.saturating_add(dur_ms));
+        use std::fmt::Write as _;
+        let _ = writeln!(&mut out, "{start_ts} --> {end_ts}");
+        let _ = writeln!(&mut out, "{cleaned}\n");
+        count += 1;
+    }
+
+    if count == 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn format_vtt_ms(total_ms: u64) -> String {
+    let ms = total_ms % 1000;
+    let total_secs = total_ms / 1000;
+    let secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let mins = total_mins % 60;
+    let hrs = total_mins / 60;
+    format!("{hrs:02}:{mins:02}:{secs:02}.{ms:03}")
+}
+
+/// Converts a WebVTT subtitle document into standard SubRip (`.srt`) format,
+/// decoding common HTML entities and deduplicating consecutive rolling ASR cue lines.
 pub fn vtt_to_srt(vtt: &str) -> String {
-    let normalized = vtt.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = vtt
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut out = String::new();
     let mut cue_idx: u64 = 1;
+    let mut prev_emitted_line: Option<String> = None;
 
     for block in normalized.split("\n\n") {
         let lines: Vec<&str> = block
@@ -347,14 +549,31 @@ pub fn vtt_to_srt(vtt: &str) -> String {
         let start_srt = normalize_srt_timestamp(start_raw.trim());
         let end_srt = normalize_srt_timestamp(end_raw);
 
-        let text_lines: Vec<String> = lines[time_pos + 1..]
+        let mut text_lines: Vec<String> = lines[time_pos + 1..]
             .iter()
-            .map(|l| strip_vtt_tags(l))
+            .map(|l| decode_html_entities(&strip_vtt_tags(l)))
             .filter(|l| !l.is_empty())
             .collect();
+
+        // Deduplicate rolling ASR captions where line 0 repeats the previous cue's final line.
+        if text_lines.len() >= 2 {
+            if let Some(prev) = &prev_emitted_line {
+                if text_lines[0] == *prev {
+                    text_lines.remove(0);
+                }
+            }
+        } else if text_lines.len() == 1 {
+            if let Some(prev) = &prev_emitted_line {
+                if text_lines[0] == *prev {
+                    continue;
+                }
+            }
+        }
+
         if text_lines.is_empty() {
             continue;
         }
+        prev_emitted_line = text_lines.last().cloned();
 
         use std::fmt::Write as _;
         let _ = writeln!(&mut out, "{cue_idx}");
@@ -391,4 +610,18 @@ fn strip_vtt_tags(line: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
 }

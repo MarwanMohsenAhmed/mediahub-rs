@@ -2,6 +2,7 @@
 //!
 //! Features:
 //! - Multi-client fallback matrix (`VISIONOS`, `IOS_PRODUCER`, `TV_SAMSUNG`, `WEB`)
+//! - Configurable `hl`/`gl` locale support (e.g. `--hl ar --gl EG`)
 //! - Direct-URL format extraction with full [`mh_types::FormatProvenance`]
 //! - Pluggable Proof-of-Origin (`PoTokenProvider`: static token + `bgutil` HTTP)
 //! - Typed errors for signature decipher, PO token, and SABR requirements
@@ -16,6 +17,7 @@ pub mod po_token;
 pub mod search;
 
 use async_trait::async_trait;
+use clients::LocaleConfig;
 use mh_types::{
     Capabilities, ExtractResult, FeedPage, HostServices, PluginManifest, PluginResult, SitePlugin,
 };
@@ -27,17 +29,23 @@ use url::Url;
 pub struct YouTubePlugin {
     manifest: PluginManifest,
     po_token_provider: Arc<dyn PoTokenProvider>,
+    locale: LocaleConfig,
 }
 
 impl YouTubePlugin {
     /// Creates a new `YouTubePlugin` instance using the default environment PO-token provider
-    /// (`MH_PO_TOKEN` / `MH_PO_TOKEN_URL`).
+    /// (`MH_PO_TOKEN` / `MH_PO_TOKEN_URL`) and default locale (`hl = "en"`, `gl = None`).
     pub fn new() -> Self {
-        Self::with_po_token_provider(Arc::new(EnvPoTokenProvider))
+        Self::with_config(Arc::new(EnvPoTokenProvider), LocaleConfig::default())
     }
 
     /// Creates a new `YouTubePlugin` instance with an explicit [`PoTokenProvider`].
     pub fn with_po_token_provider(po_token_provider: Arc<dyn PoTokenProvider>) -> Self {
+        Self::with_config(po_token_provider, LocaleConfig::default())
+    }
+
+    /// Creates a new `YouTubePlugin` instance with explicit [`PoTokenProvider`] and [`LocaleConfig`].
+    pub fn with_config(po_token_provider: Arc<dyn PoTokenProvider>, locale: LocaleConfig) -> Self {
         Self {
             manifest: PluginManifest {
                 id: "youtube".to_string(),
@@ -62,6 +70,7 @@ impl YouTubePlugin {
                 },
             },
             po_token_provider,
+            locale,
         }
     }
 }
@@ -94,7 +103,13 @@ impl SitePlugin for YouTubePlugin {
     }
 
     async fn extract(&self, url: &str, host: &dyn HostServices) -> PluginResult<ExtractResult> {
-        player::extract_video_with_po_token(url, host, Some(self.po_token_provider.as_ref())).await
+        player::extract_video_with_options(
+            url,
+            host,
+            Some(self.po_token_provider.as_ref()),
+            &self.locale,
+        )
+        .await
     }
 
     async fn search(
@@ -103,7 +118,7 @@ impl SitePlugin for YouTubePlugin {
         continuation: Option<&str>,
         host: &dyn HostServices,
     ) -> PluginResult<FeedPage> {
-        search::search_youtube(query, continuation, host).await
+        search::search_youtube_with_locale(query, continuation, host, &self.locale).await
     }
 
     async fn browse(
@@ -112,6 +127,6 @@ impl SitePlugin for YouTubePlugin {
         continuation: Option<&str>,
         host: &dyn HostServices,
     ) -> PluginResult<FeedPage> {
-        browse::browse_youtube(url_or_id, continuation, host).await
+        browse::browse_youtube_with_locale(url_or_id, continuation, host, &self.locale).await
     }
 }

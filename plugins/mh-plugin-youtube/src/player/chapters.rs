@@ -3,23 +3,24 @@
 use mh_types::{Chapter, HostServices};
 use serde_json::{json, Value};
 
-use crate::clients::WEB;
+use crate::clients::{LocaleConfig, WEB};
 use crate::json_walk::{walk_array, walk_text, walk_u64};
 
 /// Fetches chapter markers from InnerTube `/youtubei/v1/next` (`macroMarkersListRenderer`
-/// engagement panels and player-bar `chapterRenderer` markers).
+/// engagement panels and player-bar `chapterRenderer` markers) using `locale`.
 pub(crate) async fn fetch_next_chapters(
     video_id: &str,
     visitor_data: Option<&str>,
     duration_secs: Option<u64>,
+    locale: &LocaleConfig,
     host: &dyn HostServices,
 ) -> Option<Vec<Chapter>> {
     let payload = json!({
-        "context": WEB.build_context_with_visitor(visitor_data),
+        "context": WEB.build_context_with_locale(visitor_data, locale),
         "videoId": video_id,
     });
     let req = WEB
-        .post_request_with_visitor("next", &payload, visitor_data)
+        .post_request_with_locale("next", &payload, visitor_data, locale)
         .ok()?
         .with_cookies(false)
         .with_timeout_secs(10);

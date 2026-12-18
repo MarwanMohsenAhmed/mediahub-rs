@@ -17,10 +17,11 @@ use args::{normalize_cli_args, Cli, Commands, PluginCommands};
 use clap::Parser;
 use cmd_download::{download_single_video, run_batch_download, DownloadParams};
 use mh_cache::DiskCache;
-use mh_core::{Dispatcher, FormatPreset, PluginRegistry};
-use mh_dl::{DownloadOptions, Downloader};
+use mh_core::{AudioCodecPref, Dispatcher, FormatPreset, PluginRegistry};
+use mh_dl::{parse_download_section, AudioCodecChoice, DownloadOptions, Downloader, MergeFormat};
 use mh_net::{CookieJar, NetClient, NetConfig, NetHost};
 use mh_plugin_youtube::{
+    clients::LocaleConfig,
     po_token::{build_po_token_provider, PoTokenProvider},
     YouTubePlugin,
 };
@@ -58,7 +59,8 @@ fn main() -> ExitCode {
     {
         let po_provider =
             build_po_token_provider(cli.po_token.as_deref(), cli.po_token_url.as_deref());
-        let registry = build_registry(po_provider);
+        let locale = LocaleConfig::new(Some(&cli.hl), cli.gl.as_deref());
+        let registry = build_registry(po_provider, locale);
         if cli.json {
             let manifests = registry.list_manifests();
             match serde_json::to_string_pretty(&manifests) {
@@ -136,8 +138,12 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let host = Arc::new(NetHost::new(net_client.clone(), Some(cache)));
     let po_provider = build_po_token_provider(cli.po_token.as_deref(), cli.po_token_url.as_deref());
-    let registry = build_registry(Arc::clone(&po_provider));
-    let dispatcher = Dispatcher::new(registry, Arc::clone(&host) as Arc<dyn HostServices>);
+    let locale = LocaleConfig::new(Some(&cli.hl), cli.gl.as_deref());
+    let registry = build_registry(Arc::clone(&po_provider), locale.clone());
+    let dispatcher = Arc::new(Dispatcher::new(
+        registry,
+        Arc::clone(&host) as Arc<dyn HostServices>,
+    ));
 
     match cli.command {
         Commands::Info { url } => {
@@ -246,6 +252,9 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             preset,
             format,
             audio_lang,
+            merge_format,
+            audio_codec,
+            download_sections,
             output,
             concurrency,
             ffmpeg,
@@ -264,6 +273,13 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let selector_str = format.as_deref().unwrap_or(&preset);
             let parsed_preset = FormatPreset::parse(selector_str)?;
+            let parsed_merge = MergeFormat::parse(&merge_format)?;
+            let parsed_audio_codec = AudioCodecChoice::parse(&audio_codec)?;
+            let parsed_audio_pref = AudioCodecPref::parse(&audio_codec)?;
+            let parsed_section = match download_sections.as_deref() {
+                Some(spec) => Some(parse_download_section(spec)?),
+                None => None,
+            };
             let parsed_sub_langs: Vec<String> = sub_langs
                 .split(',')
                 .map(str::trim)
@@ -284,6 +300,11 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let params = DownloadParams {
                 preset: parsed_preset,
                 audio_lang,
+                merge_format: parsed_merge,
+                audio_codec: parsed_audio_codec,
+                audio_codec_pref: parsed_audio_pref,
+                section: parsed_section,
+                locale,
                 output,
                 write_subs,
                 write_auto_subs,
@@ -353,8 +374,8 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn build_registry(provider: Arc<dyn PoTokenProvider>) -> PluginRegistry {
+fn build_registry(provider: Arc<dyn PoTokenProvider>, locale: LocaleConfig) -> PluginRegistry {
     let mut registry = PluginRegistry::new();
-    registry.register(Arc::new(YouTubePlugin::with_po_token_provider(provider)));
+    registry.register(Arc::new(YouTubePlugin::with_config(provider, locale)));
     registry
 }

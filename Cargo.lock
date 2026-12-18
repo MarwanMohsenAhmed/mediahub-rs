@@ -736,6 +736,7 @@ dependencies = [
 name = "mh-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "libc",
  "mh-cache",
@@ -765,11 +766,13 @@ dependencies = [
 name = "mh-dl"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "futures-util",
  "mh-core",
  "mh-net",
  "mh-types",
  "reqwest",
+ "serde_json",
  "tokio",
  "tracing",
  "url",

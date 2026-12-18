@@ -1,10 +1,70 @@
-//! InnerTube client profile definitions and 2026 JS-less fallback matrix.
+//! InnerTube client profile definitions, locale (`hl`/`gl`) configuration,
+//! and the 2026 JS-less fallback matrix.
 
 use mh_types::{HttpRequest, PluginResult};
 use serde_json::{json, Value};
 
 /// Base InnerTube API origin.
 pub const INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
+
+/// InnerTube UI language (`hl`) and optional country/region (`gl`) configuration.
+///
+/// Defaults to `hl = "en"` and `gl = None` (omitting `gl` so YouTube infers country
+/// from the caller's IP unless explicitly requested, e.g. `--hl ar --gl EG`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocaleConfig {
+    /// Interface language sent in `context.client.hl` (e.g. `"en"`, `"ar"`, `"ar-EG"`).
+    pub hl: String,
+    /// Optional ISO-3166-1 alpha-2 country code sent in `context.client.gl` (e.g. `"EG"`, `"SA"`).
+    pub gl: Option<String>,
+}
+
+impl Default for LocaleConfig {
+    fn default() -> Self {
+        Self {
+            hl: "en".to_string(),
+            gl: None,
+        }
+    }
+}
+
+impl LocaleConfig {
+    /// Builds a normalized [`LocaleConfig`] from optional CLI inputs.
+    pub fn new(hl: Option<&str>, gl: Option<&str>) -> Self {
+        let normalized_hl = hl
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "en".to_string());
+        let normalized_gl = gl
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase());
+        Self {
+            hl: normalized_hl,
+            gl: normalized_gl,
+        }
+    }
+
+    /// Computes a coherent HTTP `Accept-Language` header matching `hl` (and optional `gl`).
+    pub fn accept_language_header(&self) -> String {
+        let hl = self.hl.trim();
+        if hl.eq_ignore_ascii_case("en") {
+            return "en-US,en;q=0.9".to_string();
+        }
+        let base = hl.split(['-', '_']).next().unwrap_or(hl);
+        if let Some(gl) = self.gl.as_deref().filter(|g| !g.is_empty()) {
+            if !hl.contains('-') && !hl.contains('_') {
+                return format!("{base}-{gl},{base};q=0.9,en;q=0.8");
+            }
+        }
+        if base.eq_ignore_ascii_case(hl) {
+            format!("{hl},en;q=0.9")
+        } else {
+            format!("{hl},{base};q=0.9,en;q=0.8")
+        }
+    }
+}
 
 /// Static configuration for a single InnerTube client profile.
 #[derive(Debug, Clone, Copy)]
@@ -158,19 +218,33 @@ pub const PROGRESSIVE_PROBE_CLIENTS: &[InnerTubeClient] = &[IOS_PRODUCER, TV_SAM
 impl InnerTubeClient {
     /// Builds the `context` JSON object required by InnerTube endpoints without `visitorData`.
     pub fn build_context(&self) -> Value {
-        self.build_context_with_visitor(None)
+        self.build_context_with_locale(None, &LocaleConfig::default())
     }
 
-    /// Builds the `context` JSON object with an optional `visitorData` session token.
-    ///
-    /// Deliberately omits hardcoded `gl` so YouTube infers country from the caller's IP
-    /// instead of flagging geo-mismatched requests.
+    /// Builds the `context` JSON object with an optional `visitorData` session token
+    /// using the default locale (`hl = "en"`, `gl = None`).
     pub fn build_context_with_visitor(&self, visitor_data: Option<&str>) -> Value {
+        self.build_context_with_locale(visitor_data, &LocaleConfig::default())
+    }
+
+    /// Builds the `context` JSON object with an optional `visitorData` token and explicit
+    /// [`LocaleConfig`] (`hl` and optional `gl`).
+    ///
+    /// When `locale.gl` is `None`, `gl` is omitted so YouTube infers country from the caller's IP
+    /// instead of flagging geo-mismatched requests.
+    pub fn build_context_with_locale(
+        &self,
+        visitor_data: Option<&str>,
+        locale: &LocaleConfig,
+    ) -> Value {
         let mut client = serde_json::Map::new();
         client.insert("clientName".to_string(), json!(self.name));
         client.insert("clientVersion".to_string(), json!(self.version));
-        client.insert("hl".to_string(), json!("en"));
+        client.insert("hl".to_string(), json!(locale.hl));
 
+        if let Some(gl) = locale.gl.as_deref().filter(|s| !s.is_empty()) {
+            client.insert("gl".to_string(), json!(gl));
+        }
         if let Some(vd) = visitor_data.filter(|s| !s.is_empty()) {
             client.insert("visitorData".to_string(), json!(vd));
         }
@@ -196,19 +270,30 @@ impl InnerTubeClient {
 
     /// Constructs a client-coherent InnerTube `POST` request without `visitorData`.
     pub fn post_request(&self, endpoint: &str, payload: &Value) -> PluginResult<HttpRequest> {
-        self.post_request_with_visitor(endpoint, payload, None)
+        self.post_request_with_locale(endpoint, payload, None, &LocaleConfig::default())
     }
 
-    /// Constructs a client-coherent InnerTube `POST` request for `endpoint`
-    /// (e.g. `"player"`, `"search"`, `"browse"`, `"visitor_id"`).
-    ///
-    /// Only web/TV clients send `Origin`, `Referer`, and cookies; native clients
-    /// omit them to match real mobile/VR/visionOS traffic.
+    /// Constructs a client-coherent InnerTube `POST` request with default locale.
     pub fn post_request_with_visitor(
         &self,
         endpoint: &str,
         payload: &Value,
         visitor_data: Option<&str>,
+    ) -> PluginResult<HttpRequest> {
+        self.post_request_with_locale(endpoint, payload, visitor_data, &LocaleConfig::default())
+    }
+
+    /// Constructs a client-coherent InnerTube `POST` request for `endpoint`
+    /// (e.g. `"player"`, `"search"`, `"browse"`, `"visitor_id"`) honoring [`LocaleConfig`].
+    ///
+    /// Only web/TV clients send `Origin`, `Referer`, and cookies; native clients
+    /// omit them to match real mobile/VR/visionOS traffic.
+    pub fn post_request_with_locale(
+        &self,
+        endpoint: &str,
+        payload: &Value,
+        visitor_data: Option<&str>,
+        locale: &LocaleConfig,
     ) -> PluginResult<HttpRequest> {
         let url = format!("{INNERTUBE_BASE}/{endpoint}?prettyPrint=false");
         let mut req = HttpRequest::post_json(url, payload)?
@@ -216,7 +301,7 @@ impl InnerTubeClient {
             .with_header("user-agent", self.user_agent)
             .with_header("x-youtube-client-name", self.header_id)
             .with_header("x-youtube-client-version", self.version)
-            .with_header("accept-language", "en-US,en;q=0.9");
+            .with_header("accept-language", locale.accept_language_header());
         if self.send_web_headers {
             req = req
                 .with_header("origin", "https://www.youtube.com")

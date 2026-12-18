@@ -14,7 +14,7 @@ pub const DEFAULT_SLEEP_SUBTITLES_MS: u64 = 1_200;
     version,
     about = "MediaHub — fast, plugin-based Rust media extractor and downloader",
     long_about = "MediaHub (mh) is a fast, native Rust media extraction engine and CLI.\n\nAll machine-readable --json output is written cleanly to stdout;\nprogress bars, warnings, and debug logs are always written to stderr.",
-    after_help = "EXAMPLES:\n  mh info \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh info dQw4w9WgXcQ\n  mh info -H0R6mmfA80\n  mh formats \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh search \"El Waili\" --limit 5\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p --embed-subs --embed-chapters -o downloads\n  mh download \"https://www.youtube.com/watch?v=0e3GPea1Tyg\" 1080p --audio-lang es -o downloads\n  mh download \"https://www.youtube.com/playlist?list=PL...\" 720p --playlist-items 1-5 --ignore-errors --download-archive archive.txt -o downloads"
+    after_help = "EXAMPLES:\n  mh info \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh info dQw4w9WgXcQ\n  mh info -H0R6mmfA80\n  mh --hl ar --gl EG search \"El Waili\" --limit 5\n  mh download dQw4w9WgXcQ 1080p --merge-format mp4 --audio-codec aac -o downloads\n  mh download dQw4w9WgXcQ 720p --download-sections \"*00:10-00:45\" -o downloads\n  mh download dQw4w9WgXcQ audio --audio-codec mp3 -o downloads"
 )]
 pub struct Cli {
     /// Path to a Netscape cookies.txt file (only sent to cookie-capable clients).
@@ -32,6 +32,14 @@ pub struct Cli {
     /// Base URL of a bgutil-compatible HTTP PO-token provider (overrides MH_PO_TOKEN_URL, e.g. http://127.0.0.1:4416).
     #[arg(long, global = true, value_name = "URL")]
     pub po_token_url: Option<String>,
+
+    /// YouTube InnerTube UI language (`hl`, e.g. "en", "ar", "ar-EG"; default: "en").
+    #[arg(long, global = true, default_value = "en", value_name = "LANG")]
+    pub hl: String,
+
+    /// Optional YouTube InnerTube region/country code (`gl`, e.g. "EG", "SA", "US").
+    #[arg(long, global = true, value_name = "REGION")]
+    pub gl: Option<String>,
 
     /// Emit machine-readable JSON output on stdout (logs/warnings stay on stderr).
     #[arg(long, global = true)]
@@ -66,7 +74,7 @@ pub enum Commands {
     },
     /// Search a plugin (default: youtube) for videos, channels, and playlists.
     #[command(
-        after_help = "EXAMPLES:\n  mh search \"El Waili\" --limit 5\n  mh search \"lofi hip hop\" --limit 10 --json"
+        after_help = "EXAMPLES:\n  mh search \"El Waili\" --limit 5\n  mh --hl ar --gl EG search \"lofi hip hop\" --limit 10 --json"
     )]
     Search {
         /// Search query text (supports Arabic, Franco, English, and typos).
@@ -95,10 +103,10 @@ pub enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Download a video, playlist, or channel with .part resume, HLS, subtitles, and metadata embedding.
+    /// Download a video, playlist, or channel with dynamic .part resume, 403 refresh, HLS, clips, subtitles, and muxing.
     #[command(
-        long_about = "Download a media URL, playlist, or channel using a format preset or explicit format IDs.\n\nPresets & Selectors:\n  best         Highest-resolution video + best audio (ffmpeg -c copy mux)\n  progressive  Single pre-muxed video+audio stream (no ffmpeg required)\n  audio        Best audio-only stream (Opus preferred over M4A)\n  <height>p    Cap resolution, e.g. 2160p, 1080p, 720p, 480p, 360p\n  <id>         Explicit single format ID from `mh formats` (e.g. 18, 251, 140-drc)\n  <vid>+<aid>  Explicit adaptive video+audio pair (e.g. 137+251, 248+251-0)\n\nInterrupted downloads preserve .part and .part.meta (1 MiB chunk bitmap)\nand resume automatically on rerun unless --no-resume is passed.",
-        after_help = "EXAMPLES:\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p -o downloads\n  mh download -H0R6mmfA80 480p -o downloads\n  mh download dQw4w9WgXcQ -f 137+251 -o downloads\n  mh download \"https://www.youtube.com/watch?v=0e3GPea1Tyg\" 720p --audio-lang es -o downloads\n  mh download \"https://www.youtube.com/watch?v=aircAruvnKk\" 720p --embed-subs --embed-chapters -o downloads\n  mh download \"https://www.youtube.com/playlist?list=PL...\" 720p --playlist-items 1-5 --ignore-errors --download-archive done.txt -o downloads"
+        long_about = "Download a media URL, playlist, or channel using a format preset or explicit format IDs.\n\nPresets & Selectors:\n  best         Highest-resolution video + best audio (ffmpeg -c copy mux)\n  progressive  Single pre-muxed video+audio stream (no ffmpeg required)\n  audio        Best audio-only stream (Opus preferred over M4A)\n  <height>p    Cap resolution, e.g. 2160p, 1080p, 720p, 480p, 360p\n  <id>         Explicit single format ID from `mh formats` (e.g. 18, 251, 140-drc)\n  <vid>+<aid>  Explicit adaptive video+audio pair (e.g. 137+251, 248+251-0)\n\nInterrupted downloads preserve .part and .part.meta (dynamic chunk bitmap)\nand resume automatically on rerun unless --no-resume is passed.",
+        after_help = "EXAMPLES:\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p --merge-format mp4 -o downloads\n  mh download -H0R6mmfA80 480p --download-sections \"*00:10-00:45\" -o downloads\n  mh download dQw4w9WgXcQ audio --audio-codec mp3 -o downloads\n  mh download \"https://www.youtube.com/watch?v=0e3GPea1Tyg\" 720p --audio-lang es -o downloads\n  mh download \"https://www.youtube.com/playlist?list=PL...\" 720p --playlist-items 1-5 --ignore-errors --download-archive done.txt -o downloads"
     )]
     Download {
         /// Video, playlist, or channel URL, schemeless URL, or 11-character YouTube video ID.
@@ -112,13 +120,22 @@ pub enum Commands {
         /// Preferred audio language code for multi-audio videos (e.g. "en", "es", "ar", "orig").
         #[arg(long, value_name = "LANG")]
         audio_lang: Option<String>,
+        /// Target output container for merged/remuxed files: auto (default), mp4, mkv, or webm.
+        #[arg(long, default_value = "auto", value_name = "FMT")]
+        merge_format: String,
+        /// Target audio codec: copy (default), opus, aac (or m4a), mp3, or flac.
+        #[arg(long, default_value = "copy", value_name = "CODEC")]
+        audio_codec: String,
+        /// Trim download to a time section (e.g. "*00:10-00:45", "*1:00-inf", "*-00:30").
+        #[arg(long, value_name = "SPEC")]
+        download_sections: Option<String>,
         /// Output directory (created automatically if missing; default: current directory).
         #[arg(short, long, default_value = ".", value_name = "DIR")]
         output: PathBuf,
-        /// Concurrent 1 MiB byte-range or HLS fragment workers.
+        /// Concurrent dynamic byte-range or HLS fragment workers.
         #[arg(short = 'j', long, default_value_t = 4, value_name = "N")]
         concurrency: usize,
-        /// Path or command name for ffmpeg (required for adaptive muxing and embedding).
+        /// Path or command name for ffmpeg (required for adaptive muxing, clipping, and transcoding).
         #[arg(long, default_value = "ffmpeg", value_name = "BIN")]
         ffmpeg: String,
         /// Discard any existing .part/.part.meta files and download from scratch.
@@ -133,7 +150,7 @@ pub enum Commands {
         /// Comma-separated subtitle language codes (e.g. "en,ar" or "all"; default: "en").
         #[arg(long, default_value = "en", value_name = "LANGS")]
         sub_langs: String,
-        /// Subtitle output format: "vtt" (default) or "srt".
+        /// Subtitle output format: "vtt" (default), "srt", or "json3".
         #[arg(long, default_value = "vtt", value_name = "FMT")]
         sub_format: String,
         /// Inter-track pacing delay in milliseconds between subtitle requests (0 disables).
@@ -245,9 +262,14 @@ fn is_value_taking_option(flag: &str) -> bool {
             | "--cache-dir"
             | "--po-token"
             | "--po-token-url"
+            | "--hl"
+            | "--gl"
             | "-f"
             | "--format"
             | "--audio-lang"
+            | "--merge-format"
+            | "--audio-codec"
+            | "--download-sections"
             | "-o"
             | "--output"
             | "-j"
@@ -288,21 +310,39 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let cli = Cli::try_parse_from(norm(&[
             "mh",
+            "--hl",
+            "ar",
+            "--gl",
+            "EG",
             "download",
             "-H0R6mmfA80",
             "480p",
+            "--merge-format",
+            "mp4",
+            "--audio-codec",
+            "aac",
+            "--download-sections",
+            "*00:10-00:45",
             "-o",
             "downloads",
         ]))?;
+        assert_eq!(cli.hl, "ar");
+        assert_eq!(cli.gl.as_deref(), Some("EG"));
         match cli.command {
             Commands::Download {
                 url,
                 preset,
+                merge_format,
+                audio_codec,
+                download_sections,
                 output,
                 ..
             } => {
                 assert_eq!(url, "https://www.youtube.com/watch?v=-H0R6mmfA80");
                 assert_eq!(preset, "480p");
+                assert_eq!(merge_format, "mp4");
+                assert_eq!(audio_codec, "aac");
+                assert_eq!(download_sections.as_deref(), Some("*00:10-00:45"));
                 assert_eq!(output, PathBuf::from("downloads"));
             }
             _ => return Err("expected Download command".into()),

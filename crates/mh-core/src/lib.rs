@@ -11,4 +11,7 @@ pub use hls::{
 };
 pub use registry::{Dispatcher, PluginRegistry};
 pub use router::{normalize_browse_url, normalize_input_url, DomainRouter};
-pub use selector::{select_formats, select_formats_with_lang, FormatPreset, SelectedStream};
+pub use selector::{
+    select_formats, select_formats_with_lang, select_formats_with_options, AudioCodecPref,
+    FormatPreset, SelectedStream,
+};

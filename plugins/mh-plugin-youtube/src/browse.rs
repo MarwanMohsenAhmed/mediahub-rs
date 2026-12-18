@@ -8,27 +8,37 @@ use mh_types::{FeedPage, HostServices, MediaCard, MediaCardKind, PluginError, Pl
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::clients::WEB;
+use crate::clients::{LocaleConfig, WEB};
 use crate::json_walk::{
     extract_continuation_token, extract_thumbnails, walk, walk_array, walk_str, walk_text,
 };
 use crate::search::parse_renderer_card;
 
-/// Browses a YouTube channel or playlist URL/ID with optional continuation.
+/// Browses a YouTube channel or playlist URL/ID using default locale (`hl = "en"`).
 pub async fn browse_youtube(
     url_or_id: &str,
     continuation: Option<&str>,
     host: &dyn HostServices,
 ) -> PluginResult<FeedPage> {
+    browse_youtube_with_locale(url_or_id, continuation, host, &LocaleConfig::default()).await
+}
+
+/// Browses a YouTube channel or playlist URL/ID with explicit [`LocaleConfig`] (`hl`/`gl`).
+pub async fn browse_youtube_with_locale(
+    url_or_id: &str,
+    continuation: Option<&str>,
+    host: &dyn HostServices,
+    locale: &LocaleConfig,
+) -> PluginResult<FeedPage> {
     let payload = if let Some(token) = continuation {
         json!({
-            "context": WEB.build_context(),
+            "context": WEB.build_context_with_locale(None, locale),
             "continuation": token,
         })
     } else {
         let (browse_id, params) = resolve_browse_target(url_or_id, host).await?;
         let mut body = json!({
-            "context": WEB.build_context(),
+            "context": WEB.build_context_with_locale(None, locale),
             "browseId": browse_id,
         });
         if let Some(p) = params {
@@ -36,7 +46,7 @@ pub async fn browse_youtube(
         }
         body
     };
-    let req = WEB.post_request("browse", &payload)?;
+    let req = WEB.post_request_with_locale("browse", &payload, None, locale)?;
     let resp = host.http(req).await?;
     if !(200..300).contains(&resp.status) {
         return Err(PluginError::Network {

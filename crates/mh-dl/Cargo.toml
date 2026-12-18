@@ -8,11 +8,13 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 futures-util.workspace = true
 mh-core.workspace = true
 mh-net.workspace = true
 mh-types.workspace = true
 reqwest.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true

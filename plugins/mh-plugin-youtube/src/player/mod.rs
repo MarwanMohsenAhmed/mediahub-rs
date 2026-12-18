@@ -27,7 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
 use url::Url;
 
-use crate::clients::{InnerTubeClient, PLAYER_CLIENT_MATRIX, PROGRESSIVE_PROBE_CLIENTS, WEB};
+use crate::clients::{
+    InnerTubeClient, LocaleConfig, PLAYER_CLIENT_MATRIX, PROGRESSIVE_PROBE_CLIENTS, WEB,
+};
 use crate::json_walk::{extract_thumbnails, walk, walk_bool, walk_str, walk_u64};
 use crate::po_token::{append_pot_param, PoTokenProvider};
 
@@ -55,6 +57,17 @@ pub async fn extract_video_with_po_token(
     raw_url: &str,
     host: &dyn HostServices,
     po_provider: Option<&dyn PoTokenProvider>,
+) -> PluginResult<ExtractResult> {
+    extract_video_with_options(raw_url, host, po_provider, &LocaleConfig::default()).await
+}
+
+/// Extracts a YouTube video's metadata, formats, subtitles, and chapters with an optional
+/// Proof-of-Origin ([`PoTokenProvider`]) and explicit [`LocaleConfig`] (`hl`/`gl`).
+pub async fn extract_video_with_options(
+    raw_url: &str,
+    host: &dyn HostServices,
+    po_provider: Option<&dyn PoTokenProvider>,
+    locale: &LocaleConfig,
 ) -> PluginResult<ExtractResult> {
     let video_id = parse_video_id(raw_url)?;
     let mut visitor_data = load_or_bootstrap_visitor_data(host).await;
@@ -86,9 +99,11 @@ pub async fn extract_video_with_po_token(
                 client,
                 visitor_data.as_deref(),
                 po_token.as_deref(),
+                locale,
                 host,
             );
-            let next_fut = fetch_next_chapters(&video_id, visitor_data.as_deref(), None, host);
+            let next_fut =
+                fetch_next_chapters(&video_id, visitor_data.as_deref(), None, locale, host);
             let (res, next_ch) = tokio::join!(player_fut, next_fut);
             cached_next_chapters = next_ch;
             res
@@ -98,6 +113,7 @@ pub async fn extract_video_with_po_token(
                 client,
                 visitor_data.as_deref(),
                 po_token.as_deref(),
+                locale,
                 host,
             )
             .await
@@ -163,6 +179,24 @@ pub async fn probe_secondary_formats(
     host: &dyn HostServices,
     po_provider: Option<&dyn PoTokenProvider>,
 ) -> (Vec<MediaFormat>, Vec<String>) {
+    probe_secondary_formats_with_locale(
+        video_id,
+        already_tried,
+        host,
+        po_provider,
+        &LocaleConfig::default(),
+    )
+    .await
+}
+
+/// Locale-aware secondary progressive client probe.
+pub async fn probe_secondary_formats_with_locale(
+    video_id: &str,
+    already_tried: &[String],
+    host: &dyn HostServices,
+    po_provider: Option<&dyn PoTokenProvider>,
+    locale: &LocaleConfig,
+) -> (Vec<MediaFormat>, Vec<String>) {
     let visitor_data = load_or_bootstrap_visitor_data(host).await;
     let po_token = match po_provider {
         Some(provider) => {
@@ -187,6 +221,7 @@ pub async fn probe_secondary_formats(
             client,
             visitor_data.as_deref(),
             po_token.as_deref(),
+            locale,
             host,
         )
         .await
@@ -219,10 +254,12 @@ async fn fetch_player_formats_only(
     client: &InnerTubeClient,
     visitor_data: Option<&str>,
     po_token: Option<&str>,
+    locale: &LocaleConfig,
     host: &dyn HostServices,
 ) -> PluginResult<(Vec<MediaFormat>, Vec<String>)> {
-    let payload = build_player_payload(video_id, client, visitor_data, po_token);
-    let req = client.post_request_with_visitor("player", &payload, visitor_data)?;
+    let payload =
+        build_player_payload_with_locale(video_id, client, visitor_data, po_token, locale);
+    let req = client.post_request_with_locale("player", &payload, visitor_data, locale)?;
     let resp = host.http(req).await?;
     if !(200..300).contains(&resp.status) {
         return Err(PluginError::Network {
@@ -293,14 +330,31 @@ async fn bootstrap_visitor_data(host: &dyn HostServices) -> Option<String> {
     Some(vd)
 }
 
+#[cfg(test)]
 fn build_player_payload(
     video_id: &str,
     client: &InnerTubeClient,
     visitor_data: Option<&str>,
     po_token: Option<&str>,
 ) -> Value {
+    build_player_payload_with_locale(
+        video_id,
+        client,
+        visitor_data,
+        po_token,
+        &LocaleConfig::default(),
+    )
+}
+
+fn build_player_payload_with_locale(
+    video_id: &str,
+    client: &InnerTubeClient,
+    visitor_data: Option<&str>,
+    po_token: Option<&str>,
+    locale: &LocaleConfig,
+) -> Value {
     let mut payload = json!({
-        "context": client.build_context_with_visitor(visitor_data),
+        "context": client.build_context_with_locale(visitor_data, locale),
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
@@ -321,10 +375,12 @@ async fn fetch_with_client(
     client: &InnerTubeClient,
     visitor_data: Option<&str>,
     po_token: Option<&str>,
+    locale: &LocaleConfig,
     host: &dyn HostServices,
 ) -> PluginResult<(MediaItem, Vec<String>, Option<String>)> {
-    let payload = build_player_payload(video_id, client, visitor_data, po_token);
-    let req = client.post_request_with_visitor("player", &payload, visitor_data)?;
+    let payload =
+        build_player_payload_with_locale(video_id, client, visitor_data, po_token, locale);
+    let req = client.post_request_with_locale("player", &payload, visitor_data, locale)?;
     let resp = host.http(req).await?;
     if !(200..300).contains(&resp.status) {
         return Err(PluginError::Network {

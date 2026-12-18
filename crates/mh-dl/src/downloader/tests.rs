@@ -1033,3 +1033,228 @@ async fn range_chunk_resumes_remaining_subrange_after_mid_body_reset(
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn url_refreshes_on_403_mid_download_and_resumes_part(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut payload = vec![0x55u8; 131072];
+    payload[0..12].copy_from_slice(&[
+        0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm',
+    ]);
+    let total = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let p_clone = payload.clone();
+
+    std::thread::spawn(move || {
+        // Serve chunk 0 on /expired, reject chunk 1 on /expired with HTTP 403,
+        // then serve chunk 1 cleanly on /fresh.
+        for _ in 0..6 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let is_fresh = req.contains("GET /fresh");
+                let range_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("")
+                    .to_string();
+
+                if !is_fresh && range_line.contains("bytes=65536-131071") {
+                    let resp =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+
+                let (s, e) = if range_line.contains("bytes=65536-131071") {
+                    (65536usize, 131071usize)
+                } else {
+                    (0usize, 65535usize)
+                };
+                let slice = &p_clone[s..=e];
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(slice);
+            }
+        }
+    });
+
+    struct MockRefresher {
+        fresh_url: String,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::UrlRefresher for MockRefresher {
+        async fn refresh(&self, _format_id: &str) -> PluginResult<crate::RefreshedStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::RefreshedStream {
+                url: self.fresh_url.clone(),
+                headers: BTreeMap::new(),
+                send_cookies: false,
+            })
+        }
+    }
+
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let refresher: Arc<dyn crate::UrlRefresher> = Arc::new(MockRefresher {
+        fresh_url: format!("http://{addr}/fresh"),
+        calls: Arc::clone(&refresh_calls),
+    });
+
+    let net = NetClient::new(NetConfig::default())?;
+    let dl = Downloader::new(
+        net,
+        DownloadOptions {
+            concurrency: 1,
+            chunk_size_bytes: 64 * 1024,
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("mh-dl-refresh403-{}", std::process::id()));
+    fs::create_dir_all(&dir).await?;
+    let dest = dir.join("refreshed.mp4");
+    let fmt = make_test_format(format!("http://{addr}/expired"), Some(total as u64));
+
+    let saved = dl
+        .download_format_with_refresher(&fmt, &dest, "video", Some(&refresher), None)
+        .await?;
+    assert_eq!(saved, dest);
+    assert_eq!(fs::read(&dest).await?, payload);
+    assert_eq!(
+        refresh_calls.load(Ordering::SeqCst),
+        1,
+        "URL refresher should be invoked once on mid-download 403"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn dynamic_chunk_sizing_scales_cleanly_across_file_sizes() {
+    use super::range::choose_dynamic_chunk_size;
+
+    let default_base = 1024 * 1024;
+    assert_eq!(
+        choose_dynamic_chunk_size(2 * 1024 * 1024, default_base),
+        256 * 1024
+    );
+    assert_eq!(
+        choose_dynamic_chunk_size(20 * 1024 * 1024, default_base),
+        1024 * 1024
+    );
+    assert_eq!(
+        choose_dynamic_chunk_size(128 * 1024 * 1024, default_base),
+        2 * 1024 * 1024
+    );
+    assert_eq!(
+        choose_dynamic_chunk_size(512 * 1024 * 1024, default_base),
+        4 * 1024 * 1024
+    );
+    // Custom caller-specified chunk size is preserved.
+    assert_eq!(
+        choose_dynamic_chunk_size(512 * 1024 * 1024, 64 * 1024),
+        64 * 1024
+    );
+}
+
+#[test]
+fn json3_to_vtt_parses_events_and_vtt_to_srt_deduplicates_rolling_lines() {
+    let raw_json3 = r#"{
+        "events": [
+            {"tStartMs": 1000, "dDurationMs": 2000, "segs": [{"utf8": "Hello &amp; welcome"}]},
+            {"tStartMs": 3000, "dDurationMs": 1500, "segs": [{"utf8": "Second line"}]}
+        ]
+    }"#;
+    let vtt = super::subtitles::json3_to_vtt(raw_json3).unwrap_or_default();
+    assert!(vtt.starts_with("WEBVTT"));
+    assert!(vtt.contains("00:00:01.000 --> 00:00:03.000"));
+    assert!(vtt.contains("Hello & welcome"));
+
+    let rolling_vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nLine one &amp; intro\n\n00:00:02.000 --> 00:00:03.000\nLine one &amp; intro\nLine two &#39;next&#39;\n";
+    let srt = super::subtitles::vtt_to_srt(rolling_vtt);
+    assert!(srt.contains("1\n00:00:01,000 --> 00:00:02,000\nLine one & intro\n"));
+    assert!(srt.contains("2\n00:00:02,000 --> 00:00:03,000\nLine two 'next'\n"));
+    assert_eq!(
+        srt.matches("Line one & intro").count(),
+        1,
+        "rolling ASR duplicate line should be deduplicated"
+    );
+}
+
+#[tokio::test]
+async fn subtitle_falls_back_to_json3_when_vtt_returns_empty(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.contains("fmt=json3") {
+                    let body = r#"{"events":[{"tStartMs":500,"dDurationMs":1500,"segs":[{"utf8":"Fallback caption"}]}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        }
+    });
+
+    let net = NetClient::new(NetConfig::default())?;
+    let dl = Downloader::new(
+        net,
+        DownloadOptions {
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("mh-dl-json3fb-{}", std::process::id()));
+    fs::create_dir_all(&dir).await?;
+    let tracks = vec![mh_types::SubtitleTrack {
+        lang: "ar".to_string(),
+        name: "Arabic".to_string(),
+        url: format!("http://{addr}/timedtext?lang=ar&fmt=srv3"),
+        is_auto: false,
+        ext: "vtt".to_string(),
+    }];
+
+    let res = dl
+        .download_subtitles_with_warnings(
+            &tracks,
+            &dir,
+            "clip",
+            true,
+            false,
+            &["ar".to_string()],
+            "srt",
+        )
+        .await?;
+    assert_eq!(res.saved.len(), 1);
+    let content = fs::read_to_string(&res.saved[0]).await?;
+    assert!(content.contains("Fallback caption"), "content: {content}");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

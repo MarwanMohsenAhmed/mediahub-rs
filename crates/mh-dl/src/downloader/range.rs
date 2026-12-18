@@ -1,6 +1,8 @@
-//! Byte-range probing, 1 MiB `.part` concurrent chunk downloading with `.part.meta`
-//! bitmap resume, strict HTTP 206 `Content-Range` validation, and single-stream fallback.
+//! Dynamic byte-range downloader with adaptive chunk sizing, bounded worker pool,
+//! IDM-style dynamic work splitting, `.part.meta` bitmap resume, HTTP 403 URL-expiry
+//! signaling, strict HTTP 206 `Content-Range` validation, and single-stream fallback.
 
+use std::collections::VecDeque;
 use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,13 +23,88 @@ use crate::progress::DownloadProgress;
 use super::part_meta::PartMeta;
 use super::{emit_progress, Downloader, CHUNK_RETRY_BASE_MS, MAX_CHUNK_RETRIES, META_TMP_SEQ};
 
+/// Minimum byte span required before a pending chunk is dynamically subdivided
+/// for an idle worker (256 KiB floor per resulting sub-range).
+const MIN_SPLIT_SUBRANGE_BYTES: u64 = 256 * 1024;
+
+/// Default base chunk size threshold used to recognize whether the caller left
+/// `DownloadOptions::chunk_size_bytes` at its default 1 MiB value.
+const DEFAULT_BASE_CHUNK_BYTES: u64 = 1024 * 1024;
+
 /// Internal error classification for byte-range chunk execution.
 pub(crate) enum RangeRunError {
     /// Server ignored `Range` (returned HTTP 200) before any chunks completed;
     /// safe to fall back to single-stream download.
     ServerIgnoredRange,
+    /// Upstream returned HTTP 403 Forbidden (likely expired signed URL);
+    /// caller should refresh the stream URL and resume from `.part` + `.part.meta`.
+    UrlExpired { status: u16 },
     /// Transient or terminal error; caller must preserve `.part` and `.part.meta`.
     Fatal(PluginError),
+}
+
+/// A single disjoint byte-range job belonging to a `PartMeta` chunk slot `chunk_idx`.
+///
+/// Multiple `ChunkJob`s may share the same `chunk_idx` after dynamic splitting;
+/// each writes to its own non-overlapping `[start..=end]` span and decrements
+/// `remaining_by_chunk[chunk_idx]` upon completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkJob {
+    chunk_idx: usize,
+    start: u64,
+    end: u64,
+}
+
+impl ChunkJob {
+    fn len(self) -> u64 {
+        (self.end - self.start) + 1
+    }
+
+    /// Splits this job into two disjoint halves if its length is at least
+    /// `2 * MIN_SPLIT_SUBRANGE_BYTES`, returning `(left_half, right_half)`.
+    fn try_split(self) -> Option<(Self, Self)> {
+        let len = self.len();
+        if len < MIN_SPLIT_SUBRANGE_BYTES * 2 {
+            return None;
+        }
+        let mid = self.start + (len / 2) - 1;
+        let left = Self {
+            chunk_idx: self.chunk_idx,
+            start: self.start,
+            end: mid,
+        };
+        let right = Self {
+            chunk_idx: self.chunk_idx,
+            start: mid + 1,
+            end: self.end,
+        };
+        Some((left, right))
+    }
+}
+
+/// Computes an adaptive chunk size for a fresh download based on `total_len`.
+///
+/// - Preserves custom caller-configured chunk sizes (e.g. unit tests with 64 KiB).
+/// - For default 1 MiB configs, scales cleanly across file sizes:
+///   - `<= 4 MiB`: `256 KiB` (fast parallel completion on short clips)
+///   - `<= 64 MiB`: `1 MiB` (fine-grained resume)
+///   - `<= 256 MiB`: `2 MiB` (fewer range round-trips)
+///   - `> 256 MiB`: `4 MiB` (high throughput + low `.part.meta` churn)
+pub(crate) fn choose_dynamic_chunk_size(total_len: u64, configured_base: u64) -> u64 {
+    let base = if configured_base == DEFAULT_BASE_CHUNK_BYTES {
+        if total_len <= 4 * 1024 * 1024 {
+            256 * 1024
+        } else if total_len <= 64 * 1024 * 1024 {
+            1024 * 1024
+        } else if total_len <= 256 * 1024 * 1024 {
+            2 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        }
+    } else {
+        configured_base
+    };
+    base.min(total_len).max(64 * 1024)
 }
 
 /// AIMD concurrency limiter for byte-range requests.
@@ -172,6 +249,19 @@ impl AdaptiveLimiter {
     }
 }
 
+/// Pops the next job from `queue`, dynamically subdividing large jobs when the queue
+/// has fewer pending items than active workers so no worker sits idle on the tail.
+fn pop_or_split_job(queue: &mut VecDeque<ChunkJob>, target_workers: usize) -> Option<ChunkJob> {
+    let job = queue.pop_front()?;
+    if queue.len() < target_workers {
+        if let Some((left, right)) = job.try_split() {
+            queue.push_front(right);
+            return Some(left);
+        }
+    }
+    Some(job)
+}
+
 impl Downloader {
     pub(crate) async fn probe_range_support(
         &self,
@@ -219,11 +309,11 @@ impl Downloader {
             }));
         }
 
-        let default_chunk = self.options.chunk_size_bytes.min(total_len).max(64 * 1024);
+        let dynamic_chunk = choose_dynamic_chunk_size(total_len, self.options.chunk_size_bytes);
 
         let meta = match existing_meta {
             Some(m) if m.total_len == total_len && fs::metadata(part_path).await.is_ok() => m,
-            _ => PartMeta::new(total_len, default_chunk),
+            _ => PartMeta::new(total_len, dynamic_chunk),
         };
         let chunk_size = meta.chunk_size;
 
@@ -256,33 +346,54 @@ impl Downloader {
         meta.save(meta_path).await.map_err(RangeRunError::Fatal)?;
 
         let initial_done = meta.completed_bytes();
+        let num_chunks = total_len.div_ceil(chunk_size) as usize;
+
+        // Build the initial work queue and per-chunk remaining-byte counters so
+        // dynamically split sub-ranges commit `meta.completed[idx] = true` only
+        // once every byte of chunk `idx` has landed on disk.
+        let mut initial_jobs = VecDeque::new();
+        let mut remaining_by_chunk = Vec::with_capacity(num_chunks);
+        for idx in 0..num_chunks {
+            let start = (idx as u64) * chunk_size;
+            let end = (start + chunk_size).min(total_len) - 1;
+            let len = (end - start) + 1;
+            let already_done = meta.completed.get(idx).copied().unwrap_or(false);
+            if already_done {
+                remaining_by_chunk.push(AtomicU64::new(0));
+            } else {
+                remaining_by_chunk.push(AtomicU64::new(len));
+                initial_jobs.push_back(ChunkJob {
+                    chunk_idx: idx,
+                    start,
+                    end,
+                });
+            }
+        }
+
+        if initial_jobs.is_empty() {
+            return Ok(());
+        }
+
+        let worker_count = self.options.concurrency.max(1);
+        let queue = Arc::new(StdMutex::new(initial_jobs));
+        let remaining_arc = Arc::new(remaining_by_chunk);
         let meta_state = Arc::new(Mutex::new(meta));
         let downloaded_total = Arc::new(AtomicU64::new(initial_done));
         let limiter = Arc::new(AdaptiveLimiter::new(
-            AdaptiveLimiter::initial_limit_for(total_len, self.options.concurrency),
-            self.options.concurrency,
+            AdaptiveLimiter::initial_limit_for(total_len, worker_count),
+            worker_count,
         ));
         let started_at = Instant::now();
         let mut join_set = JoinSet::new();
 
-        let num_chunks = total_len.div_ceil(chunk_size) as usize;
-        for idx in 0..num_chunks {
-            let already_done = {
-                let guard = meta_state.lock().await;
-                guard.completed.get(idx).copied().unwrap_or(false)
-            };
-            if already_done {
-                continue;
-            }
-            let start = (idx as u64) * chunk_size;
-            let end = (start + chunk_size).min(total_len) - 1;
-            let expected_chunk_len = (end - start) + 1;
-
+        for _ in 0..worker_count {
             let client = self.client_for(send_cookies).clone();
             let base_headers = headers.clone();
             let url = url.to_string();
             let part_path = part_path.to_path_buf();
             let meta_path = meta_path.to_path_buf();
+            let queue_arc = Arc::clone(&queue);
+            let remaining_ref = Arc::clone(&remaining_arc);
             let counter = Arc::clone(&downloaded_total);
             let meta_arc = Arc::clone(&meta_state);
             let limiter_arc = Arc::clone(&limiter);
@@ -291,183 +402,211 @@ impl Downloader {
             let label_owned = label.to_string();
 
             join_set.spawn(async move {
-                // `written` is the contiguous byte count already on disk for
-                // this chunk. On a mid-body reset we retry only the remaining
-                // sub-range (start+written..=end) instead of restarting the
-                // chunk, so progress is monotonic and no bytes are re-fetched
-                // or double-counted.
-                let mut written = 0u64;
-                let mut attempt: u32 = 0;
                 loop {
-                    if written == expected_chunk_len {
-                        let mut guard = meta_arc.lock().await;
-                        if let Some(slot) = guard.completed.get_mut(idx) {
-                            *slot = true;
-                        }
-                        guard.save(&meta_path).await.map_err(RangeRunError::Fatal)?;
-                        limiter_arc.on_success();
+                    let next_job = {
+                        let mut q = queue_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        pop_or_split_job(&mut q, worker_count)
+                    };
+                    let Some(job) = next_job else {
                         return Ok(());
-                    }
+                    };
 
-                    // Global gate first (caps video+audio combined), then the
-                    // per-format adaptive limiter. Both permits are released
-                    // before any backoff sleep.
-                    let _gate_permit = gate_arc.acquire().await.map_err(|err| {
-                        RangeRunError::Fatal(PluginError::Other(format!(
-                            "range gate closed: {err}"
-                        )))
-                    })?;
-                    let _permit = limiter_arc.acquire().await;
+                    let idx = job.chunk_idx;
+                    let start = job.start;
+                    let end = job.end;
+                    let expected_job_len = job.len();
 
-                    let req_start = start + written;
-                    let mut retry_after: Option<Duration> = None;
-                    let attempt_res: Result<(), RangeRunError> = async {
-                        let mut req_headers = base_headers.clone();
-                        req_headers.insert(
-                            RANGE,
-                            HeaderValue::from_str(&format!("bytes={req_start}-{end}"))
+                    // `written` is the contiguous byte count already on disk for
+                    // this job. On a mid-body reset we retry only the remaining
+                    // sub-range (start+written..=end) instead of restarting the
+                    // chunk, so progress is monotonic and no bytes are re-fetched
+                    // or double-counted.
+                    let mut written = 0u64;
+                    let mut attempt: u32 = 0;
+                    loop {
+                        if written == expected_job_len {
+                            let prev_rem = remaining_ref[idx]
+                                .fetch_sub(expected_job_len, Ordering::AcqRel);
+                            if prev_rem <= expected_job_len {
+                                let mut guard = meta_arc.lock().await;
+                                if let Some(slot) = guard.completed.get_mut(idx) {
+                                    *slot = true;
+                                }
+                                guard.save(&meta_path).await.map_err(RangeRunError::Fatal)?;
+                            }
+                            limiter_arc.on_success();
+                            break;
+                        }
+
+                        // Global gate first (caps video+audio combined), then the
+                        // per-format adaptive limiter. Both permits are released
+                        // before any backoff sleep.
+                        let _gate_permit = gate_arc.acquire().await.map_err(|err| {
+                            RangeRunError::Fatal(PluginError::Other(format!(
+                                "range gate closed: {err}"
+                            )))
+                        })?;
+                        let _permit = limiter_arc.acquire().await;
+
+                        let req_start = start + written;
+                        let mut retry_after: Option<Duration> = None;
+                        let attempt_res: Result<(), RangeRunError> = async {
+                            let mut req_headers = base_headers.clone();
+                            req_headers.insert(
+                                RANGE,
+                                HeaderValue::from_str(&format!("bytes={req_start}-{end}"))
+                                    .map_err(|err| {
+                                        RangeRunError::Fatal(PluginError::Other(format!(
+                                            "invalid Range header: {err}"
+                                        )))
+                                    })?,
+                            );
+                            let resp = client
+                                .get(&url)
+                                .headers(req_headers)
+                                .send()
+                                .await
                                 .map_err(|err| {
-                                    RangeRunError::Fatal(PluginError::Other(format!(
-                                        "invalid Range header: {err}"
-                                    )))
-                                })?,
-                        );
-                        let resp = client
-                            .get(&url)
-                            .headers(req_headers)
-                            .send()
-                            .await
-                            .map_err(|err| {
-                                RangeRunError::Fatal(PluginError::Network {
-                                    message: format!("range chunk {idx} request failed: {err}"),
-                                    status: err.status().map(|s| s.as_u16()),
-                                    retryable: true,
-                                })
-                            })?;
-                        let status = resp.status().as_u16();
-                        if status == 200 {
-                            return Err(RangeRunError::ServerIgnoredRange);
-                        }
-                        if status != 206 {
-                            if let Some(secs) = resp
-                                .headers()
-                                .get(RETRY_AFTER)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.trim().parse::<u64>().ok())
-                            {
-                                retry_after = Some(Duration::from_secs(secs.clamp(1, 30)));
+                                    RangeRunError::Fatal(PluginError::Network {
+                                        message: format!("range chunk {idx} request failed: {err}"),
+                                        status: err.status().map(|s| s.as_u16()),
+                                        retryable: true,
+                                    })
+                                })?;
+                            let status = resp.status().as_u16();
+                            if status == 200 {
+                                return Err(RangeRunError::ServerIgnoredRange);
                             }
-                            return Err(RangeRunError::Fatal(PluginError::Network {
-                                message: format!("range chunk {idx} returned HTTP {status}"),
-                                status: Some(status),
-                                retryable: status >= 500 || status == 429,
-                            }));
-                        }
-
-                        // Strictly verify Content-Range bounds before writing any bytes into `.part`.
-                        validate_content_range(resp.headers(), req_start, end, total_len)
-                            .map_err(RangeRunError::Fatal)?;
-
-                        // Stream directly into `.part` at the resume offset.
-                        let mut file = OpenOptions::new()
-                            .write(true)
-                            .open(&part_path)
-                            .await
-                            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
-                        file.seek(SeekFrom::Start(req_start))
-                            .await
-                            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
-                        let mut stream = resp.bytes_stream();
-                        while let Some(buf) = stream.next().await {
-                            let buf = buf.map_err(|err| {
-                                RangeRunError::Fatal(PluginError::Network {
-                                    message: format!("range chunk {idx} stream failed: {err}"),
-                                    status: None,
-                                    retryable: true,
-                                })
-                            })?;
-                            if buf.is_empty() {
-                                continue;
+                            if status == 403 {
+                                return Err(RangeRunError::UrlExpired { status });
                             }
-                            if written + (buf.len() as u64) > expected_chunk_len {
+                            if status != 206 {
+                                if let Some(secs) = resp
+                                    .headers()
+                                    .get(RETRY_AFTER)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|v| v.trim().parse::<u64>().ok())
+                                {
+                                    retry_after = Some(Duration::from_secs(secs.clamp(1, 30)));
+                                }
+                                return Err(RangeRunError::Fatal(PluginError::Network {
+                                    message: format!("range chunk {idx} returned HTTP {status}"),
+                                    status: Some(status),
+                                    retryable: status >= 500 || status == 429,
+                                }));
+                            }
+
+                            // Strictly verify Content-Range bounds before writing any bytes into `.part`.
+                            validate_content_range(resp.headers(), req_start, end, total_len)
+                                .map_err(RangeRunError::Fatal)?;
+
+                            // Stream directly into `.part` at the resume offset.
+                            let mut file = OpenOptions::new()
+                                .write(true)
+                                .open(&part_path)
+                                .await
+                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+                            file.seek(SeekFrom::Start(req_start))
+                                .await
+                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+                            let mut stream = resp.bytes_stream();
+                            while let Some(buf) = stream.next().await {
+                                let buf = buf.map_err(|err| {
+                                    RangeRunError::Fatal(PluginError::Network {
+                                        message: format!("range chunk {idx} stream failed: {err}"),
+                                        status: None,
+                                        retryable: true,
+                                    })
+                                })?;
+                                if buf.is_empty() {
+                                    continue;
+                                }
+                                if written + (buf.len() as u64) > expected_job_len {
+                                    return Err(RangeRunError::Fatal(
+                                        PluginError::CorruptDownload {
+                                            reason: format!(
+                                                "range chunk {idx} exceeded expected length ({expected_job_len} bytes)"
+                                            ),
+                                        },
+                                    ));
+                                }
+                                file.write_all(&buf)
+                                    .await
+                                    .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+                                let n = buf.len() as u64;
+                                written += n;
+                                let total_so_far = counter.fetch_add(n, Ordering::Relaxed) + n;
+                                emit_progress(
+                                    &tx_clone,
+                                    &label_owned,
+                                    total_so_far.min(total_len),
+                                    Some(total_len),
+                                    started_at,
+                                );
+                            }
+                            file.flush()
+                                .await
+                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+
+                            if written != expected_job_len {
                                 return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
                                     reason: format!(
-                                        "range chunk {idx} exceeded expected length ({expected_chunk_len} bytes)"
+                                        "range chunk {idx} truncated: got {written} bytes, expected {expected_job_len}"
                                     ),
                                 }));
                             }
-                            file.write_all(&buf)
-                                .await
-                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
-                            let n = buf.len() as u64;
-                            written += n;
-                            let total_so_far = counter.fetch_add(n, Ordering::Relaxed) + n;
-                            emit_progress(
-                                &tx_clone,
-                                &label_owned,
-                                total_so_far.min(total_len),
-                                Some(total_len),
-                                started_at,
-                            );
+                            Ok(())
                         }
-                        file.flush()
-                            .await
-                            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+                        .await;
+                        drop(_permit);
+                        drop(_gate_permit);
 
-                        if written != expected_chunk_len {
-                            return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
-                                reason: format!(
-                                    "range chunk {idx} truncated: got {written} bytes, expected {expected_chunk_len}"
-                                ),
-                            }));
-                        }
-                        Ok(())
-                    }
-                    .await;
-                    drop(_permit);
-                    drop(_gate_permit);
-
-                    match attempt_res {
-                        Ok(()) => continue,
-                        Err(RangeRunError::ServerIgnoredRange) => {
-                            if written == 0 {
-                                return Err(RangeRunError::ServerIgnoredRange);
+                        match attempt_res {
+                            Ok(()) => continue,
+                            Err(RangeRunError::UrlExpired { status }) => {
+                                return Err(RangeRunError::UrlExpired { status });
                             }
-                            // Mid-chunk HTTP 200: preserve .part/.part.meta
-                            // for a later resume instead of discarding bytes.
-                            return Err(RangeRunError::Fatal(PluginError::Network {
-                                message: format!(
-                                    "server returned HTTP 200 mid-chunk {idx} after {written} bytes"
-                                ),
-                                status: Some(200),
-                                retryable: true,
-                            }));
-                        }
-                        Err(RangeRunError::Fatal(err)) => {
-                            if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES {
-                                let failures = limiter_arc.on_failure();
-                                let delay = chunk_backoff(attempt).max(retry_after.unwrap_or_default());
-                                if failures == 1 {
-                                    warn!(
-                                        label = %label_owned,
-                                        error = %err,
-                                        "range download hit transient errors; reducing concurrency and retrying from byte offset (further failures suppressed)"
-                                    );
-                                } else {
-                                    debug!(
-                                        chunk = idx,
-                                        attempt,
-                                        failures,
-                                        delay_ms = delay.as_millis() as u64,
-                                        error = %err,
-                                        "range chunk failed transiently; retrying remaining sub-range"
-                                    );
+                            Err(RangeRunError::ServerIgnoredRange) => {
+                                if written == 0 {
+                                    return Err(RangeRunError::ServerIgnoredRange);
                                 }
-                                tokio::time::sleep(delay).await;
-                                attempt += 1;
-                                continue;
+                                // Mid-chunk HTTP 200: preserve .part/.part.meta
+                                // for a later resume instead of discarding bytes.
+                                return Err(RangeRunError::Fatal(PluginError::Network {
+                                    message: format!(
+                                        "server returned HTTP 200 mid-chunk {idx} after {written} bytes"
+                                    ),
+                                    status: Some(200),
+                                    retryable: true,
+                                }));
                             }
-                            return Err(RangeRunError::Fatal(err));
+                            Err(RangeRunError::Fatal(err)) => {
+                                if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES {
+                                    let failures = limiter_arc.on_failure();
+                                    let delay =
+                                        chunk_backoff(attempt).max(retry_after.unwrap_or_default());
+                                    if failures == 1 {
+                                        warn!(
+                                            label = %label_owned,
+                                            error = %err,
+                                            "range download hit transient errors; reducing concurrency and retrying from byte offset (further failures suppressed)"
+                                        );
+                                    } else {
+                                        debug!(
+                                            chunk = idx,
+                                            attempt,
+                                            failures,
+                                            delay_ms = delay.as_millis() as u64,
+                                            error = %err,
+                                            "range chunk failed transiently; retrying remaining sub-range"
+                                        );
+                                    }
+                                    tokio::time::sleep(delay).await;
+                                    attempt += 1;
+                                    continue;
+                                }
+                                return Err(RangeRunError::Fatal(err));
+                            }
                         }
                     }
                 }

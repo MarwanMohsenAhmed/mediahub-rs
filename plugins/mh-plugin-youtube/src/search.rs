@@ -1,6 +1,6 @@
 //! InnerTube `/youtubei/v1/search` implementation with continuation support.
 
-use crate::clients::WEB;
+use crate::clients::{LocaleConfig, WEB};
 use crate::json_walk::{
     extract_continuation_token, extract_thumbnails, walk, walk_array, walk_str, walk_text,
 };
@@ -9,11 +9,21 @@ use serde_json::{json, Value};
 
 const VISITOR_DATA_CACHE_KEY: &str = "yt:visitor_data:v1";
 
-/// Searches YouTube via InnerTube and returns a paginated [`FeedPage`].
+/// Searches YouTube via InnerTube using default locale (`hl = "en"`) and returns a paginated [`FeedPage`].
 pub async fn search_youtube(
     query: &str,
     continuation: Option<&str>,
     host: &dyn HostServices,
+) -> PluginResult<FeedPage> {
+    search_youtube_with_locale(query, continuation, host, &LocaleConfig::default()).await
+}
+
+/// Searches YouTube via InnerTube with explicit [`LocaleConfig`] (`hl`/`gl`).
+pub async fn search_youtube_with_locale(
+    query: &str,
+    continuation: Option<&str>,
+    host: &dyn HostServices,
+    locale: &LocaleConfig,
 ) -> PluginResult<FeedPage> {
     let visitor_data = host
         .cache_get(VISITOR_DATA_CACHE_KEY)
@@ -25,14 +35,14 @@ pub async fn search_youtube(
         .filter(|s| !s.is_empty());
 
     let mut payload = json!({
-        "context": WEB.build_context_with_visitor(visitor_data.as_deref()),
+        "context": WEB.build_context_with_locale(visitor_data.as_deref(), locale),
     });
     if let Some(token) = continuation {
         payload["continuation"] = json!(token);
     } else {
         payload["query"] = json!(query);
     }
-    let req = WEB.post_request_with_visitor("search", &payload, visitor_data.as_deref())?;
+    let req = WEB.post_request_with_locale("search", &payload, visitor_data.as_deref(), locale)?;
     let resp = host.http(req).await?;
     if !(200..300).contains(&resp.status) {
         return Err(PluginError::Network {

@@ -1,9 +1,15 @@
 //! Single-video and playlist/channel batch download orchestration, archive
-//! persistence, lazy secondary progressive probing, and subtitle warning surfacing.
+//! persistence, HTTP 403 mid-download URL refresher, lazy secondary progressive
+//! probing, container/audio-codec/section wiring, and subtitle warning surfacing.
 
-use mh_core::{select_formats_with_lang, Dispatcher, FormatPreset};
-use mh_dl::{DownloadPhase, DownloadProgress, Downloader, EmbedSubtitle, MuxExtras};
+use async_trait::async_trait;
+use mh_core::{select_formats_with_options, AudioCodecPref, Dispatcher, FormatPreset};
+use mh_dl::{
+    AudioCodecChoice, DownloadPhase, DownloadProgress, Downloader, EmbedSubtitle, MergeFormat,
+    MuxExtras, RefreshedStream, TimeSection, UrlRefresher,
+};
 use mh_net::NetHost;
+use mh_plugin_youtube::clients::LocaleConfig;
 use mh_plugin_youtube::po_token::PoTokenProvider;
 use mh_types::{MediaCardKind, PluginError, PluginResult};
 use serde_json::{json, Value};
@@ -22,6 +28,11 @@ use crate::playlist::{
 pub struct DownloadParams {
     pub preset: FormatPreset,
     pub audio_lang: Option<String>,
+    pub merge_format: MergeFormat,
+    pub audio_codec: AudioCodecChoice,
+    pub audio_codec_pref: AudioCodecPref,
+    pub section: Option<TimeSection>,
+    pub locale: LocaleConfig,
     pub output: PathBuf,
     pub write_subs: bool,
     pub write_auto_subs: bool,
@@ -32,8 +43,80 @@ pub struct DownloadParams {
     pub json_mode: bool,
 }
 
+/// Re-extracts a YouTube video via [`Dispatcher`] whenever `mh-dl` hits HTTP 403
+/// mid-download so expired signed `googlevideo.com` URLs resume seamlessly from `.part`.
+struct DispatcherUrlRefresher {
+    dispatcher: Arc<Dispatcher>,
+    host: Arc<NetHost>,
+    po_provider: Arc<dyn PoTokenProvider>,
+    locale: LocaleConfig,
+    url: String,
+}
+
+#[async_trait]
+impl UrlRefresher for DispatcherUrlRefresher {
+    async fn refresh(&self, format_id: &str) -> PluginResult<RefreshedStream> {
+        let mut fresh = self.dispatcher.extract(&self.url).await?;
+        if let Some(found) = fresh
+            .item
+            .formats
+            .iter()
+            .find(|f| f.format_id.eq_ignore_ascii_case(format_id))
+        {
+            return Ok(RefreshedStream {
+                url: found.url.clone(),
+                headers: found.headers.clone(),
+                send_cookies: found.send_cookies,
+            });
+        }
+
+        // If the format originally came from a lazy secondary probe (e.g. progressive itag 18),
+        // re-probe secondary clients to refresh that exact format ID as well.
+        if fresh.item.plugin_id == "youtube" {
+            let tried: Vec<String> = fresh
+                .item
+                .formats
+                .iter()
+                .map(|f| f.provenance.client_name.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let (extra_formats, _) =
+                mh_plugin_youtube::player::probe_secondary_formats_with_locale(
+                    &fresh.item.id,
+                    &tried,
+                    self.host.as_ref(),
+                    Some(self.po_provider.as_ref()),
+                    &self.locale,
+                )
+                .await;
+            fresh.item.formats.extend(extra_formats);
+            mh_plugin_youtube::player::disambiguate_format_ids(&mut fresh.item.formats);
+            if let Some(found) = fresh
+                .item
+                .formats
+                .iter()
+                .find(|f| f.format_id.eq_ignore_ascii_case(format_id))
+            {
+                return Ok(RefreshedStream {
+                    url: found.url.clone(),
+                    headers: found.headers.clone(),
+                    send_cookies: found.send_cookies,
+                });
+            }
+        }
+
+        Err(PluginError::Unavailable {
+            reason: format!(
+                "refreshed extraction for '{}' did not contain format_id '{format_id}'",
+                self.url
+            ),
+        })
+    }
+}
+
 pub async fn download_single_video(
-    dispatcher: &Dispatcher,
+    dispatcher: &Arc<Dispatcher>,
     downloader: &Downloader,
     host: &Arc<NetHost>,
     po_provider: &Arc<dyn PoTokenProvider>,
@@ -59,10 +142,21 @@ pub async fn download_single_video(
         });
     }
 
-    let selected = match select_formats_with_lang(
+    // When `--merge-format mp4` is requested with `--audio-codec copy`, prefer AAC/M4A audio
+    // natively so the MP4 merge stays lossless without forcing Opus-in-MP4 or transcoding.
+    let effective_audio_pref = if params.audio_codec_pref == AudioCodecPref::Auto
+        && params.merge_format == MergeFormat::Mp4
+    {
+        AudioCodecPref::Aac
+    } else {
+        params.audio_codec_pref
+    };
+
+    let selected = match select_formats_with_options(
         &result.item.formats,
         params.preset.clone(),
         params.audio_lang.as_deref(),
+        effective_audio_pref,
     ) {
         Ok(sel) => sel,
         Err(first_err)
@@ -81,21 +175,23 @@ pub async fn download_single_video(
                 .into_iter()
                 .collect();
             let (extra_formats, mut probe_warnings) =
-                mh_plugin_youtube::player::probe_secondary_formats(
+                mh_plugin_youtube::player::probe_secondary_formats_with_locale(
                     &result.item.id,
                     &tried,
                     host.as_ref(),
                     Some(po_provider.as_ref()),
+                    &params.locale,
                 )
                 .await;
             result.warnings.append(&mut probe_warnings);
             if !extra_formats.is_empty() {
                 result.item.formats.extend(extra_formats);
                 mh_plugin_youtube::player::disambiguate_format_ids(&mut result.item.formats);
-                select_formats_with_lang(
+                select_formats_with_options(
                     &result.item.formats,
                     params.preset.clone(),
                     params.audio_lang.as_deref(),
+                    effective_audio_pref,
                 )?
             } else {
                 return Err(first_err);
@@ -147,7 +243,12 @@ pub async fn download_single_video(
         Vec::new()
     };
 
-    let mut extras = MuxExtras::default();
+    let mut extras = MuxExtras {
+        merge_format: params.merge_format,
+        audio_codec: params.audio_codec,
+        section: params.section,
+        ..MuxExtras::default()
+    };
     if params.embed_chapters {
         extras.chapters = result.item.chapters.clone();
     }
@@ -203,13 +304,22 @@ pub async fn download_single_video(
         }
     });
 
+    let refresher: Arc<dyn UrlRefresher> = Arc::new(DispatcherUrlRefresher {
+        dispatcher: Arc::clone(dispatcher),
+        host: Arc::clone(host),
+        po_provider: Arc::clone(po_provider),
+        locale: params.locale.clone(),
+        url: result.item.url.clone(),
+    });
+
     let final_path = downloader
-        .download_selected_with_extras(
+        .download_selected_with_refresher(
             &selected,
             &params.output,
             &base_name,
             &extras,
             result.item.duration_secs,
+            Some(&refresher),
             Some(tx),
         )
         .await?;
@@ -261,7 +371,7 @@ fn should_probe_secondary_formats(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_batch_download(
-    dispatcher: &Dispatcher,
+    dispatcher: &Arc<Dispatcher>,
     downloader: &Downloader,
     host: &Arc<NetHost>,
     po_provider: &Arc<dyn PoTokenProvider>,
