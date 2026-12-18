@@ -19,6 +19,7 @@ use crate::clients::{InnerTubeClient, PLAYER_CLIENT_MATRIX, WEB};
 use crate::json_walk::{
     extract_thumbnails, walk, walk_array, walk_bool, walk_f32, walk_str, walk_text, walk_u64,
 };
+use crate::po_token::{append_pot_param, PoTokenProvider};
 
 /// Cache key storing the anonymous YouTube `visitorData` session token.
 const VISITOR_DATA_CACHE_KEY: &str = "yt:visitor_data:v1";
@@ -190,8 +191,26 @@ const YOUTUBE_TRANSLATION_LANGUAGES: &[(&str, &str)] = &[
 /// Extracts a YouTube video's metadata, playable formats (including expanded HLS
 /// variants), subtitles, and chapters by walking the InnerTube client matrix.
 pub async fn extract_video(raw_url: &str, host: &dyn HostServices) -> PluginResult<ExtractResult> {
+    extract_video_with_po_token(raw_url, host, None).await
+}
+
+/// Extracts a YouTube video's metadata, formats, subtitles, and chapters with an optional
+/// Proof-of-Origin ([`PoTokenProvider`]) wired into `/youtubei/v1/player` and GVS playback URLs.
+pub async fn extract_video_with_po_token(
+    raw_url: &str,
+    host: &dyn HostServices,
+    po_provider: Option<&dyn PoTokenProvider>,
+) -> PluginResult<ExtractResult> {
     let video_id = parse_video_id(raw_url)?;
     let mut visitor_data = load_or_bootstrap_visitor_data(host).await;
+    let po_token = match po_provider {
+        Some(provider) => {
+            provider
+                .get_po_token(&video_id, visitor_data.as_deref(), host)
+                .await
+        }
+        None => None,
+    };
     let mut rebootstrapped = false;
     let mut warnings = Vec::new();
     let mut failure_reasons = Vec::new();
@@ -202,9 +221,18 @@ pub async fn extract_video(raw_url: &str, host: &dyn HostServices) -> PluginResu
             video_id = %video_id,
             client = client.name,
             has_visitor_data = visitor_data.is_some(),
+            has_po_token = po_token.is_some(),
             "attempting player extraction"
         );
-        match fetch_with_client(&video_id, client, visitor_data.as_deref(), host).await {
+        match fetch_with_client(
+            &video_id,
+            client,
+            visitor_data.as_deref(),
+            po_token.as_deref(),
+            host,
+        )
+        .await
+        {
             Ok((item, mut client_warnings, resp_visitor_data)) => {
                 if visitor_data.is_none() {
                     if let Some(vd) = resp_visitor_data {
@@ -288,18 +316,37 @@ async fn bootstrap_visitor_data(host: &dyn HostServices) -> Option<String> {
     Some(vd)
 }
 
-async fn fetch_with_client(
+fn build_player_payload(
     video_id: &str,
     client: &InnerTubeClient,
     visitor_data: Option<&str>,
-    host: &dyn HostServices,
-) -> PluginResult<(MediaItem, Vec<String>, Option<String>)> {
-    let payload = json!({
+    po_token: Option<&str>,
+) -> Value {
+    let mut payload = json!({
         "context": client.build_context_with_visitor(visitor_data),
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
     });
+    if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "serviceIntegrityDimensions".to_string(),
+                json!({ "poToken": pot }),
+            );
+        }
+    }
+    payload
+}
+
+async fn fetch_with_client(
+    video_id: &str,
+    client: &InnerTubeClient,
+    visitor_data: Option<&str>,
+    po_token: Option<&str>,
+    host: &dyn HostServices,
+) -> PluginResult<(MediaItem, Vec<String>, Option<String>)> {
+    let payload = build_player_payload(video_id, client, visitor_data, po_token);
     let req = client.post_request_with_visitor("player", &payload, visitor_data)?;
     let resp = host.http(req).await?;
     if !(200..300).contains(&resp.status) {
@@ -331,6 +378,13 @@ async fn fetch_with_client(
     classify_playability(&root, client)?;
     let extracted_at = current_unix_secs();
     let (mut formats, mut warnings, hls_manifest_url) = parse_formats(&root, client, extracted_at)?;
+    if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+        for fmt in &mut formats {
+            if !fmt.is_hls {
+                fmt.url = append_pot_param(&fmt.url, pot);
+            }
+        }
+    }
 
     let title = walk_str(&root, &["videoDetails", "title"])
         .unwrap_or("Untitled YouTube Video")
@@ -1649,5 +1703,16 @@ mod tests {
             extract_itag_from_url("https://example.com/stream.m3u8?itag=234").as_deref(),
             Some("234")
         );
+    }
+
+    #[test]
+    fn builds_player_payload_with_service_integrity_po_token() {
+        let with_pot = build_player_payload("dQw4w9WgXcQ", &WEB, Some("vd_1"), Some("pot_xyz"));
+        assert_eq!(
+            walk_str(&with_pot, &["serviceIntegrityDimensions", "poToken"]),
+            Some("pot_xyz")
+        );
+        let without_pot = build_player_payload("dQw4w9WgXcQ", &WEB, None, None);
+        assert!(without_pot.get("serviceIntegrityDimensions").is_none());
     }
 }

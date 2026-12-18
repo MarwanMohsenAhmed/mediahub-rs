@@ -76,6 +76,11 @@ pub enum PluginError {
     #[error("corrupt or incomplete download: {reason}")]
     CorruptDownload { reason: String },
 
+    /// Filesystem file-size limit (`EFBIG` / `RLIMIT_FSIZE`), disk full (`ENOSPC`),
+    /// or disk quota (`EDQUOT`) exceeded during write.
+    #[error("disk or file-size limit exceeded: {reason}")]
+    DiskLimit { reason: String },
+
     /// Cache read/write failure.
     #[error("cache error: {0}")]
     Cache(String),
@@ -89,13 +94,41 @@ pub enum PluginError {
     Other(String),
 }
 
+/// Classifies an OS I/O error, promoting `EFBIG` (file-size limit / `RLIMIT_FSIZE`),
+/// `ENOSPC` (no space left on device), and `EDQUOT` (disk quota) into [`PluginError::DiskLimit`].
+pub fn classify_io_error(err: std::io::Error) -> PluginError {
+    if is_disk_limit_io_error(&err) {
+        PluginError::DiskLimit {
+            reason: err.to_string(),
+        }
+    } else {
+        PluginError::Io(err)
+    }
+}
+
+/// Returns `true` when `err` represents a file-size limit, full disk, or quota exhaustion.
+pub fn is_disk_limit_io_error(err: &std::io::Error) -> bool {
+    match err.raw_os_error() {
+        // POSIX EFBIG (27), ENOSPC (28), EDQUOT (122 Linux / 69 macOS/BSD),
+        // Windows ERROR_DISK_FULL (112) / ERROR_HANDLE_DISK_FULL (39).
+        Some(27 | 28 | 39 | 69 | 112 | 122) => true,
+        _ => {
+            let msg = err.to_string().to_ascii_lowercase();
+            msg.contains("file too large")
+                || msg.contains("no space left")
+                || msg.contains("disk quota")
+                || msg.contains("not enough space")
+        }
+    }
+}
+
 impl PluginError {
     /// Returns `true` if a caller (such as a client-matrix fallback loop) should
     /// try an alternative client profile instead of aborting immediately.
     ///
     /// Transport-level failures (`Network { status: None, .. }`, e.g. offline,
-    /// DNS failure, or dead proxy) abort immediately rather than burning time
-    /// across every client in the matrix.
+    /// DNS failure, or dead proxy) and disk limits abort immediately rather than
+    /// burning time across every client in the matrix.
     pub fn should_try_next_client(&self) -> bool {
         matches!(
             self,
@@ -111,5 +144,28 @@ impl PluginError {
                 }
                 | Self::RateLimited { .. }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_efbig_and_enospc_as_disk_limit() {
+        let efbig = std::io::Error::from_raw_os_error(27);
+        assert!(matches!(
+            classify_io_error(efbig),
+            PluginError::DiskLimit { .. }
+        ));
+
+        let enospc = std::io::Error::from_raw_os_error(28);
+        assert!(matches!(
+            classify_io_error(enospc),
+            PluginError::DiskLimit { .. }
+        ));
+
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(matches!(classify_io_error(not_found), PluginError::Io(_)));
     }
 }

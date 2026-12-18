@@ -19,6 +19,9 @@ use tracing::{debug, warn};
 /// Header size in bytes (`u128` big-endian expiration timestamp).
 const HEADER_LEN: usize = 16;
 
+/// Maximum atomic rename retry attempts under multi-process contention.
+const RENAME_RETRIES: u32 = 3;
+
 /// Monotonic per-process counter preventing temp filename collisions within the same millisecond.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -82,7 +85,8 @@ impl DiskCache {
             .await
     }
 
-    /// Stores `value` under `key` with an arbitrary [`Duration`] TTL.
+    /// Stores `value` under `key` with an arbitrary [`Duration`] TTL using atomic
+    /// temp-file write + rename with bounded retry under multi-process contention.
     pub async fn set_with_ttl(&self, key: &str, value: &[u8], ttl: Duration) -> PluginResult<()> {
         let path = self.entry_path(key);
         if ttl.is_zero() {
@@ -105,24 +109,42 @@ impl DiskCache {
             seq
         );
         let tmp_path = self.root_dir.join(tmp_name);
-        fs::write(&tmp_path, &buf).await.map_err(|err| {
-            PluginError::Cache(format!(
+        if let Err(err) = fs::write(&tmp_path, &buf).await {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(PluginError::Cache(format!(
                 "failed writing temp cache file {}: {err}",
                 tmp_path.display()
-            ))
-        })?;
-        // On Windows, `rename` fails if the destination already exists, so remove and retry.
-        if let Err(first_err) = fs::rename(&tmp_path, &path).await {
-            let _ = fs::remove_file(&path).await;
-            if let Err(second_err) = fs::rename(&tmp_path, &path).await {
-                let _ = fs::remove_file(&tmp_path).await;
-                return Err(PluginError::Cache(format!(
-                    "failed committing cache file {} ({first_err}; retry: {second_err})",
-                    path.display()
-                )));
+            )));
+        }
+
+        let mut last_err = None;
+        for attempt in 0..RENAME_RETRIES {
+            match fs::rename(&tmp_path, &path).await {
+                Ok(()) => return Ok(()),
+                Err(first_err) => {
+                    // On Windows, `rename` fails if the destination already exists.
+                    let _ = fs::remove_file(&path).await;
+                    match fs::rename(&tmp_path, &path).await {
+                        Ok(()) => return Ok(()),
+                        Err(second_err) => {
+                            last_err = Some(format!("{first_err}; retry: {second_err}"));
+                            if attempt + 1 < RENAME_RETRIES {
+                                let backoff_ms = 10u64
+                                    .saturating_mul(1u64 << attempt)
+                                    .saturating_add((seq + u64::from(attempt)) % 11);
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            }
+                        }
+                    }
+                }
             }
         }
-        Ok(())
+        let _ = fs::remove_file(&tmp_path).await;
+        Err(PluginError::Cache(format!(
+            "failed committing cache file {} ({})",
+            path.display(),
+            last_err.unwrap_or_else(|| "unknown error".to_string())
+        )))
     }
 
     /// Removes a specific key from the cache if present.
@@ -138,7 +160,7 @@ impl DiskCache {
         }
     }
 
-    /// Scans the cache directory and deletes all expired entries.
+    /// Scans the cache directory and deletes all expired entries and stale orphan `.tmp` files.
     /// Returns the number of entries removed.
     pub async fn purge_expired(&self) -> PluginResult<usize> {
         let mut removed = 0usize;
@@ -146,7 +168,21 @@ impl DiskCache {
         let now_ms = current_unix_ms();
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("cache") {
+            let ext = path.extension().and_then(|e| e.to_str());
+            if ext == Some("tmp") {
+                if let Ok(meta) = entry.metadata().await {
+                    if let Ok(modified) = meta.modified() {
+                        if modified
+                            .elapsed()
+                            .is_ok_and(|age| age > Duration::from_secs(60))
+                        {
+                            let _ = fs::remove_file(&path).await;
+                        }
+                    }
+                }
+                continue;
+            }
+            if ext != Some("cache") {
                 continue;
             }
             if let Ok(raw) = fs::read(&path).await {
@@ -248,30 +284,40 @@ mod tests {
     async fn cache_recovers_from_corrupted_file() -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_cache_dir("corrupt");
         let cache = DiskCache::new(&dir)?;
-        let path = cache.entry_path("bad-entry");
-        fs::write(&path, b"short").await?;
-        assert_eq!(cache.get("bad-entry").await?, None);
-        assert!(!path.exists());
+        let corrupt_path = cache.entry_path("broken");
+        fs::write(&corrupt_path, b"tiny").await?;
+        assert_eq!(cache.get("broken").await?, None);
+        assert!(!corrupt_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
     #[tokio::test]
-    async fn concurrent_same_key_writes_do_not_collide() -> Result<(), Box<dyn std::error::Error>> {
+    async fn concurrent_cache_writers_never_corrupt_entry() -> Result<(), Box<dyn std::error::Error>>
+    {
         let dir = temp_cache_dir("concurrent");
         let cache = DiskCache::new(&dir)?;
         let mut handles = Vec::new();
-        for i in 0..16u32 {
+        for idx in 0..16u32 {
             let c = cache.clone();
             handles.push(tokio::spawn(async move {
-                let payload = format!("val-{i}");
-                c.set("shared-key", payload.as_bytes(), 60).await
+                let payload = format!("visitor-token-{idx:02}");
+                c.set("yt:visitor_data:v1", payload.as_bytes(), 60).await?;
+                if let Some(bytes) = c.get("yt:visitor_data:v1").await? {
+                    let s = String::from_utf8_lossy(&bytes);
+                    assert!(
+                        s.starts_with("visitor-token-") && s.len() == "visitor-token-00".len(),
+                        "corrupted concurrent cache read: {s}"
+                    );
+                }
+                Ok::<(), PluginError>(())
             }));
         }
         for h in handles {
             h.await??;
         }
-        assert!(cache.get("shared-key").await?.is_some());
+        let final_val = cache.get("yt:visitor_data:v1").await?;
+        assert!(final_val.is_some());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

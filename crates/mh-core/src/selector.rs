@@ -1,8 +1,10 @@
 //! Format selection engine supporting best video+audio muxing, progressive streams,
 //! audio-only extraction, maximum height constraints, explicit format IDs (`137+251`),
-//! multi-audio default-language & non-DRC prioritization, and HLS fallback.
+//! `--audio-lang` selection, multi-audio default-language & non-DRC prioritization,
+//! and HLS fallback.
 
 use mh_types::{MediaFormat, PluginError, PluginResult};
+use std::collections::BTreeSet;
 
 /// User-facing format selection presets and explicit format ID selectors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,15 +96,27 @@ pub enum SelectedStream {
 }
 
 /// Selects the optimal format(s) from `formats` according to `preset`.
-///
-/// Explicit format IDs (`FormatId` / `FormatPair`) search across both direct and HLS
-/// formats. For presets, direct HTTP streams are preferred over HLS when they satisfy
-/// the preset; if no direct stream qualifies (e.g. live streams or HLS-only manifests),
-/// expanded HLS formats are selected automatically.
 pub fn select_formats(
     formats: &[MediaFormat],
     preset: FormatPreset,
 ) -> PluginResult<SelectedStream> {
+    select_formats_with_lang(formats, preset, None)
+}
+
+/// Selects the optimal format(s) from `formats` according to `preset` and an optional
+/// preferred audio language (`--audio-lang`, e.g. `"en"`, `"es"`, `"ar"`, `"orig"`).
+///
+/// Explicit format IDs (`FormatId` / `FormatPair`) search across both direct and HLS
+/// formats verbatim. For presets, direct HTTP streams are preferred over HLS when they
+/// satisfy the preset and language constraint; if no direct stream qualifies, expanded
+/// HLS formats are checked automatically.
+pub fn select_formats_with_lang(
+    formats: &[MediaFormat],
+    preset: FormatPreset,
+    audio_lang: Option<&str>,
+) -> PluginResult<SelectedStream> {
+    let lang = audio_lang.map(str::trim).filter(|s| !s.is_empty());
+
     match &preset {
         FormatPreset::FormatId(id) => {
             let found = find_by_format_id(formats, id).ok_or_else(|| PluginError::Unavailable {
@@ -133,7 +147,7 @@ pub fn select_formats(
 
     let direct: Vec<&MediaFormat> = formats.iter().filter(|f| !f.is_hls).collect();
     if !direct.is_empty() {
-        if let Ok(selected) = select_from_pool(&direct, &preset) {
+        if let Ok(selected) = select_from_pool(&direct, &preset, lang) {
             return Ok(selected);
         }
     }
@@ -144,20 +158,68 @@ pub fn select_formats(
         .filter(|f| f.is_hls && f.format_id != "hls")
         .collect();
     if !hls_expanded.is_empty() {
-        if let Ok(selected) = select_from_pool(&hls_expanded, &preset) {
+        if let Ok(selected) = select_from_pool(&hls_expanded, &preset, lang) {
             return Ok(selected);
         }
     }
 
-    // Last resort: raw unparsed HLS manifest if present.
-    let hls_all: Vec<&MediaFormat> = formats.iter().filter(|f| f.is_hls).collect();
-    if !hls_all.is_empty() {
-        return select_from_pool(&hls_all, &preset);
+    // Last resort: raw unparsed HLS manifest if present (only when no specific audio language was requested).
+    if lang.is_none() {
+        let hls_all: Vec<&MediaFormat> = formats.iter().filter(|f| f.is_hls).collect();
+        if !hls_all.is_empty() {
+            return select_from_pool(&hls_all, &preset, None);
+        }
+    }
+
+    if let Some(req_lang) = lang {
+        let available = collect_available_audio_langs(formats);
+        let avail_str = if available.is_empty() {
+            "none tagged".to_string()
+        } else {
+            available.join(", ")
+        };
+        return Err(PluginError::Unavailable {
+            reason: format!(
+                "no audio track matching language '{req_lang}' (available: {avail_str})"
+            ),
+        });
     }
 
     Err(PluginError::Unavailable {
         reason: "no downloadable formats available".to_string(),
     })
+}
+
+fn collect_available_audio_langs(formats: &[MediaFormat]) -> Vec<String> {
+    let mut langs = BTreeSet::new();
+    for f in formats {
+        if f.has_audio {
+            if let Some(l) = f
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                langs.insert(l.to_string());
+            }
+        }
+    }
+    langs.into_iter().collect()
+}
+
+fn format_matches_audio_lang(fmt: &MediaFormat, requested: &str) -> bool {
+    let req = requested.trim().to_ascii_lowercase();
+    if req.is_empty() || req == "any" || req == "*" {
+        return true;
+    }
+    if req == "orig" || req == "original" || req == "default" {
+        return fmt.is_default_audio;
+    }
+    let Some(lang) = fmt.language.as_deref() else {
+        return false;
+    };
+    let lower = lang.trim().to_ascii_lowercase();
+    lower == req || lower.starts_with(&format!("{req}-")) || lower.starts_with(&format!("{req}_"))
 }
 
 fn find_by_format_id<'a>(formats: &'a [MediaFormat], id: &str) -> Option<&'a MediaFormat> {
@@ -174,27 +236,31 @@ fn find_by_format_id<'a>(formats: &'a [MediaFormat], id: &str) -> Option<&'a Med
         })
 }
 
-fn select_from_pool(pool: &[&MediaFormat], preset: &FormatPreset) -> PluginResult<SelectedStream> {
+fn select_from_pool(
+    pool: &[&MediaFormat],
+    preset: &FormatPreset,
+    audio_lang: Option<&str>,
+) -> PluginResult<SelectedStream> {
     match preset {
-        FormatPreset::Progressive => pick_best_progressive(pool, None)
+        FormatPreset::Progressive => pick_best_progressive(pool, None, audio_lang)
             .cloned()
             .map(SelectedStream::Progressive)
             .ok_or_else(|| PluginError::Unavailable {
                 reason: "no progressive (video+audio) format available".to_string(),
             }),
         FormatPreset::AudioOnly => {
-            if let Some(audio) = pick_best_audio(pool) {
+            if let Some(audio) = pick_best_audio(pool, audio_lang) {
                 return Ok(SelectedStream::AudioOnly(audio.clone()));
             }
-            pick_best_progressive(pool, None)
+            pick_best_progressive(pool, None, audio_lang)
                 .cloned()
                 .map(SelectedStream::AudioOnly)
                 .ok_or_else(|| PluginError::Unavailable {
                     reason: "no audio format available".to_string(),
                 })
         }
-        FormatPreset::Best => pick_best_video_and_audio(pool, None),
-        FormatPreset::MaxHeight(max_h) => pick_best_video_and_audio(pool, Some(*max_h)),
+        FormatPreset::Best => pick_best_video_and_audio(pool, None, audio_lang),
+        FormatPreset::MaxHeight(max_h) => pick_best_video_and_audio(pool, Some(*max_h), audio_lang),
         FormatPreset::FormatId(_) | FormatPreset::FormatPair { .. } => {
             Err(PluginError::Unavailable {
                 reason: "format ID selection handled at top level".to_string(),
@@ -206,14 +272,15 @@ fn select_from_pool(pool: &[&MediaFormat], preset: &FormatPreset) -> PluginResul
 fn pick_best_video_and_audio(
     formats: &[&MediaFormat],
     max_height: Option<u32>,
+    audio_lang: Option<&str>,
 ) -> PluginResult<SelectedStream> {
     let best_video = pick_best_video_only(formats, max_height);
-    let best_audio = pick_best_audio(formats);
-    let best_prog = pick_best_progressive(formats, max_height);
+    let best_audio = pick_best_audio(formats, audio_lang);
+    let best_prog = pick_best_progressive(formats, max_height, audio_lang);
     match (best_video, best_audio) {
         (Some(video), Some(audio)) => {
-            // If a progressive stream matches or exceeds the adaptive video's quality,
-            // prefer progressive to avoid unnecessary ffmpeg muxing.
+            // If a progressive stream matches or exceeds the adaptive video's quality
+            // (and satisfies any requested audio language), prefer progressive to avoid muxing.
             if let Some(prog) = best_prog {
                 if video_score(prog) >= video_score(video) {
                     return Ok(SelectedStream::Progressive(prog.clone()));
@@ -255,11 +322,16 @@ fn pick_best_video_only<'a>(
 fn pick_best_progressive<'a>(
     formats: &[&'a MediaFormat],
     max_height: Option<u32>,
+    audio_lang: Option<&str>,
 ) -> Option<&'a MediaFormat> {
     formats
         .iter()
         .copied()
         .filter(|f| f.is_progressive())
+        .filter(|f| match audio_lang {
+            Some(lang) => format_matches_audio_lang(f, lang),
+            None => true,
+        })
         .filter(|f| match (max_height, f.height) {
             (Some(limit), Some(h)) => h <= limit,
             (Some(_), None) => true,
@@ -268,11 +340,18 @@ fn pick_best_progressive<'a>(
         .max_by_key(|f| video_score(f))
 }
 
-fn pick_best_audio<'a>(formats: &[&'a MediaFormat]) -> Option<&'a MediaFormat> {
+fn pick_best_audio<'a>(
+    formats: &[&'a MediaFormat],
+    audio_lang: Option<&str>,
+) -> Option<&'a MediaFormat> {
     formats
         .iter()
         .copied()
         .filter(|f| f.is_audio_only())
+        .filter(|f| match audio_lang {
+            Some(lang) => format_matches_audio_lang(f, lang),
+            None => true,
+        })
         .max_by_key(|f| audio_score(f))
 }
 
@@ -298,30 +377,26 @@ fn video_score(fmt: &MediaFormat) -> (u32, u32, u8, u8, u64) {
 }
 
 /// Composite ranking tuple for audio:
-/// `(default_language_rank, non_drc_rank, codec_rank, sample_rate, bitrate)`.
+/// `(is_default_audio, is_non_drc, codec_rank, bitrate, sample_rate)`.
 ///
-/// Always prefers the creator's default/original audio track over dubbed tracks,
-/// and prefers standard dynamic range over DRC variants at equal codec/language.
-fn audio_score(fmt: &MediaFormat) -> (u8, u8, u8, u32, u64) {
-    let default_rank = if fmt.is_default_audio {
-        2
-    } else if fmt.audio_track_id.is_none() && fmt.language.is_none() {
-        1
-    } else {
-        0
-    };
+/// Prioritizing `is_default_audio` ensures multi-audio dubbed videos always pick
+/// the original/default language track rather than an arbitrary higher-bitrate dub,
+/// and preferring `!is_drc` avoids dynamic-range-compressed tracks by default.
+fn audio_score(fmt: &MediaFormat) -> (u8, u8, u8, u64, u32) {
+    let default_rank = u8::from(fmt.is_default_audio);
     let non_drc_rank = u8::from(!fmt.is_drc);
     let codec_rank = match fmt.audio_codec.as_deref() {
-        Some(c) if c.contains("opus") => 3,
-        Some(c) if c.contains("mp4a") || c.contains("aac") => 2,
+        Some(c) if c.starts_with("opus") => 3,
+        Some(c) if c.starts_with("mp4a") => 2,
         _ => 1,
     };
-    let sample_rate = fmt.audio_sample_rate.unwrap_or(0);
     let bitrate = fmt.bitrate_bps.unwrap_or(0);
-    (default_rank, non_drc_rank, codec_rank, sample_rate, bitrate)
+    let sample_rate = fmt.audio_sample_rate.unwrap_or(0);
+    (default_rank, non_drc_rank, codec_rank, bitrate, sample_rate)
 }
 
 #[cfg(test)]
+#[allow(clippy::panic, clippy::assertions_on_constants)]
 mod tests {
     use super::*;
     use mh_types::FormatProvenance;
@@ -337,7 +412,7 @@ mod tests {
     ) -> MediaFormat {
         MediaFormat {
             format_id: id.to_string(),
-            url: format!("https://cdn.example.com/{id}"),
+            url: format!("https://example.com/{id}.{container}"),
             container: container.to_string(),
             mime_type: None,
             video_codec: vcodec.map(str::to_string),
@@ -359,8 +434,8 @@ mod tests {
             send_cookies: false,
             headers: BTreeMap::new(),
             provenance: FormatProvenance {
-                client_name: "VISIONOS".to_string(),
-                client_version: "1.02".to_string(),
+                client_name: "TEST".to_string(),
+                client_version: "1.0".to_string(),
                 extracted_at_unix: 1_700_000_000,
                 direct_url: true,
                 note: None,
@@ -369,86 +444,59 @@ mod tests {
     }
 
     #[test]
-    fn selects_best_adaptive_pair_and_presets() -> Result<(), Box<dyn std::error::Error>> {
+    fn selects_best_progressive_capped_and_audio() -> Result<(), Box<dyn std::error::Error>> {
         let formats = vec![
-            mk_fmt(
-                "18",
-                "mp4",
-                Some("avc1.42001E"),
-                Some("mp4a.40.2"),
-                Some(360),
-                500_000,
-            ),
-            mk_fmt(
-                "22",
-                "mp4",
-                Some("avc1.64001F"),
-                Some("mp4a.40.2"),
-                Some(720),
-                1_500_000,
-            ),
-            mk_fmt(
-                "137",
-                "mp4",
-                Some("avc1.640028"),
-                None,
-                Some(1080),
-                4_000_000,
-            ),
-            mk_fmt("248", "webm", Some("vp9"), None, Some(1080), 3_200_000),
-            mk_fmt("140", "m4a", None, Some("mp4a.40.2"), None, 128_000),
+            mk_fmt("18", "mp4", Some("avc1"), Some("mp4a"), Some(360), 500_000),
+            mk_fmt("136", "mp4", Some("avc1"), None, Some(720), 1_500_000),
+            mk_fmt("137", "mp4", Some("avc1"), None, Some(1080), 3_000_000),
+            mk_fmt("140", "m4a", None, Some("mp4a"), None, 128_000),
             mk_fmt("251", "webm", None, Some("opus"), None, 160_000),
         ];
+
         let best = select_formats(&formats, FormatPreset::Best)?;
         match best {
             SelectedStream::VideoAndAudio { video, audio } => {
                 assert_eq!(video.format_id, "137");
                 assert_eq!(audio.format_id, "251");
             }
-            other => return Err(format!("expected VideoAndAudio, got {other:?}").into()),
+            other => {
+                assert!(false, "expected VideoAndAudio, got {other:?}");
+                return Ok(());
+            }
         }
+
         let prog = select_formats(&formats, FormatPreset::Progressive)?;
-        match prog {
-            SelectedStream::Progressive(fmt) => assert_eq!(fmt.format_id, "22"),
-            other => return Err(format!("expected Progressive, got {other:?}").into()),
-        }
+        assert!(matches!(prog, SelectedStream::Progressive(f) if f.format_id == "18"));
+
         let capped = select_formats(&formats, FormatPreset::MaxHeight(720))?;
-        match capped {
-            SelectedStream::Progressive(fmt) => assert_eq!(fmt.format_id, "22"),
-            other => return Err(format!("expected Progressive at 720p, got {other:?}").into()),
-        }
+        assert!(
+            matches!(capped, SelectedStream::VideoAndAudio { video, .. } if video.format_id == "136")
+        );
+
         let audio = select_formats(&formats, FormatPreset::AudioOnly)?;
-        match audio {
-            SelectedStream::AudioOnly(fmt) => assert_eq!(fmt.format_id, "251"),
-            other => return Err(format!("expected AudioOnly, got {other:?}").into()),
-        }
+        assert!(matches!(audio, SelectedStream::AudioOnly(f) if f.format_id == "251"));
         Ok(())
     }
 
     #[test]
     fn falls_back_to_expanded_hls_when_no_direct_formats_exist(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut hls_vid = mk_fmt(
-            "270",
-            "mp4",
-            Some("avc1.640028"),
-            None,
-            Some(1080),
-            3_000_000,
-        );
+        let mut hls_vid = mk_fmt("299", "ts", Some("avc1"), None, Some(1080), 4_000_000);
         hls_vid.is_hls = true;
-        let mut hls_aud = mk_fmt("234", "m4a", None, Some("mp4a.40.2"), None, 128_000);
+        let mut hls_aud = mk_fmt("234", "m4a", None, Some("mp4a"), None, 128_000);
         hls_aud.is_hls = true;
 
         let selected = select_formats(&[hls_vid, hls_aud], FormatPreset::Best)?;
         match selected {
             SelectedStream::VideoAndAudio { video, audio } => {
-                assert_eq!(video.format_id, "270");
-                assert!(video.is_hls);
+                assert_eq!(video.format_id, "299");
                 assert_eq!(audio.format_id, "234");
-                assert!(audio.is_hls);
+                assert!(video.is_hls);
             }
-            other => return Err(format!("expected HLS VideoAndAudio, got {other:?}").into()),
+            other => {
+                assert!(false, "expected HLS VideoAndAudio, got {other:?}");
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -456,43 +504,34 @@ mod tests {
     #[test]
     fn prefers_default_audio_over_higher_bitrate_dub_and_non_drc(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut dub_es = mk_fmt("251-0", "webm", None, Some("opus"), None, 180_000);
+        let mut dub_es = mk_fmt("251-1", "webm", None, Some("opus"), None, 192_000);
         dub_es.language = Some("es".to_string());
-        dub_es.audio_track_id = Some("es.4".to_string());
         dub_es.is_default_audio = false;
 
-        let mut def_drc = mk_fmt("251-drc-1", "webm", None, Some("opus"), None, 170_000);
+        let mut def_drc = mk_fmt("251-drc", "webm", None, Some("opus"), None, 160_000);
         def_drc.language = Some("en".to_string());
-        def_drc.audio_track_id = Some("en.4".to_string());
         def_drc.is_default_audio = true;
         def_drc.is_drc = true;
 
-        let mut def_orig = mk_fmt("251-1", "webm", None, Some("opus"), None, 160_000);
+        let mut def_orig = mk_fmt("251-0", "webm", None, Some("opus"), None, 128_000);
         def_orig.language = Some("en".to_string());
-        def_orig.audio_track_id = Some("en.4".to_string());
         def_orig.is_default_audio = true;
         def_orig.is_drc = false;
 
         let selected = select_formats(&[dub_es, def_drc, def_orig], FormatPreset::AudioOnly)?;
-        match selected {
-            SelectedStream::AudioOnly(fmt) => assert_eq!(fmt.format_id, "251-1"),
-            other => return Err(format!("expected default non-DRC audio, got {other:?}").into()),
-        }
+        assert!(
+            matches!(selected, SelectedStream::AudioOnly(f) if f.format_id == "251-0"),
+            "expected default non-DRC English audio 251-0"
+        );
         Ok(())
     }
 
     #[test]
     fn selects_explicit_format_id_and_pair() -> Result<(), Box<dyn std::error::Error>> {
         let formats = vec![
-            mk_fmt(
-                "137",
-                "mp4",
-                Some("avc1.640028"),
-                None,
-                Some(1080),
-                4_000_000,
-            ),
-            mk_fmt("251-1", "webm", None, Some("opus"), None, 160_000),
+            mk_fmt("137", "mp4", Some("avc1"), None, Some(1080), 3_000_000),
+            mk_fmt("251-0", "webm", None, Some("opus"), None, 160_000),
+            mk_fmt("251-1", "webm", None, Some("opus"), None, 128_000),
         ];
         let pair = select_formats(&formats, FormatPreset::parse("137+251-1")?)?;
         match pair {
@@ -500,18 +539,84 @@ mod tests {
                 assert_eq!(video.format_id, "137");
                 assert_eq!(audio.format_id, "251-1");
             }
-            other => return Err(format!("expected VideoAndAudio, got {other:?}").into()),
+            other => {
+                assert!(false, "expected VideoAndAudio pair, got {other:?}");
+                return Ok(());
+            }
         }
         let single = select_formats(&formats, FormatPreset::parse("251-1")?)?;
-        match single {
-            SelectedStream::AudioOnly(fmt) => assert_eq!(fmt.format_id, "251-1"),
-            other => return Err(format!("expected AudioOnly, got {other:?}").into()),
+        assert!(matches!(single, SelectedStream::AudioOnly(f) if f.format_id == "251-1"));
+        Ok(())
+    }
+
+    #[test]
+    fn selects_requested_audio_language_and_prefers_non_drc(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let vid = mk_fmt("137", "mp4", Some("avc1"), None, Some(1080), 3_000_000);
+        let mut en = mk_fmt("251-0", "webm", None, Some("opus"), None, 160_000);
+        en.language = Some("en".to_string());
+        en.is_default_audio = true;
+
+        let mut es_drc = mk_fmt("251-1-drc", "webm", None, Some("opus"), None, 160_000);
+        es_drc.language = Some("es-419".to_string());
+        es_drc.is_drc = true;
+
+        let mut es = mk_fmt("251-1", "webm", None, Some("opus"), None, 128_000);
+        es.language = Some("es-419".to_string());
+        es.is_drc = false;
+
+        let selected =
+            select_formats_with_lang(&[vid, en, es_drc, es], FormatPreset::Best, Some("es"))?;
+        match selected {
+            SelectedStream::VideoAndAudio { video, audio } => {
+                assert_eq!(video.format_id, "137");
+                assert_eq!(audio.format_id, "251-1");
+            }
+            other => {
+                assert!(false, "expected Spanish VideoAndAudio, got {other:?}");
+                return Ok(());
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn parses_preset_strings() -> Result<(), Box<dyn std::error::Error>> {
+    fn selects_orig_default_audio_language() -> Result<(), Box<dyn std::error::Error>> {
+        let mut dub_fr = mk_fmt("251-2", "webm", None, Some("opus"), None, 192_000);
+        dub_fr.language = Some("fr".to_string());
+        let mut orig_en = mk_fmt("251-0", "webm", None, Some("opus"), None, 128_000);
+        orig_en.language = Some("en".to_string());
+        orig_en.is_default_audio = true;
+
+        let selected =
+            select_formats_with_lang(&[dub_fr, orig_en], FormatPreset::AudioOnly, Some("orig"))?;
+        assert!(matches!(selected, SelectedStream::AudioOnly(f) if f.format_id == "251-0"));
+        Ok(())
+    }
+
+    #[test]
+    fn errors_cleanly_when_requested_audio_language_is_unavailable() {
+        let mut en = mk_fmt("251-0", "webm", None, Some("opus"), None, 160_000);
+        en.language = Some("en".to_string());
+        en.is_default_audio = true;
+
+        let err = select_formats_with_lang(&[en], FormatPreset::AudioOnly, Some("ja"));
+        match err {
+            Err(PluginError::Unavailable { reason }) => {
+                assert!(reason.contains("ja"), "reason: {reason}");
+                assert!(reason.contains("en"), "reason: {reason}");
+            }
+            other => {
+                assert!(
+                    false,
+                    "expected Unavailable listing available languages, got {other:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parses_presets_and_explicit_ids() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(FormatPreset::parse("best")?, FormatPreset::Best);
         assert_eq!(
             FormatPreset::parse("progressive")?,

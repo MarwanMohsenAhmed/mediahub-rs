@@ -1,8 +1,5 @@
-//! Core orchestration crate for MediaHub:
-//! - O(1) domain router + bare ID / schemeless URL normalization
-//! - Plugin registry and request dispatcher
-//! - Format selection engine (best video+audio, progressive, audio-only, max-height, explicit IDs, HLS fallback)
-//! - Reusable RFC 8216 HLS (M3U8) master & media playlist parser
+//! Core plugin registry, O(1) domain router, URL normalizer, format selector,
+//! and RFC 8216 HLS M3U8 parser for MediaHub.
 
 pub mod hls;
 pub mod registry;
@@ -14,4 +11,4 @@ pub use hls::{
 };
 pub use registry::{Dispatcher, PluginRegistry};
 pub use router::{normalize_browse_url, normalize_input_url, DomainRouter};
-pub use selector::{select_formats, FormatPreset, SelectedStream};
+pub use selector::{select_formats, select_formats_with_lang, FormatPreset, SelectedStream};

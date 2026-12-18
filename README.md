@@ -15,7 +15,7 @@
   <a href="https://github.com/MarwanMohsenAhmed/mediahub-rs/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/MarwanMohsenAhmed/mediahub-rs/ci.yml?style=for-the-badge&amp;logo=githubactions&amp;logoColor=white&amp;label=CI%20Win%20%2B%20Linux" alt="CI Status" />
   </a>
-  <img src="https://img.shields.io/badge/Release-Alpha%20v0.1.0--alpha.2-f59e0b?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="Alpha v0.1.0-alpha.2" />
+  <img src="https://img.shields.io/badge/Release-Alpha%20v0.1.0--alpha.3-f59e0b?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="Alpha v0.1.0-alpha.3" />
   <img src="https://img.shields.io/badge/Alpha.2%20Harsh%20Test-89%2F100%20vs%20yt--dlp%2086-22c55e?style=for-the-badge&amp;logo=speedtest&amp;logoColor=white" alt="Alpha.2 Harsh Test Score" />
   <img src="https://img.shields.io/badge/Cold%20Start-3.5ms%20p50-22c55e?style=for-the-badge&amp;logo=lightning&amp;logoColor=white" alt="Cold Start 3.5ms p50" />
   <img src="https://img.shields.io/badge/Binary-5.2%20MiB%20Single%20File-0ea5e9?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="5.2 MiB Binary" />
@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Async-Tokio-000000?style=for-the-badge&amp;logo=tokio&amp;logoColor=white" alt="Tokio" />
   <img src="https://img.shields.io/badge/TLS-Rustls%20(No%20OpenSSL)-22c55e?style=for-the-badge&amp;logo=letsencrypt&amp;logoColor=white" alt="Rustls" />
-  <img src="https://img.shields.io/badge/Tests-44%2F44%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="44/44 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-61%2F61%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="61/61 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="MIT License" />
 </p>
 
@@ -52,13 +52,13 @@
 
 | Cold Start (`p50`) | Info Latency (`p50`) | Release Binary | Alpha.2 Harsh Score | Test Suite |
 | :---: | :---: | :---: | :---: | :---: |
-| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`89 / 100`** | **`44 / 44`** |
+| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`89 / 100`** | **`61 / 61`** |
 | `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` | vs `yt-dlp` 86 / +Deno 83 | passing · zero hard fails |
 
 </div>
 
 > [!IMPORTANT]
-> **Public Alpha (`v0.1.0-alpha.2`):** Core YouTube extraction, search, manual + auto-translated subtitles (~155 languages), `/next` + description chapters, multi-audio/DRC selection, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below. Benchmark tables below reflect the last completed **Alpha.1** run until the Alpha.2 harsh test is published (with per-process peak RSS measured directly via `os.wait4`).
+> **Public Alpha (`v0.1.0-alpha.3`):** Core YouTube extraction, search, manual + auto-translated subtitles (~155 languages), `/next` + description chapters, multi-audio/DRC selection, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below. Benchmark tables below reflect the last completed **Alpha.1** run until the Alpha.2 harsh test is published (with per-process peak RSS measured directly via `os.wait4`).
 
 ---
 

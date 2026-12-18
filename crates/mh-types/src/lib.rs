@@ -8,7 +8,7 @@ pub mod manifest;
 pub mod media;
 pub mod plugin;
 
-pub use error::{PluginError, PluginResult};
+pub use error::{classify_io_error, is_disk_limit_io_error, PluginError, PluginResult};
 pub use manifest::{AppKind, Capabilities, LauncherAppManifest, PluginManifest};
 pub use media::{
     Chapter, ExtractResult, FeedPage, FormatProvenance, MediaCard, MediaCardKind, MediaFormat,

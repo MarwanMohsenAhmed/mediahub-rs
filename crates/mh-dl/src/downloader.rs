@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use mh_core::{parse_m3u8, HlsPlaylist, SelectedStream};
 use mh_net::NetClient;
-use mh_types::{MediaFormat, PluginError, PluginResult, SubtitleTrack};
+use mh_types::{classify_io_error, MediaFormat, PluginError, PluginResult, SubtitleTrack};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, COOKIE, RANGE,
 };
@@ -23,7 +23,9 @@ use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
-use crate::mux::{choose_mux_extension, mux_video_audio};
+use crate::mux::{
+    choose_mux_extension, mux_video_audio_with_extras, remux_single_with_extras, MuxExtras,
+};
 use crate::progress::{DownloadPhase, DownloadProgress};
 
 /// Maximum per-chunk / per-fragment retry attempts on transient network or 5xx/429 errors.
@@ -194,14 +196,38 @@ impl Downloader {
         base_name: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
-        fs::create_dir_all(output_dir).await?;
+        self.download_selected_with_extras(
+            selected,
+            output_dir,
+            base_name,
+            &MuxExtras::default(),
+            None,
+            progress_tx,
+        )
+        .await
+    }
+
+    /// Downloads a [`SelectedStream`] into `output_dir` using `base_name`, optionally
+    /// embedding chapters and subtitle tracks via `ffmpeg`.
+    pub async fn download_selected_with_extras(
+        &self,
+        selected: &SelectedStream,
+        output_dir: &Path,
+        base_name: &str,
+        extras: &MuxExtras,
+        duration_secs: Option<u64>,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<PathBuf> {
+        fs::create_dir_all(output_dir)
+            .await
+            .map_err(classify_io_error)?;
         let safe_stem = sanitize_filename(base_name);
         match selected {
             SelectedStream::Progressive(fmt) => {
                 let ext = effective_container(fmt);
                 let dest = output_dir.join(format!("{safe_stem}.{ext}"));
                 let check_container = if fmt.is_hls { "hls" } else { ext };
-                if self
+                if !self
                     .is_already_complete(
                         &dest,
                         fmt.content_length.filter(|&n| n > 0),
@@ -209,18 +235,23 @@ impl Downloader {
                     )
                     .await
                 {
-                    debug!(path = %dest.display(), "progressive file already complete; skipping");
-                    emit_phase(
-                        &progress_tx,
-                        "progressive",
-                        DownloadPhase::Finished,
-                        0,
-                        None,
-                    );
-                    return Ok(dest);
+                    self.download_format(fmt, &dest, "progressive", progress_tx.clone())
+                        .await?;
+                } else {
+                    debug!(path = %dest.display(), "progressive file already complete; skipping download");
                 }
-                self.download_format(fmt, &dest, "progressive", progress_tx.clone())
+                if !extras.is_empty() {
+                    emit_phase(&progress_tx, "mux", DownloadPhase::Muxing, 0, None);
+                    remux_single_with_extras(
+                        &self.options.ffmpeg_bin,
+                        &dest,
+                        &dest,
+                        extras,
+                        duration_secs,
+                    )
                     .await?;
+                    verify_file_integrity(&dest, None, check_container).await?;
+                }
                 emit_phase(
                     &progress_tx,
                     "progressive",
@@ -234,7 +265,7 @@ impl Downloader {
                 let ext = effective_container(fmt);
                 let dest = output_dir.join(format!("{safe_stem}.{ext}"));
                 let check_container = if fmt.is_hls { "hls" } else { ext };
-                if self
+                if !self
                     .is_already_complete(
                         &dest,
                         fmt.content_length.filter(|&n| n > 0),
@@ -242,12 +273,23 @@ impl Downloader {
                     )
                     .await
                 {
-                    debug!(path = %dest.display(), "audio file already complete; skipping");
-                    emit_phase(&progress_tx, "audio", DownloadPhase::Finished, 0, None);
-                    return Ok(dest);
+                    self.download_format(fmt, &dest, "audio", progress_tx.clone())
+                        .await?;
+                } else {
+                    debug!(path = %dest.display(), "audio file already complete; skipping download");
                 }
-                self.download_format(fmt, &dest, "audio", progress_tx.clone())
+                if !extras.is_empty() {
+                    emit_phase(&progress_tx, "mux", DownloadPhase::Muxing, 0, None);
+                    remux_single_with_extras(
+                        &self.options.ffmpeg_bin,
+                        &dest,
+                        &dest,
+                        extras,
+                        duration_secs,
+                    )
                     .await?;
+                    verify_file_integrity(&dest, None, check_container).await?;
+                }
                 emit_phase(&progress_tx, "audio", DownloadPhase::Finished, 0, None);
                 Ok(dest)
             }
@@ -259,7 +301,8 @@ impl Downloader {
                 let final_ext = choose_mux_extension(v_ext, a_ext);
                 let final_path = output_dir.join(format!("{safe_stem}.{final_ext}"));
 
-                if self.is_already_complete(&final_path, None, final_ext).await {
+                if extras.is_empty() && self.is_already_complete(&final_path, None, final_ext).await
+                {
                     debug!(path = %final_path.display(), "muxed output already complete; skipping");
                     emit_phase(&progress_tx, "mux", DownloadPhase::Finished, 0, None);
                     return Ok(final_path);
@@ -308,11 +351,13 @@ impl Downloader {
                 }
 
                 emit_phase(&progress_tx, "mux", DownloadPhase::Muxing, 0, None);
-                mux_video_audio(
+                mux_video_audio_with_extras(
                     &self.options.ffmpeg_bin,
                     &video_tmp,
                     &audio_tmp,
                     &final_path,
+                    extras,
+                    duration_secs,
                 )
                 .await?;
                 verify_file_integrity(&final_path, None, final_ext).await?;
@@ -752,8 +797,9 @@ impl Downloader {
         }
         let part_path = make_part_path(dest_path);
         let meta_path = make_meta_path(&part_path);
+        let pid = std::process::id();
         let frag_paths: Vec<PathBuf> = (0..fragment_urls.len())
-            .map(|idx| PathBuf::from(format!("{}.frag.{idx}", part_path.display())))
+            .map(|idx| PathBuf::from(format!("{}.frag.{pid}.{idx}", part_path.display())))
             .collect();
 
         let result = self
@@ -992,17 +1038,22 @@ impl Downloader {
             .truncate(false)
             .open(part_path)
             .await
-            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
         let current_file_len = prealloc
             .metadata()
             .await
-            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?
+            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?
             .len();
         if current_file_len != total_len {
-            prealloc
-                .set_len(total_len)
-                .await
-                .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+            if let Err(err) = prealloc.set_len(total_len).await {
+                drop(prealloc);
+                let classified = classify_io_error(err);
+                if matches!(classified, PluginError::DiskLimit { .. }) {
+                    let _ = fs::remove_file(part_path).await;
+                    let _ = fs::remove_file(meta_path).await;
+                }
+                return Err(RangeRunError::Fatal(classified));
+            }
         }
         drop(prealloc);
         meta.save(meta_path).await.map_err(RangeRunError::Fatal)?;
@@ -1085,10 +1136,10 @@ impl Downloader {
                             .write(true)
                             .open(&part_path)
                             .await
-                            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+                            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
                         file.seek(SeekFrom::Start(start))
                             .await
-                            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+                            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
                         let mut stream = resp.bytes_stream();
                         while let Some(buf) = stream.next().await {
                             let buf = buf.map_err(|err| {
@@ -1110,7 +1161,7 @@ impl Downloader {
                             }
                             file.write_all(&buf)
                                 .await
-                                .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
                             let n = buf.len() as u64;
                             written += n;
                             let total_so_far = counter.fetch_add(n, Ordering::Relaxed) + n;
@@ -1124,7 +1175,7 @@ impl Downloader {
                         }
                         file.flush()
                             .await
-                            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+                            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
 
                         if written != expected_chunk_len {
                             return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
@@ -1314,11 +1365,23 @@ impl Downloader {
             if chunk.is_empty() {
                 continue;
             }
-            file.write_all(&chunk).await?;
+            if let Err(err) = file.write_all(&chunk).await {
+                let classified = classify_io_error(err);
+                if matches!(classified, PluginError::DiskLimit { .. }) {
+                    let _ = fs::remove_file(part_path).await;
+                }
+                return Err(classified);
+            }
             downloaded += chunk.len() as u64;
             emit_progress(&progress_tx, label, downloaded, expected_total, started_at);
         }
-        file.flush().await?;
+        if let Err(err) = file.flush().await {
+            let classified = classify_io_error(err);
+            if matches!(classified, PluginError::DiskLimit { .. }) {
+                let _ = fs::remove_file(part_path).await;
+            }
+            return Err(classified);
+        }
 
         if downloaded == 0 {
             return Err(PluginError::CorruptDownload {
@@ -1372,12 +1435,15 @@ async fn atomic_write_file(dest_path: &Path, bytes: &[u8]) -> PluginResult<()> {
         std::process::id(),
         seq
     ));
-    fs::write(&tmp_path, bytes).await?;
+    if let Err(err) = fs::write(&tmp_path, bytes).await {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(classify_io_error(err));
+    }
     if fs::rename(&tmp_path, dest_path).await.is_err() {
         let _ = fs::remove_file(dest_path).await;
         if let Err(err) = fs::rename(&tmp_path, dest_path).await {
             let _ = fs::remove_file(&tmp_path).await;
-            return Err(PluginError::Io(err));
+            return Err(classify_io_error(err));
         }
     }
     Ok(())
@@ -1403,7 +1469,15 @@ fn is_retryable_chunk_error(err: &PluginError) -> bool {
 
 fn chunk_backoff(attempt: u32) -> Duration {
     let shift = attempt.min(4);
-    Duration::from_millis(CHUNK_RETRY_BASE_MS.saturating_mul(1u64 << shift))
+    let base_ms = CHUNK_RETRY_BASE_MS.saturating_mul(1u64 << shift);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let jitter_cap = (base_ms / 2).max(50);
+    let jitter_ms = nanos.wrapping_add(seq.wrapping_mul(37)) % jitter_cap;
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
 }
 
 /// Validates that an HTTP `206 Partial Content` response carries a `Content-Range`
@@ -1802,6 +1876,7 @@ pub fn sanitize_filename(input: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::panic, clippy::assertions_on_constants)]
 mod tests {
     use super::*;
     use mh_net::NetConfig;
@@ -2332,12 +2407,19 @@ Second <00:01:03.000>line
         fmt.is_hls = true;
 
         let res = dl.download_format(&fmt, &dest, "hls", None).await;
-        let reason = match res {
-            Err(PluginError::Unavailable { reason }) => reason,
-            other => format!("WRONG:{other:?}"),
-        };
-        assert!(reason.contains("EXT-X-KEY"), "unexpected reason: {reason}");
-        assert!(reason.contains("AES-128"), "unexpected reason: {reason}");
+        match res {
+            Err(PluginError::Unavailable { reason }) => {
+                assert!(reason.contains("EXT-X-KEY"), "unexpected reason: {reason}");
+                assert!(reason.contains("AES-128"), "unexpected reason: {reason}");
+            }
+            other => {
+                assert!(
+                    false,
+                    "expected Unavailable for encrypted HLS, got: {other:?}"
+                );
+                return Ok(());
+            }
+        }
         assert!(!dest.exists());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
@@ -2519,5 +2601,20 @@ Second <00:01:03.000>line
         assert_eq!(fs::read(&dest).await?, payload);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn disk_limit_error_is_non_retryable() {
+        let err = PluginError::DiskLimit {
+            reason: "File too large (os error 27)".to_string(),
+        };
+        assert!(!is_retryable_chunk_error(&err));
+    }
+
+    #[test]
+    fn chunk_backoff_includes_bounded_jitter() {
+        let d0 = chunk_backoff(0);
+        assert!(d0 >= Duration::from_millis(CHUNK_RETRY_BASE_MS));
+        assert!(d0 < Duration::from_millis(CHUNK_RETRY_BASE_MS * 2));
     }
 }
