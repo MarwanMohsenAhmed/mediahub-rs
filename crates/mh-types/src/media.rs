@@ -1,6 +1,8 @@
-//! Core media metadata, format provenance, and paginated feed models.
+//! Core media metadata, format provenance, subtitles, chapters, and paginated feed models.
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
 /// Image thumbnail associated with a media item or feed card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thumbnail {
@@ -8,13 +10,41 @@ pub struct Thumbnail {
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
-/// Records exactly which client profile and timestamp produced a [`MediaFormat`]
+
+/// A manual or auto-generated (ASR) subtitle/caption track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleTrack {
+    /// BCP-47 language code (e.g. `"en"`, `"ar"`, `"en-US"`).
+    pub lang: String,
+    /// Human-readable display label (e.g. `"English"`, `"Arabic (auto-generated)"`).
+    pub name: String,
+    /// Upstream caption track URL.
+    pub url: String,
+    /// `true` for automatic speech recognition (ASR) captions; `false` for manual tracks.
+    pub is_auto: bool,
+    /// Default file extension/format (e.g. `"vtt"`).
+    pub ext: String,
+}
+
+/// A timed chapter marker within a media item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chapter {
+    /// Chapter title.
+    pub title: String,
+    /// Chapter start time in whole seconds.
+    pub start_secs: u64,
+    /// Optional chapter end time in whole seconds.
+    pub end_secs: Option<u64>,
+}
+
+/// Records exactly which client profile and timestamp produced a [`MediaFormat`].
 ///
 /// Provenance makes debugging upstream breakage trivial when multiple client
-/// profiles (e.g. `ANDROID_VR`, `IOS`, `TV`, `WEB`) are tried in sequence.
+/// profiles (e.g. `VISIONOS`, `IOS_PRODUCER`, `TVHTML5`, `ANDROID_VR`, `WEB`)
+/// are tried in sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatProvenance {
-    /// Client profile identifier that produced this URL (e.g. `"ANDROID_VR"`).
+    /// Client profile identifier that produced this URL (e.g. `"VISIONOS"`).
     pub client_name: String,
     /// Client version string sent to the upstream API.
     pub client_version: String,
@@ -22,9 +52,10 @@ pub struct FormatProvenance {
     pub extracted_at_unix: u64,
     /// `true` when the URL was returned directly without JS deciphering.
     pub direct_url: bool,
-    /// Optional diagnostic note (e.g. `"hls_manifest"` or `"adaptive"`).
+    /// Optional diagnostic note (e.g. `"hls_variant"` or `"adaptive"`).
     pub note: Option<String>,
 }
+
 /// A single downloadable or playable stream variant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaFormat {
@@ -32,7 +63,7 @@ pub struct MediaFormat {
     pub format_id: String,
     /// Direct stream or manifest URL.
     pub url: String,
-    /// File extension / container name (e.g. `"mp4"`, `"webm"`, `"m4a"`).
+    /// File extension / container name (e.g. `"mp4"`, `"webm"`, `"m4a"`, `"ts"`).
     pub container: String,
     /// Raw MIME type header if reported by upstream.
     pub mime_type: Option<String>,
@@ -58,7 +89,7 @@ pub struct MediaFormat {
     pub has_video: bool,
     /// Whether this stream contains an audio track.
     pub has_audio: bool,
-    /// Whether `url` points to an HLS playlist (`.m3u8`) rather than a single med
+    /// Whether `url` points to an HLS playlist (`.m3u8`) rather than a single media file.
     pub is_hls: bool,
     /// Required HTTP headers to send when downloading this format.
     #[serde(default)]
@@ -68,14 +99,16 @@ pub struct MediaFormat {
 }
 
 impl MediaFormat {
-    /// Returns `true` if this format contains both video and audio in a single st
+    /// Returns `true` if this format contains both video and audio in a single stream.
     pub fn is_progressive(&self) -> bool {
         self.has_video && self.has_audio
     }
-    /// Returns `true` if this format contains video only (requires muxing with an
+
+    /// Returns `true` if this format contains video only (requires muxing with audio).
     pub fn is_video_only(&self) -> bool {
         self.has_video && !self.has_audio
     }
+
     /// Returns `true` if this format contains audio only.
     pub fn is_audio_only(&self) -> bool {
         !self.has_video && self.has_audio
@@ -111,18 +144,25 @@ pub struct MediaItem {
     pub thumbnails: Vec<Thumbnail>,
     /// Extracted stream formats with provenance.
     pub formats: Vec<MediaFormat>,
+    /// Extracted manual and auto-generated (ASR) subtitle tracks.
+    #[serde(default)]
+    pub subtitles: Vec<SubtitleTrack>,
+    /// Extracted timed chapter markers.
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
 }
+
 /// Result returned by [`crate::SitePlugin::extract`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractResult {
     /// Extracted item metadata and stream formats.
     pub item: MediaItem,
-    /// Non-fatal diagnostic warnings (e.g. fallback client used, skipped ciphered
+    /// Non-fatal diagnostic warnings (e.g. fallback client used, skipped ciphered formats).
     #[serde(default)]
     pub warnings: Vec<String>,
 }
 
-/// Kind of entity represented by a lightweight [`MediaCard`] in search or browse
+/// Kind of entity represented by a lightweight [`MediaCard`] in search or browse results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaCardKind {
@@ -131,6 +171,7 @@ pub enum MediaCardKind {
     Playlist,
     Live,
 }
+
 /// Lightweight summary card returned by search, channel, and playlist endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaCard {
@@ -155,7 +196,8 @@ pub struct MediaCard {
     /// Preview thumbnails.
     pub thumbnails: Vec<Thumbnail>,
 }
-/// A single page of search or browse results, with an optional continuation token
+
+/// A single page of search or browse results, with an optional continuation token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedPage {
     /// Optional page title (e.g. channel name or playlist title).

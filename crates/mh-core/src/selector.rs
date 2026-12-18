@@ -1,20 +1,23 @@
-//! Format selection engine supporting best video+audio muxing, progressive stream
-//! audio-only extraction, and maximum height constraints.
+//! Format selection engine supporting best video+audio muxing, progressive streams,
+//! audio-only extraction, maximum height constraints, and HLS fallback.
+
 use mh_types::{MediaFormat, PluginError, PluginResult};
+
 /// User-facing format selection presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatPreset {
-    /// Best adaptive video + best audio (falls back to best progressive if needed
+    /// Best adaptive video + best audio (falls back to best progressive if needed).
     Best,
     /// Best single-file progressive stream (video + audio already muxed).
     Progressive,
-    /// Best audio-only stream (falls back to progressive if no audio-only exists)
+    /// Best audio-only stream (falls back to progressive if no audio-only exists).
     AudioOnly,
-    /// Best video+audio capped at a maximum vertical resolution (e.g. `1080`, `72
+    /// Best video+audio capped at a maximum vertical resolution (e.g. `1080`, `720`).
     MaxHeight(u32),
 }
+
 impl FormatPreset {
-    /// Parses CLI preset names such as `"best"`, `"progressive"`, `"audio"`, `"10
+    /// Parses CLI preset names such as `"best"`, `"progressive"`, `"audio"`, `"1080p"`, `"360"`.
     pub fn parse(input: &str) -> PluginResult<Self> {
         let normalized = input.trim().to_ascii_lowercase();
         match normalized.as_str() {
@@ -29,16 +32,17 @@ impl FormatPreset {
                     }
                 }
                 Err(PluginError::Other(format!(
-"unknown format preset '{input}' (expected: best, progressive, audio, or <height>p)"
-)))
+                    "unknown format preset '{input}' (expected: best, progressive, audio, or <height>p)"
+                )))
             }
         }
     }
 }
-/// Output of [`select_formats`]: either a single stream or a video+audio pair to
+
+/// Output of [`select_formats`]: either a single stream or a video+audio pair to mux.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectedStream {
-    /// Single-file stream containing both video and audio (no muxing needed).
+    /// Single-file (or single-playlist HLS) stream containing both video and audio.
     Progressive(MediaFormat),
     /// Separate video and audio streams to download and mux with `ffmpeg`.
     VideoAndAudio {
@@ -48,39 +52,66 @@ pub enum SelectedStream {
     /// Audio-only stream.
     AudioOnly(MediaFormat),
 }
+
 /// Selects the optimal format(s) from `formats` according to `preset`.
 ///
-/// HLS playlists are skipped when direct downloadable streams are available.
+/// Direct HTTP streams are preferred over HLS when they satisfy the preset;
+/// if no direct stream qualifies (e.g. live streams or HLS-only manifests),
+/// expanded HLS formats are selected automatically.
 pub fn select_formats(
     formats: &[MediaFormat],
     preset: FormatPreset,
 ) -> PluginResult<SelectedStream> {
     let direct: Vec<&MediaFormat> = formats.iter().filter(|f| !f.is_hls).collect();
-    if direct.is_empty() {
-        return Err(PluginError::Unavailable {
-            reason: "no direct downloadable formats available".to_string(),
-        });
+    if !direct.is_empty() {
+        if let Ok(selected) = select_from_pool(&direct, preset) {
+            return Ok(selected);
+        }
     }
+
+    // Prefer expanded HLS variants/audio tracks over an unparsed raw master entry (`format_id == "hls"`).
+    let hls_expanded: Vec<&MediaFormat> = formats
+        .iter()
+        .filter(|f| f.is_hls && f.format_id != "hls")
+        .collect();
+    if !hls_expanded.is_empty() {
+        if let Ok(selected) = select_from_pool(&hls_expanded, preset) {
+            return Ok(selected);
+        }
+    }
+
+    // Last resort: raw unparsed HLS manifest if present.
+    let hls_all: Vec<&MediaFormat> = formats.iter().filter(|f| f.is_hls).collect();
+    if !hls_all.is_empty() {
+        return select_from_pool(&hls_all, preset);
+    }
+
+    Err(PluginError::Unavailable {
+        reason: "no downloadable formats available".to_string(),
+    })
+}
+
+fn select_from_pool(pool: &[&MediaFormat], preset: FormatPreset) -> PluginResult<SelectedStream> {
     match preset {
-        FormatPreset::Progressive => pick_best_progressive(&direct, None)
+        FormatPreset::Progressive => pick_best_progressive(pool, None)
             .cloned()
             .map(SelectedStream::Progressive)
             .ok_or_else(|| PluginError::Unavailable {
                 reason: "no progressive (video+audio) format available".to_string(),
             }),
         FormatPreset::AudioOnly => {
-            if let Some(audio) = pick_best_audio(&direct) {
+            if let Some(audio) = pick_best_audio(pool) {
                 return Ok(SelectedStream::AudioOnly(audio.clone()));
             }
-            pick_best_progressive(&direct, None)
+            pick_best_progressive(pool, None)
                 .cloned()
                 .map(SelectedStream::AudioOnly)
                 .ok_or_else(|| PluginError::Unavailable {
                     reason: "no audio format available".to_string(),
                 })
         }
-        FormatPreset::Best => pick_best_video_and_audio(&direct, None),
-        FormatPreset::MaxHeight(max_h) => pick_best_video_and_audio(&direct, Some(max_h)),
+        FormatPreset::Best => pick_best_video_and_audio(pool, None),
+        FormatPreset::MaxHeight(max_h) => pick_best_video_and_audio(pool, Some(max_h)),
     }
 }
 
@@ -93,7 +124,7 @@ fn pick_best_video_and_audio(
     let best_prog = pick_best_progressive(formats, max_height);
     match (best_video, best_audio) {
         (Some(video), Some(audio)) => {
-            // If a progressive stream matches or exceeds the adaptive video's qua
+            // If a progressive stream matches or exceeds the adaptive video's quality,
             // prefer progressive to avoid unnecessary ffmpeg muxing.
             if let Some(prog) = best_prog {
                 if video_score(prog) >= video_score(video) {
@@ -116,6 +147,7 @@ fn pick_best_video_and_audio(
             }),
     }
 }
+
 fn pick_best_video_only<'a>(
     formats: &[&'a MediaFormat],
     max_height: Option<u32>,
@@ -131,6 +163,7 @@ fn pick_best_video_only<'a>(
         })
         .max_by_key(|f| video_score(f))
 }
+
 fn pick_best_progressive<'a>(
     formats: &[&'a MediaFormat],
     max_height: Option<u32>,
@@ -146,6 +179,7 @@ fn pick_best_progressive<'a>(
         })
         .max_by_key(|f| video_score(f))
 }
+
 fn pick_best_audio<'a>(formats: &[&'a MediaFormat]) -> Option<&'a MediaFormat> {
     formats
         .iter()
@@ -153,7 +187,8 @@ fn pick_best_audio<'a>(formats: &[&'a MediaFormat]) -> Option<&'a MediaFormat> {
         .filter(|f| f.is_audio_only())
         .max_by_key(|f| audio_score(f))
 }
-/// Composite ranking tuple: `(height, fps_int, codec_rank, container_rank, bitrat
+
+/// Composite ranking tuple: `(height, fps_int, codec_rank, container_rank, bitrate)`.
 fn video_score(fmt: &MediaFormat) -> (u32, u32, u8, u8, u64) {
     let height = fmt.height.unwrap_or(0);
     let fps = fmt.fps.map(|f| f.round() as u32).unwrap_or(0);
@@ -173,11 +208,11 @@ fn video_score(fmt: &MediaFormat) -> (u32, u32, u8, u8, u64) {
     let bitrate = fmt.bitrate_bps.unwrap_or(0);
     (height, fps, codec_rank, container_rank, bitrate)
 }
+
 /// Composite ranking tuple for audio: `(codec_rank, sample_rate, bitrate)`.
 fn audio_score(fmt: &MediaFormat) -> (u8, u32, u64) {
     let codec_rank = match fmt.audio_codec.as_deref() {
         Some(c) if c.contains("opus") => 3,
-
         Some(c) if c.contains("mp4a") || c.contains("aac") => 2,
         _ => 1,
     };
@@ -185,11 +220,13 @@ fn audio_score(fmt: &MediaFormat) -> (u8, u32, u64) {
     let bitrate = fmt.bitrate_bps.unwrap_or(0);
     (codec_rank, sample_rate, bitrate)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use mh_types::FormatProvenance;
     use std::collections::BTreeMap;
+
     fn mk_fmt(
         id: &str,
         container: &str,
@@ -217,8 +254,8 @@ mod tests {
             is_hls: false,
             headers: BTreeMap::new(),
             provenance: FormatProvenance {
-                client_name: "ANDROID_VR".to_string(),
-                client_version: "1.60.19".to_string(),
+                client_name: "VISIONOS".to_string(),
+                client_version: "1.02".to_string(),
                 extracted_at_unix: 1_700_000_000,
                 direct_url: true,
                 note: None,
@@ -257,7 +294,6 @@ mod tests {
             mk_fmt("140", "m4a", None, Some("mp4a.40.2"), None, 128_000),
             mk_fmt("251", "webm", None, Some("opus"), None, 160_000),
         ];
-        // Best picks 1080p H.264 + Opus audio.
         let best = select_formats(&formats, FormatPreset::Best)?;
         match best {
             SelectedStream::VideoAndAudio { video, audio } => {
@@ -266,19 +302,16 @@ mod tests {
             }
             other => return Err(format!("expected VideoAndAudio, got {other:?}").into()),
         }
-        // Progressive picks 720p single stream.
         let prog = select_formats(&formats, FormatPreset::Progressive)?;
         match prog {
             SelectedStream::Progressive(fmt) => assert_eq!(fmt.format_id, "22"),
             other => return Err(format!("expected Progressive, got {other:?}").into()),
         }
-        // MaxHeight(720) picks progressive 720p directly instead of muxing.
         let capped = select_formats(&formats, FormatPreset::MaxHeight(720))?;
         match capped {
             SelectedStream::Progressive(fmt) => assert_eq!(fmt.format_id, "22"),
             other => return Err(format!("expected Progressive at 720p, got {other:?}").into()),
         }
-        // AudioOnly picks Opus 251.
         let audio = select_formats(&formats, FormatPreset::AudioOnly)?;
         match audio {
             SelectedStream::AudioOnly(fmt) => assert_eq!(fmt.format_id, "251"),
@@ -286,6 +319,35 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn falls_back_to_expanded_hls_when_no_direct_formats_exist(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut hls_vid = mk_fmt(
+            "270",
+            "mp4",
+            Some("avc1.640028"),
+            None,
+            Some(1080),
+            3_000_000,
+        );
+        hls_vid.is_hls = true;
+        let mut hls_aud = mk_fmt("234", "m4a", None, Some("mp4a.40.2"), None, 128_000);
+        hls_aud.is_hls = true;
+
+        let selected = select_formats(&[hls_vid, hls_aud], FormatPreset::Best)?;
+        match selected {
+            SelectedStream::VideoAndAudio { video, audio } => {
+                assert_eq!(video.format_id, "270");
+                assert!(video.is_hls);
+                assert_eq!(audio.format_id, "234");
+                assert!(audio.is_hls);
+            }
+            other => return Err(format!("expected HLS VideoAndAudio, got {other:?}").into()),
+        }
+        Ok(())
+    }
+
     #[test]
     fn parses_preset_strings() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(FormatPreset::parse("best")?, FormatPreset::Best);

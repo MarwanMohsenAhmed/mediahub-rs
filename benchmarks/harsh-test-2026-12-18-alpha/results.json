@@ -1,0 +1,424 @@
+{
+ "meta": {
+  "started": "2026-12-18T08:03:43Z",
+  "protocol": "Neon 8884d6283c7224f7 feasible subset",
+  "finished": "2026-12-18T08:07:47Z",
+  "note": "fixtures/search reconstructed from harness stdout after results overwrite bug; harness now persists"
+ },
+ "requests": 50,
+ "hard_fails": [],
+ "download_360_subs": {
+  "rc": 0,
+  "secs": 15.899,
+  "files": {
+   "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv": 11797212,
+   "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].en.vtt": 4263
+  },
+  "probe": {
+   "duration": 213.061,
+   "streams": [
+    [
+     "video",
+     "h264",
+     360
+    ],
+    [
+     "audio",
+     "opus",
+     null
+    ]
+   ]
+  },
+  "sub_bytes": 4263,
+  "sub_head": "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.360 --> 00:00:03.040\n[♪♪♪]\n\n00:00:18.640 --> 00:00:21.880\n♪ We're no strang"
+ },
+ "resume": {
+  "killed_byte_gated": true,
+  "completed_chunks_at_kill": 4,
+  "parts_after_kill": {
+   "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].audio.webm.part": 3433755,
+   "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].video.mp4.part": 80911999,
+   "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].video.mp4.part.meta": 99,
+   "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].audio.webm.part.meta": 24
+  },
+  "rerun_rc": 0,
+  "rerun_secs": 44.337,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "bytes": 84319649,
+  "probe": {
+   "duration": 213.061,
+   "streams": [
+    [
+     "video",
+     "h264",
+     1080
+    ],
+    [
+     "audio",
+     "opus",
+     null
+    ]
+   ]
+  },
+  "sha256": "fb70312bfa10150b"
+ },
+ "hostile": [
+  {
+   "input": "",
+   "rc": 1,
+   "secs": 0.007,
+   "panic": false,
+   "timeout": false,
+   "err": "error: invalid URL: : relative URL without a base\n"
+  },
+  {
+   "input": "not a url",
+   "rc": 1,
+   "secs": 0.006,
+   "panic": false,
+   "timeout": false,
+   "err": "error: invalid URL: not a url: relative URL without a base\n"
+  },
+  {
+   "input": "https://",
+   "rc": 1,
+   "secs": 0.006,
+   "panic": false,
+   "timeout": false,
+   "err": "error: invalid URL: https://: empty host\n"
+  },
+  {
+   "input": "https://www.youtube.com/watch?v=",
+   "rc": 1,
+   "secs": 0.006,
+   "panic": false,
+   "timeout": false,
+   "err": "error: invalid URL: could not extract YouTube video ID from 'https://www.youtube.com/watch?v='\n"
+  },
+  {
+   "input": "https://www.youtube.com/watch?v=!!!",
+   "rc": 1,
+   "secs": 0.006,
+   "panic": false,
+   "timeout": false,
+   "err": "error: invalid URL: could not extract YouTube video ID from 'https://www.youtube.com/watch?v=!!!'\n"
+  },
+  {
+   "input": "ftp://example.com/x",
+   "rc": 1,
+   "secs": 0.01,
+   "panic": false,
+   "timeout": false,
+   "err": "error: unsupported domain: example.com\n"
+  },
+  {
+   "input": "https://example.com/video",
+   "rc": 1,
+   "secs": 0.007,
+   "panic": false,
+   "timeout": false,
+   "err": "error: unsupported domain: example.com\n"
+  },
+  {
+   "input": "youtube.com/watch?v=dQw4w9WgXcQ",
+   "rc": 1,
+   "secs": 0.008,
+   "panic": false,
+   "timeout": false,
+   "err": "error: invalid URL: youtube.com/watch?v=dQw4w9WgXcQ: relative URL without a base\n"
+  },
+  {
+   "input": "dQw4w9WgXcQ",
+   "rc": 1,
+   "secs": 0.006,
+   "panic": false,
+   "timeout": false,
+   "err": "error: invalid URL: dQw4w9WgXcQ: relative URL without a base\n"
+  },
+  {
+   "input": "https://www.youtube.com/watch?v=../../etc/passwd",
+   "rc": 1,
+   "secs": 0.007,
+   "panic": false,
+   "timeout": false,
+   "err": "error: invalid URL: could not extract YouTube video ID from 'https://www.youtube.com/watch?v=../../etc/passwd'\n"
+  }
+ ],
+ "offline": {
+  "rc": 1,
+  "secs": 0.211,
+  "timeout": false
+ },
+ "cold": {
+  "mh": {
+   "p50": 0.0035,
+   "min": 0.002
+  },
+  "yt": {
+   "p50": 0.954,
+   "min": 0.922
+  }
+ },
+ "concurrency3": {
+  "ok": 3,
+  "wall_secs": 2.26
+ },
+ "soak6": {
+  "ok": 6,
+  "secs": [
+   1.715,
+   1.971,
+   2.061,
+   1.931,
+   1.826,
+   1.81
+  ]
+ },
+ "fixtures": [
+  {
+   "name": "first-video",
+   "id": "jNQXAC9IVRw",
+   "mh_rc": 0,
+   "mh_formats": 24,
+   "mh_hls": 8,
+   "mh_subs": 2,
+   "mh_chapters": 3,
+   "mh_secs": 1.449,
+   "yt_rc": 0,
+   "yt_formats": 24,
+   "yt_subs": 2,
+   "yt_auto": 2,
+   "yt_chapters": 3,
+   "recall": 0.792
+  },
+  {
+   "name": "4k60",
+   "id": "aqz-KE-bpKQ",
+   "mh_rc": 0,
+   "mh_formats": 49,
+   "mh_hls": 17,
+   "mh_subs": 1,
+   "mh_chapters": 0,
+   "mh_secs": 1.604,
+   "yt_rc": 0,
+   "yt_formats": 53,
+   "yt_subs": 0,
+   "yt_auto": 157,
+   "yt_chapters": 0,
+   "recall": 0.83
+  },
+  {
+   "name": "hdr",
+   "id": "LXb3EKWsInQ",
+   "mh_rc": 0,
+   "mh_formats": 65,
+   "mh_hls": 25,
+   "mh_subs": 0,
+   "mh_chapters": 0,
+   "mh_secs": 1.55,
+   "yt_rc": 0,
+   "yt_formats": 69,
+   "yt_subs": 0,
+   "yt_auto": 0,
+   "yt_chapters": 0,
+   "recall": 0.87
+  },
+  {
+   "name": "8k",
+   "id": "1La4QzGeaaQ",
+   "mh_rc": 0,
+   "mh_formats": 65,
+   "mh_hls": 25,
+   "mh_subs": 0,
+   "mh_chapters": 0,
+   "mh_secs": 1.329,
+   "yt_rc": 0,
+   "yt_formats": 69,
+   "yt_subs": 0,
+   "yt_auto": 0,
+   "yt_chapters": 0,
+   "recall": 0.884
+  },
+  {
+   "name": "multi-audio",
+   "id": "0e3GPea1Tyg",
+   "mh_rc": 0,
+   "mh_formats": 154,
+   "mh_hls": 16,
+   "mh_subs": 18,
+   "mh_chapters": 0,
+   "mh_secs": 1.928,
+   "yt_rc": 0,
+   "yt_formats": 204,
+   "yt_subs": 17,
+   "yt_auto": 157,
+   "yt_chapters": 7,
+   "recall": 0.157
+  },
+  {
+   "name": "subs-chapters",
+   "id": "aircAruvnKk",
+   "mh_rc": 0,
+   "mh_formats": 78,
+   "mh_hls": 15,
+   "mh_subs": 31,
+   "mh_chapters": 12,
+   "mh_secs": 1.908,
+   "yt_rc": 0,
+   "yt_formats": 98,
+   "yt_subs": 30,
+   "yt_auto": 162,
+   "yt_chapters": 12,
+   "recall": 0.316
+  },
+  {
+   "name": "long-asr",
+   "id": "rfscVS0vtbw",
+   "mh_rc": 0,
+   "mh_formats": 53,
+   "mh_hls": 13,
+   "mh_subs": 14,
+   "mh_chapters": 0,
+   "mh_secs": 1.754,
+   "yt_rc": 0,
+   "yt_formats": 64,
+   "yt_subs": 14,
+   "yt_auto": 14,
+   "yt_chapters": 35,
+   "recall": 0.406
+  },
+  {
+   "name": "standard",
+   "id": "dQw4w9WgXcQ",
+   "mh_rc": 0,
+   "mh_formats": 44,
+   "mh_hls": 17,
+   "mh_subs": 6,
+   "mh_chapters": 0,
+   "mh_secs": 1.492,
+   "yt_rc": 0,
+   "yt_formats": 48,
+   "yt_subs": 5,
+   "yt_auto": 160,
+   "yt_chapters": 0,
+   "recall": 0.917
+  },
+  {
+   "name": "live",
+   "id": "jfKfPfyJRdk",
+   "mh_rc": 1,
+   "mh_formats": 0,
+   "mh_hls": 0,
+   "mh_subs": 0,
+   "mh_chapters": 0,
+   "mh_secs": 2.395,
+   "yt_rc": 1,
+   "yt_formats": 0,
+   "yt_subs": 0,
+   "yt_auto": 0,
+   "yt_chapters": 0,
+   "recall": null
+  },
+  {
+   "name": "short",
+   "id": "KUwRvvyc-n0",
+   "mh_rc": 0,
+   "mh_formats": 16,
+   "mh_hls": 8,
+   "mh_subs": 0,
+   "mh_chapters": 0,
+   "mh_secs": 1.379,
+   "yt_rc": 0,
+   "yt_formats": 17,
+   "yt_subs": 0,
+   "yt_auto": 0,
+   "yt_chapters": 0,
+   "recall": 0.941
+  },
+  {
+   "name": "kids",
+   "id": "XqZsoesa55w",
+   "mh_rc": 0,
+   "mh_formats": 16,
+   "mh_hls": 8,
+   "mh_subs": 0,
+   "mh_chapters": 0,
+   "mh_secs": 1.756,
+   "yt_rc": 0,
+   "yt_formats": 20,
+   "yt_subs": 0,
+   "yt_auto": 0,
+   "yt_chapters": 0,
+   "recall": 0.8
+  },
+  {
+   "name": "age",
+   "id": "Emn143O0H1Y",
+   "mh_rc": 1,
+   "mh_formats": 0,
+   "mh_hls": 0,
+   "mh_subs": 0,
+   "mh_chapters": 0,
+   "mh_secs": 2.323,
+   "yt_rc": 1,
+   "yt_formats": 0,
+   "yt_subs": 0,
+   "yt_auto": 0,
+   "yt_chapters": 0,
+   "recall": null
+  },
+  {
+   "name": "fake",
+   "id": "00000000000",
+   "mh_rc": 1,
+   "mh_formats": 0,
+   "mh_hls": 0,
+   "mh_subs": 0,
+   "mh_chapters": 0,
+   "mh_secs": 0.707,
+   "yt_rc": 1,
+   "yt_formats": 0,
+   "yt_subs": 0,
+   "yt_auto": 0,
+   "yt_chapters": 0,
+   "recall": null
+  }
+ ],
+ "search": [
+  {
+   "q": "الوايلي",
+   "mh_n": 10,
+   "mh_secs": 1.398,
+   "yt_n": 10,
+   "overlap10": 7
+  },
+  {
+   "q": "el waili",
+   "mh_n": 10,
+   "mh_secs": 1.272,
+   "yt_n": 10,
+   "overlap10": 7
+  },
+  {
+   "q": "wegz dorak gai",
+   "mh_n": 10,
+   "mh_secs": 1.392,
+   "yt_n": 10,
+   "overlap10": 4
+  },
+  {
+   "q": "rick astley never gonna",
+   "mh_n": 10,
+   "mh_secs": 1.666,
+   "yt_n": 10,
+   "overlap10": 8
+  },
+  {
+   "q": "rick astly nevre gona",
+   "mh_n": 10,
+   "mh_secs": 1.488,
+   "yt_n": 10,
+   "overlap10": 4
+  }
+ ]
+}

@@ -23,6 +23,11 @@ pub struct HttpRequest {
     pub headers: BTreeMap<String, String>,
     pub body: Option<Vec<u8>>,
     pub timeout_secs: Option<u64>,
+    /// Whether the host should attach session/Netscape cookies to this request.
+    ///
+    /// Cookie-free native client profiles (e.g. `VISIONOS`, `IOS_PRODUCER`,
+    /// `ANDROID_VR`) set this to `false` to avoid leaking browser auth cookies.
+    pub send_cookies: bool,
 }
 
 impl HttpRequest {
@@ -34,6 +39,7 @@ impl HttpRequest {
             headers: BTreeMap::new(),
             body: None,
             timeout_secs: None,
+            send_cookies: true,
         }
     }
 
@@ -51,6 +57,7 @@ impl HttpRequest {
             headers,
             body: Some(bytes),
             timeout_secs: None,
+            send_cookies: true,
         })
     }
 
@@ -63,6 +70,12 @@ impl HttpRequest {
     /// Overrides the per-request timeout in seconds.
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout_secs = Some(secs);
+        self
+    }
+
+    /// Controls whether the host attaches cookies to this request.
+    pub fn with_cookies(mut self, send_cookies: bool) -> Self {
+        self.send_cookies = send_cookies;
         self
     }
 }

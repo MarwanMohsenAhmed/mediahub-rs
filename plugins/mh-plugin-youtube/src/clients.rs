@@ -29,12 +29,14 @@ pub struct InnerTubeClient {
     pub android_sdk_version: Option<u32>,
     /// Whether this client is web/TV-originated and should send `Origin` + `Referer`.
     pub send_web_headers: bool,
+    /// Whether this client accepts browser/session cookies (`false` for cookie-free native clients).
+    pub supports_cookies: bool,
 }
 
 /// Primary 2026 JS-less direct-URL client: Apple Vision Pro (`VISIONOS`).
 ///
-/// Note: Made-for-Kids videos return `UNPLAYABLE` on `VISIONOS`; the fallback
-/// cascade hands those off to [`IOS_PRODUCER`].
+/// Cookie-free native client. Note: Made-for-Kids videos return `UNPLAYABLE` on
+/// `VISIONOS`; the fallback cascade hands those off to [`IOS_PRODUCER`].
 pub const VISIONOS: InnerTubeClient = InnerTubeClient {
     name: "VISIONOS",
     version: "1.02",
@@ -46,6 +48,7 @@ pub const VISIONOS: InnerTubeClient = InnerTubeClient {
     os_version: Some("26.5.23O471"),
     android_sdk_version: None,
     send_web_headers: false,
+    supports_cookies: false,
 };
 
 /// Secondary JS-less direct-URL client: `IOS_PRODUCER` (handles Made-for-Kids & Shorts).
@@ -61,6 +64,7 @@ pub const IOS_PRODUCER: InnerTubeClient = InnerTubeClient {
     os_version: Some("18.3.2.22D82"),
     android_sdk_version: None,
     send_web_headers: false,
+    supports_cookies: false,
 };
 
 /// Living-room Samsung Tizen TVHTML5 client (`tv_samsung`).
@@ -75,6 +79,7 @@ pub const TV_SAMSUNG: InnerTubeClient = InnerTubeClient {
     os_version: Some("2.4.0"),
     android_sdk_version: None,
     send_web_headers: true,
+    supports_cookies: true,
 };
 
 /// Android VR (Meta Quest 3) fallback client.
@@ -89,6 +94,7 @@ pub const ANDROID_VR: InnerTubeClient = InnerTubeClient {
     os_version: Some("12L"),
     android_sdk_version: Some(32),
     send_web_headers: false,
+    supports_cookies: false,
 };
 
 /// iOS YouTube app client (kept for compatibility and optional explicit selection).
@@ -103,6 +109,7 @@ pub const IOS: InnerTubeClient = InnerTubeClient {
     os_version: Some("18.3.2.22D82"),
     android_sdk_version: None,
     send_web_headers: false,
+    supports_cookies: false,
 };
 
 /// Cobalt TVHTML5 client (kept for compatibility).
@@ -117,6 +124,7 @@ pub const TV: InnerTubeClient = InnerTubeClient {
     os_version: None,
     android_sdk_version: None,
     send_web_headers: true,
+    supports_cookies: true,
 };
 
 /// Web client used for search, browse, visitorData bootstrap, and last-resort player fallback.
@@ -131,6 +139,7 @@ pub const WEB: InnerTubeClient = InnerTubeClient {
     os_version: Some("10.0"),
     android_sdk_version: None,
     send_web_headers: true,
+    supports_cookies: true,
 };
 
 /// Ordered 2026 player extraction fallback matrix.
@@ -187,8 +196,8 @@ impl InnerTubeClient {
     /// Constructs a client-coherent InnerTube `POST` request for `endpoint`
     /// (e.g. `"player"`, `"search"`, `"browse"`, `"visitor_id"`).
     ///
-    /// Only web/TV clients send `Origin` and `Referer`; native clients omit them
-    /// to match real mobile/VR/visionOS traffic.
+    /// Only web/TV clients send `Origin`, `Referer`, and cookies; native clients
+    /// omit them to match real mobile/VR/visionOS traffic.
     pub fn post_request_with_visitor(
         &self,
         endpoint: &str,
@@ -197,6 +206,7 @@ impl InnerTubeClient {
     ) -> PluginResult<HttpRequest> {
         let url = format!("{INNERTUBE_BASE}/{endpoint}?prettyPrint=false");
         let mut req = HttpRequest::post_json(url, payload)?
+            .with_cookies(self.supports_cookies)
             .with_header("user-agent", self.user_agent)
             .with_header("x-youtube-client-name", self.header_id)
             .with_header("x-youtube-client-version", self.version)

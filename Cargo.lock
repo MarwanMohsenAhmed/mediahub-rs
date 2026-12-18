@@ -801,6 +801,7 @@ name = "mh-plugin-youtube"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "mh-core",
  "mh-types",
  "serde",
  "serde_json",

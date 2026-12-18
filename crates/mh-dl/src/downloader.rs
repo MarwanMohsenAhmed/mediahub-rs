@@ -1,18 +1,19 @@
 //! HTTP media downloader with hard integrity verification, real `.part`
-//! positioned-write resume lifecycle, concurrent byte-range support, progress
-//! reporting, and automatic `ffmpeg` muxing for adaptive streams.
+//! positioned-write resume lifecycle, per-chunk retries, strict `Content-Range`
+//! validation, HLS fragment streaming, subtitle downloading (VTT/SRT), and
+//! atomic `ffmpeg` muxing for adaptive streams.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use mh_core::SelectedStream;
+use mh_core::{parse_m3u8, HlsPlaylist, SelectedStream};
 use mh_net::NetClient;
-use mh_types::{MediaFormat, PluginError, PluginResult};
+use mh_types::{MediaFormat, PluginError, PluginResult, SubtitleTrack};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, COOKIE, RANGE,
 };
@@ -25,12 +26,21 @@ use tracing::{debug, warn};
 use crate::mux::{choose_mux_extension, mux_video_audio};
 use crate::progress::{DownloadPhase, DownloadProgress};
 
+/// Maximum per-chunk / per-fragment retry attempts on transient network or 5xx/429 errors.
+const MAX_CHUNK_RETRIES: u32 = 3;
+
+/// Base backoff duration for chunk/fragment retries.
+const CHUNK_RETRY_BASE_MS: u64 = 300;
+
+/// Monotonic counter for unique `.part.meta.*.tmp` atomic save files.
+static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Configuration controlling concurrency, chunk sizing, resume, and muxing.
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
     /// Maximum concurrent range or fragment requests (default: `4`).
     pub concurrency: usize,
-    /// Byte size per range chunk (default: 4 MiB).
+    /// Byte size per range chunk (default: 1 MiB to minimize lost work on interrupt).
     pub chunk_size_bytes: u64,
     /// Path or binary name of `ffmpeg` (default: `"ffmpeg"`).
     pub ffmpeg_bin: String,
@@ -42,11 +52,20 @@ impl Default for DownloadOptions {
     fn default() -> Self {
         Self {
             concurrency: 4,
-            chunk_size_bytes: 4 * 1024 * 1024,
+            chunk_size_bytes: 1024 * 1024,
             ffmpeg_bin: "ffmpeg".to_string(),
             resume: true,
         }
     }
+}
+
+/// Internal error classification for byte-range chunk execution.
+enum RangeRunError {
+    /// Server ignored `Range` (returned HTTP 200) before any chunks completed;
+    /// safe to fall back to single-stream download.
+    ServerIgnoredRange,
+    /// Transient or terminal error; caller must preserve `.part` and `.part.meta`.
+    Fatal(PluginError),
 }
 
 /// Sidecar metadata tracking completed byte-range chunks inside a `.part` file.
@@ -124,11 +143,20 @@ impl PartMeta {
     }
 
     async fn save(&self, meta_path: &Path) -> PluginResult<()> {
-        let tmp_path = PathBuf::from(format!("{}.tmp", meta_path.display()));
+        let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = PathBuf::from(format!(
+            "{}.{}.{}.tmp",
+            meta_path.display(),
+            std::process::id(),
+            seq
+        ));
         fs::write(&tmp_path, self.serialize()).await?;
         if fs::rename(&tmp_path, meta_path).await.is_err() {
             let _ = fs::remove_file(meta_path).await;
-            fs::rename(&tmp_path, meta_path).await?;
+            if let Err(err) = fs::rename(&tmp_path, meta_path).await {
+                let _ = fs::remove_file(&tmp_path).await;
+                return Err(PluginError::Io(err));
+            }
         }
         Ok(())
     }
@@ -159,7 +187,8 @@ impl Downloader {
         let safe_stem = sanitize_filename(base_name);
         match selected {
             SelectedStream::Progressive(fmt) => {
-                let dest = output_dir.join(format!("{safe_stem}.{}", fmt.container));
+                let ext = effective_container(fmt);
+                let dest = output_dir.join(format!("{safe_stem}.{ext}"));
                 self.download_format(fmt, &dest, "progressive", progress_tx.clone())
                     .await?;
                 emit_phase(
@@ -172,16 +201,19 @@ impl Downloader {
                 Ok(dest)
             }
             SelectedStream::AudioOnly(fmt) => {
-                let dest = output_dir.join(format!("{safe_stem}.{}", fmt.container));
+                let ext = effective_container(fmt);
+                let dest = output_dir.join(format!("{safe_stem}.{ext}"));
                 self.download_format(fmt, &dest, "audio", progress_tx.clone())
                     .await?;
                 emit_phase(&progress_tx, "audio", DownloadPhase::Finished, 0, None);
                 Ok(dest)
             }
             SelectedStream::VideoAndAudio { video, audio } => {
-                let video_tmp = output_dir.join(format!("{safe_stem}.video.{}", video.container));
-                let audio_tmp = output_dir.join(format!("{safe_stem}.audio.{}", audio.container));
-                let final_ext = choose_mux_extension(&video.container, &audio.container);
+                let v_ext = effective_container(video);
+                let a_ext = effective_container(audio);
+                let video_tmp = output_dir.join(format!("{safe_stem}.video.{v_ext}"));
+                let audio_tmp = output_dir.join(format!("{safe_stem}.audio.{a_ext}"));
+                let final_ext = choose_mux_extension(v_ext, a_ext);
                 let final_path = output_dir.join(format!("{safe_stem}.{final_ext}"));
 
                 // Download adaptive video and audio concurrently.
@@ -207,6 +239,101 @@ impl Downloader {
         }
     }
 
+    /// Downloads matching manual and/or auto-generated subtitle tracks as VTT or SRT files.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_subtitles(
+        &self,
+        tracks: &[SubtitleTrack],
+        output_dir: &Path,
+        base_name: &str,
+        write_subs: bool,
+        write_auto_subs: bool,
+        sub_langs: &[String],
+        sub_format: &str,
+    ) -> PluginResult<Vec<PathBuf>> {
+        if !write_subs && !write_auto_subs {
+            return Ok(Vec::new());
+        }
+        fs::create_dir_all(output_dir).await?;
+        let safe_stem = sanitize_filename(base_name);
+        let target_fmt = if sub_format.eq_ignore_ascii_case("srt") {
+            "srt"
+        } else {
+            "vtt"
+        };
+
+        let mut saved = Vec::new();
+        let mut seen_keys: HashSet<(String, bool)> = HashSet::new();
+        let manual_langs: HashSet<String> = tracks
+            .iter()
+            .filter(|t| !t.is_auto)
+            .map(|t| t.lang.to_ascii_lowercase())
+            .collect();
+
+        for track in tracks {
+            if track.is_auto && !write_auto_subs {
+                continue;
+            }
+            if !track.is_auto && !write_subs {
+                continue;
+            }
+            if !sub_lang_matches(&track.lang, sub_langs) {
+                continue;
+            }
+            let lang_key = track.lang.to_ascii_lowercase();
+            if !seen_keys.insert((lang_key.clone(), track.is_auto)) {
+                continue;
+            }
+
+            let fetch_url = ensure_vtt_query(&track.url);
+            let resp = self
+                .net
+                .reqwest_client()
+                .get(&fetch_url)
+                .send()
+                .await
+                .map_err(|err| PluginError::Network {
+                    message: format!("subtitle '{}' request failed: {err}", track.lang),
+                    status: err.status().map(|s| s.as_u16()),
+                    retryable: true,
+                })?;
+            if !resp.status().is_success() {
+                warn!(
+                    lang = %track.lang,
+                    status = resp.status().as_u16(),
+                    "subtitle download failed; skipping track"
+                );
+                continue;
+            }
+            let body = resp.text().await.map_err(|err| PluginError::Network {
+                message: format!("subtitle '{}' body read failed: {err}", track.lang),
+                status: None,
+                retryable: true,
+            })?;
+            if body.trim().is_empty() {
+                continue;
+            }
+
+            let content = if target_fmt == "srt" {
+                vtt_to_srt(&body)
+            } else {
+                body
+            };
+
+            let safe_lang = sanitize_filename(&track.lang);
+            let file_name = if track.is_auto && write_subs && manual_langs.contains(&lang_key) {
+                format!("{safe_stem}.{safe_lang}.auto.{target_fmt}")
+            } else {
+                format!("{safe_stem}.{safe_lang}.{target_fmt}")
+            };
+            let dest = output_dir.join(file_name);
+            fs::write(&dest, content.as_bytes()).await?;
+            saved.push(dest);
+        }
+
+        Ok(saved)
+    }
+
     /// Downloads a single [`MediaFormat`] to `dest_path` via a `.part` file,
     /// verifying non-zero size, expected length, and container magic bytes before commit.
     pub async fn download_format(
@@ -216,6 +343,12 @@ impl Downloader {
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
+        if format.is_hls {
+            return self
+                .download_hls_format(format, dest_path, label, progress_tx)
+                .await;
+        }
+
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent).await?;
         }
@@ -292,24 +425,18 @@ impl Downloader {
                         .await?;
                         return Ok(dest_path.to_path_buf());
                     }
-                    Err(err) => {
-                        // Do not swallow terminal client errors (e.g. HTTP 403/404/410).
-                        if matches!(
-                            err,
-                            PluginError::Network {
-                                status: Some(403 | 404 | 410),
-                                ..
-                            }
-                        ) {
-                            return Err(err);
-                        }
+                    Err(RangeRunError::ServerIgnoredRange) => {
                         warn!(
-                            error = %err,
-                            "byte-range download failed; falling back to single stream"
+                            url = %format.url,
+                            "server ignored Range requests (HTTP 200); falling back to single stream"
                         );
-                        // Remove range metadata before falling back to sequential single-stream.
                         let _ = fs::remove_file(&meta_path).await;
                         let _ = fs::remove_file(&part_path).await;
+                    }
+                    Err(RangeRunError::Fatal(err)) => {
+                        // NEVER delete `.part` or `.part.meta` on transient or mid-download errors,
+                        // so the next invocation resumes from all completed chunks on disk.
+                        return Err(err);
                     }
                 }
             }
@@ -343,7 +470,91 @@ impl Downloader {
         Ok(dest_path.to_path_buf())
     }
 
-    /// Downloads ordered fragment URLs concurrently and concatenates them.
+    /// Resolves an HLS master/media playlist and downloads its segments via [`Self::download_fragments`].
+    async fn download_hls_format(
+        &self,
+        format: &MediaFormat,
+        dest_path: &Path,
+        label: &str,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<PathBuf> {
+        emit_phase(&progress_tx, label, DownloadPhase::Starting, 0, None);
+        let headers = self.build_headers(&format.url, &format.headers)?;
+
+        let fetch_playlist = |playlist_url: String, hdrs: HeaderMap| async move {
+            let resp = self
+                .net
+                .reqwest_client()
+                .get(&playlist_url)
+                .headers(hdrs)
+                .send()
+                .await
+                .map_err(|err| PluginError::Network {
+                    message: format!("HLS playlist request failed: {err}"),
+                    status: err.status().map(|s| s.as_u16()),
+                    retryable: true,
+                })?;
+            if !resp.status().is_success() {
+                return Err(PluginError::Network {
+                    message: format!("HLS playlist returned HTTP {}", resp.status()),
+                    status: Some(resp.status().as_u16()),
+                    retryable: resp.status().as_u16() >= 500 || resp.status().as_u16() == 429,
+                });
+            }
+            let final_url = resp.url().to_string();
+            let text = resp.text().await.map_err(|err| PluginError::Network {
+                message: format!("HLS playlist body read failed: {err}"),
+                status: None,
+                retryable: true,
+            })?;
+            parse_m3u8(&text, &final_url)
+        };
+
+        let media = match fetch_playlist(format.url.clone(), headers.clone()).await? {
+            HlsPlaylist::Media(m) => m,
+            HlsPlaylist::Master(master) => {
+                let best = master
+                    .variants
+                    .iter()
+                    .max_by_key(|v| (v.height.unwrap_or(0), v.bandwidth))
+                    .ok_or_else(|| PluginError::Unavailable {
+                        reason: "HLS master playlist contained no selectable variants".to_string(),
+                    })?;
+                match fetch_playlist(best.url.clone(), headers).await? {
+                    HlsPlaylist::Media(m) => m,
+                    HlsPlaylist::Master(_) => {
+                        return Err(PluginError::Parse {
+                            context: "resolve HLS variant".to_string(),
+                            message: "nested master playlist is not supported".to_string(),
+                        });
+                    }
+                }
+            }
+        };
+
+        let mut fragment_urls = Vec::with_capacity(
+            media.segments.len() + usize::from(media.init_segment_url.is_some()),
+        );
+        if let Some(init_url) = media.init_segment_url {
+            fragment_urls.push(init_url);
+        }
+        for seg in media.segments {
+            fragment_urls.push(seg.url);
+        }
+
+        self.download_fragments(
+            &fragment_urls,
+            &format.headers,
+            dest_path,
+            label,
+            progress_tx,
+        )
+        .await
+    }
+
+    /// Downloads ordered fragment URLs concurrently with per-fragment retries,
+    /// streaming directly to disk and concatenating without full-fragment RAM buffering.
+    /// Cleans up all temporary `.frag.*` files on both success and failure.
     pub async fn download_fragments(
         &self,
         fragment_urls: &[String],
@@ -362,6 +573,42 @@ impl Downloader {
         }
         let part_path = make_part_path(dest_path);
         let meta_path = make_meta_path(&part_path);
+        let frag_paths: Vec<PathBuf> = (0..fragment_urls.len())
+            .map(|idx| PathBuf::from(format!("{}.frag.{idx}", part_path.display())))
+            .collect();
+
+        let result = self
+            .run_fragments_inner(
+                fragment_urls,
+                &frag_paths,
+                extra_headers,
+                &part_path,
+                &meta_path,
+                dest_path,
+                label,
+                progress_tx,
+            )
+            .await;
+
+        // Always clean up temporary fragment files, even on partial failure.
+        for frag in &frag_paths {
+            let _ = fs::remove_file(frag).await;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_fragments_inner(
+        &self,
+        fragment_urls: &[String],
+        frag_paths: &[PathBuf],
+        extra_headers: &BTreeMap<String, String>,
+        part_path: &Path,
+        meta_path: &Path,
+        dest_path: &Path,
+        label: &str,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<PathBuf> {
         let semaphore = Arc::new(Semaphore::new(self.options.concurrency.max(1)));
         let downloaded_total = Arc::new(AtomicU64::new(0));
         let started_at = Instant::now();
@@ -376,44 +623,85 @@ impl Downloader {
             let client = self.net.reqwest_client().clone();
             let headers = self.build_headers(url, extra_headers)?;
             let url = url.clone();
-            let frag_path = PathBuf::from(format!("{}.frag.{idx}", part_path.display()));
+            let frag_path = frag_paths[idx].clone();
             let counter = Arc::clone(&downloaded_total);
             join_set.spawn(async move {
                 let _permit = permit;
-                let resp = client
-                    .get(&url)
-                    .headers(headers)
-                    .send()
-                    .await
-                    .map_err(|err| PluginError::Network {
-                        message: format!("fragment {idx} request failed: {err}"),
-                        status: err.status().map(|s| s.as_u16()),
-                        retryable: true,
-                    })?;
-                if !resp.status().is_success() {
-                    return Err(PluginError::Network {
-                        message: format!("fragment {idx} returned HTTP {}", resp.status()),
-                        status: Some(resp.status().as_u16()),
-                        retryable: resp.status().as_u16() >= 500,
-                    });
+                let mut attempt: u32 = 0;
+                loop {
+                    let mut written = 0u64;
+                    let attempt_res: PluginResult<()> = async {
+                        let resp = client
+                            .get(&url)
+                            .headers(headers.clone())
+                            .send()
+                            .await
+                            .map_err(|err| PluginError::Network {
+                                message: format!("fragment {idx} request failed: {err}"),
+                                status: err.status().map(|s| s.as_u16()),
+                                retryable: true,
+                            })?;
+                        let status = resp.status().as_u16();
+                        if !resp.status().is_success() {
+                            return Err(PluginError::Network {
+                                message: format!("fragment {idx} returned HTTP {status}"),
+                                status: Some(status),
+                                retryable: status >= 500 || status == 429,
+                            });
+                        }
+                        let mut file = fs::File::create(&frag_path).await?;
+                        let mut stream = resp.bytes_stream();
+                        while let Some(chunk) = stream.next().await {
+                            let chunk = chunk.map_err(|err| PluginError::Network {
+                                message: format!("fragment {idx} stream failed: {err}"),
+                                status: None,
+                                retryable: true,
+                            })?;
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            file.write_all(&chunk).await?;
+                            let n = chunk.len() as u64;
+                            written += n;
+                            counter.fetch_add(n, Ordering::Relaxed);
+                        }
+                        file.flush().await?;
+                        if written == 0 {
+                            return Err(PluginError::CorruptDownload {
+                                reason: format!("fragment {idx} returned 0 bytes"),
+                            });
+                        }
+                        Ok(())
+                    }
+                    .await;
+
+                    match attempt_res {
+                        Ok(()) => return Ok::<(usize, PathBuf), PluginError>((idx, frag_path)),
+                        Err(err) => {
+                            if written > 0 {
+                                counter.fetch_sub(written, Ordering::Relaxed);
+                            }
+                            if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES {
+                                let delay = chunk_backoff(attempt);
+                                warn!(
+                                    fragment = idx,
+                                    attempt,
+                                    delay_ms = delay.as_millis() as u64,
+                                    error = %err,
+                                    "fragment download failed transiently; retrying"
+                                );
+                                tokio::time::sleep(delay).await;
+                                attempt += 1;
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
-                let bytes = resp.bytes().await.map_err(|err| PluginError::Network {
-                    message: format!("fragment {idx} body failed: {err}"),
-                    status: None,
-                    retryable: true,
-                })?;
-                if bytes.is_empty() {
-                    return Err(PluginError::CorruptDownload {
-                        reason: format!("fragment {idx} returned 0 bytes"),
-                    });
-                }
-                counter.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                fs::write(&frag_path, &bytes).await?;
-                Ok::<(usize, PathBuf), PluginError>((idx, frag_path))
             });
         }
 
-        let mut parts: Vec<(usize, PathBuf)> = Vec::new();
+        let mut parts: Vec<(usize, PathBuf)> = Vec::with_capacity(fragment_urls.len());
         while let Some(joined) = join_set.join_next().await {
             let item = joined
                 .map_err(|err| PluginError::Other(format!("fragment task panicked: {err}")))?;
@@ -427,22 +715,24 @@ impl Downloader {
             );
         }
         parts.sort_by_key(|(idx, _)| *idx);
-        let mut out = fs::File::create(&part_path).await?;
+
+        // Stream fragments sequentially into `.part` using bounded kernel/async copy.
+        let mut out = fs::File::create(part_path).await?;
         let mut total_written = 0u64;
         for (_, frag) in &parts {
-            let data = fs::read(frag).await?;
-            out.write_all(&data).await?;
-            total_written += data.len() as u64;
-            let _ = fs::remove_file(frag).await;
+            let mut reader = fs::File::open(frag).await?;
+            let copied = tokio::io::copy(&mut reader, &mut out).await?;
+            total_written += copied;
         }
         out.flush().await?;
+
         let container = dest_path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("bin");
         validate_and_commit_part(
-            &part_path,
-            &meta_path,
+            part_path,
+            meta_path,
             dest_path,
             Some(total_written),
             container,
@@ -485,11 +775,11 @@ impl Downloader {
         existing_meta: Option<PartMeta>,
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
-    ) -> PluginResult<()> {
+    ) -> Result<(), RangeRunError> {
         if total_len == 0 {
-            return Err(PluginError::CorruptDownload {
+            return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
                 reason: "upstream reported 0-byte content length".to_string(),
-            });
+            }));
         }
 
         let default_chunk = self
@@ -511,13 +801,21 @@ impl Downloader {
             .write(true)
             .truncate(false)
             .open(part_path)
-            .await?;
-        let current_file_len = prealloc.metadata().await?.len();
+            .await
+            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+        let current_file_len = prealloc
+            .metadata()
+            .await
+            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?
+            .len();
         if current_file_len != total_len {
-            prealloc.set_len(total_len).await?;
+            prealloc
+                .set_len(total_len)
+                .await
+                .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
         }
         drop(prealloc);
-        meta.save(meta_path).await?;
+        meta.save(meta_path).await.map_err(RangeRunError::Fatal)?;
 
         let initial_done = meta.completed_bytes();
         let meta_state = Arc::new(Mutex::new(meta));
@@ -539,17 +837,16 @@ impl Downloader {
             let end = (start + chunk_size).min(total_len) - 1;
             let expected_chunk_len = (end - start) + 1;
 
-            let permit = semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|err| PluginError::Other(format!("semaphore closed: {err}")))?;
+            let permit = semaphore.clone().acquire_owned().await.map_err(|err| {
+                RangeRunError::Fatal(PluginError::Other(format!("semaphore closed: {err}")))
+            })?;
             let client = self.net.reqwest_client().clone();
             let mut req_headers = headers.clone();
             req_headers.insert(
                 RANGE,
-                HeaderValue::from_str(&format!("bytes={start}-{end}"))
-                    .map_err(|err| PluginError::Other(format!("invalid Range header: {err}")))?,
+                HeaderValue::from_str(&format!("bytes={start}-{end}")).map_err(|err| {
+                    RangeRunError::Fatal(PluginError::Other(format!("invalid Range header: {err}")))
+                })?,
             );
             let url = url.to_string();
             let part_path = part_path.to_path_buf();
@@ -561,74 +858,174 @@ impl Downloader {
 
             join_set.spawn(async move {
                 let _permit = permit;
-                let resp = client
-                    .get(&url)
-                    .headers(req_headers)
-                    .send()
-                    .await
-                    .map_err(|err| PluginError::Network {
-                        message: format!("range chunk {idx} request failed: {err}"),
-                        status: err.status().map(|s| s.as_u16()),
-                        retryable: true,
-                    })?;
-                let status = resp.status().as_u16();
-                if status != 206 {
-                    return Err(PluginError::Network {
-                        message: format!("range chunk {idx} returned HTTP {status}"),
-                        status: Some(status),
-                        retryable: status >= 500 || status == 429,
-                    });
-                }
+                let mut attempt: u32 = 0;
+                loop {
+                    let mut written = 0u64;
+                    let attempt_res: Result<(), RangeRunError> = async {
+                        let resp = client
+                            .get(&url)
+                            .headers(req_headers.clone())
+                            .send()
+                            .await
+                            .map_err(|err| {
+                                RangeRunError::Fatal(PluginError::Network {
+                                    message: format!("range chunk {idx} request failed: {err}"),
+                                    status: err.status().map(|s| s.as_u16()),
+                                    retryable: true,
+                                })
+                            })?;
+                        let status = resp.status().as_u16();
+                        if status == 200 {
+                            return Err(RangeRunError::ServerIgnoredRange);
+                        }
+                        if status != 206 {
+                            return Err(RangeRunError::Fatal(PluginError::Network {
+                                message: format!("range chunk {idx} returned HTTP {status}"),
+                                status: Some(status),
+                                retryable: status >= 500 || status == 429,
+                            }));
+                        }
 
-                // Stream directly into `.part` at `start` so no 4 MiB RAM buffer is lost on kill.
-                let mut file = OpenOptions::new().write(true).open(&part_path).await?;
-                file.seek(SeekFrom::Start(start)).await?;
-                let mut stream = resp.bytes_stream();
-                let mut written = 0u64;
-                while let Some(buf) = stream.next().await {
-                    let buf = buf.map_err(|err| PluginError::Network {
-                        message: format!("range chunk {idx} stream failed: {err}"),
-                        status: None,
-                        retryable: true,
-                    })?;
-                    if buf.is_empty() {
-                        continue;
+                        // Strictly verify Content-Range bounds before writing any bytes into `.part`.
+                        validate_content_range(resp.headers(), start, end, total_len)
+                            .map_err(RangeRunError::Fatal)?;
+
+                        // Stream directly into `.part` at `start`.
+                        let mut file = OpenOptions::new()
+                            .write(true)
+                            .open(&part_path)
+                            .await
+                            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+                        file.seek(SeekFrom::Start(start))
+                            .await
+                            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+                        let mut stream = resp.bytes_stream();
+                        while let Some(buf) = stream.next().await {
+                            let buf = buf.map_err(|err| {
+                                RangeRunError::Fatal(PluginError::Network {
+                                    message: format!("range chunk {idx} stream failed: {err}"),
+                                    status: None,
+                                    retryable: true,
+                                })
+                            })?;
+                            if buf.is_empty() {
+                                continue;
+                            }
+                            if written + (buf.len() as u64) > expected_chunk_len {
+                                return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
+                                    reason: format!(
+                                        "range chunk {idx} exceeded expected length ({expected_chunk_len} bytes)"
+                                    ),
+                                }));
+                            }
+                            file.write_all(&buf)
+                                .await
+                                .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+                            let n = buf.len() as u64;
+                            written += n;
+                            let total_so_far = counter.fetch_add(n, Ordering::Relaxed) + n;
+                            emit_progress(
+                                &tx_clone,
+                                &label_owned,
+                                total_so_far,
+                                Some(total_len),
+                                started_at,
+                            );
+                        }
+                        file.flush()
+                            .await
+                            .map_err(|e| RangeRunError::Fatal(PluginError::Io(e)))?;
+
+                        if written != expected_chunk_len {
+                            return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
+                                reason: format!(
+                                    "range chunk {idx} truncated: got {written} bytes, expected {expected_chunk_len}"
+                                ),
+                            }));
+                        }
+
+                        let mut guard = meta_arc.lock().await;
+                        if let Some(slot) = guard.completed.get_mut(idx) {
+                            *slot = true;
+                        }
+                        guard.save(&meta_path).await.map_err(RangeRunError::Fatal)?;
+                        Ok(())
                     }
-                    file.write_all(&buf).await?;
-                    let n = buf.len() as u64;
-                    written += n;
-                    let total_so_far = counter.fetch_add(n, Ordering::Relaxed) + n;
-                    emit_progress(
-                        &tx_clone,
-                        &label_owned,
-                        total_so_far,
-                        Some(total_len),
-                        started_at,
-                    );
-                }
-                file.flush().await?;
+                    .await;
 
-                if written != expected_chunk_len {
-                    return Err(PluginError::CorruptDownload {
-                        reason: format!(
-                            "range chunk {idx} truncated: got {written} bytes, expected {expected_chunk_len}"
-                        ),
-                    });
+                    match attempt_res {
+                        Ok(()) => return Ok(()),
+                        Err(RangeRunError::ServerIgnoredRange) => {
+                            if written > 0 {
+                                counter.fetch_sub(written, Ordering::Relaxed);
+                            }
+                            return Err(RangeRunError::ServerIgnoredRange);
+                        }
+                        Err(RangeRunError::Fatal(err)) => {
+                            if written > 0 {
+                                counter.fetch_sub(written, Ordering::Relaxed);
+                            }
+                            if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES {
+                                let delay = chunk_backoff(attempt);
+                                warn!(
+                                    chunk = idx,
+                                    attempt,
+                                    delay_ms = delay.as_millis() as u64,
+                                    error = %err,
+                                    "range chunk failed transiently; retrying"
+                                );
+                                tokio::time::sleep(delay).await;
+                                attempt += 1;
+                                continue;
+                            }
+                            return Err(RangeRunError::Fatal(err));
+                        }
+                    }
                 }
-
-                let mut guard = meta_arc.lock().await;
-                if let Some(slot) = guard.completed.get_mut(idx) {
-                    *slot = true;
-                }
-                guard.save(&meta_path).await?;
-                Ok::<(), PluginError>(())
             });
         }
 
+        let mut first_err: Option<RangeRunError> = None;
         while let Some(joined) = join_set.join_next().await {
-            let res =
-                joined.map_err(|err| PluginError::Other(format!("chunk task panicked: {err}")))?;
-            res?;
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                        join_set.abort_all();
+                    }
+                }
+                Err(join_err) if join_err.is_cancelled() && first_err.is_some() => {
+                    // Expected cancellation of sibling tasks after abort_all().
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(RangeRunError::Fatal(PluginError::Other(format!(
+                            "chunk task panicked: {join_err}"
+                        ))));
+                        join_set.abort_all();
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            // Only allow single-stream fallback if zero chunks were completed.
+            if matches!(err, RangeRunError::ServerIgnoredRange) {
+                let any_done = {
+                    let guard = meta_state.lock().await;
+                    guard.completed.iter().any(|&b| b)
+                };
+                if any_done {
+                    return Err(RangeRunError::Fatal(PluginError::Network {
+                        message: "server unexpectedly returned HTTP 200 mid-range download"
+                            .to_string(),
+                        status: Some(200),
+                        retryable: true,
+                    }));
+                }
+            }
+            return Err(err);
         }
 
         let all_done = {
@@ -636,9 +1033,9 @@ impl Downloader {
             guard.completed.iter().all(|&b| b)
         };
         if !all_done {
-            return Err(PluginError::CorruptDownload {
+            return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
                 reason: "not all byte-range chunks completed".to_string(),
-            });
+            }));
         }
         Ok(())
     }
@@ -676,7 +1073,6 @@ impl Downloader {
             })?;
         let status = resp.status().as_u16();
         if status == 416 && existing_len > 0 {
-            // Only accept 416 as complete when Content-Range confirms exact size match.
             if let Some(total) = parse_content_range_total(resp.headers()) {
                 if total > 0 && existing_len == total {
                     debug!(
@@ -777,10 +1173,215 @@ impl Downloader {
     }
 }
 
+fn effective_container(fmt: &MediaFormat) -> &str {
+    if fmt.is_hls && fmt.container.eq_ignore_ascii_case("m3u8") {
+        "ts"
+    } else {
+        fmt.container.as_str()
+    }
+}
+
+fn is_retryable_chunk_error(err: &PluginError) -> bool {
+    match err {
+        PluginError::Network {
+            retryable: true, ..
+        } => true,
+        PluginError::CorruptDownload { reason } => reason.contains("truncated"),
+        _ => false,
+    }
+}
+
+fn chunk_backoff(attempt: u32) -> Duration {
+    let shift = attempt.min(4);
+    Duration::from_millis(CHUNK_RETRY_BASE_MS.saturating_mul(1u64 << shift))
+}
+
+/// Validates that an HTTP `206 Partial Content` response carries a `Content-Range`
+/// header matching the requested byte span `bytes <start>-<end>/<total_len|*>`.
+fn validate_content_range(
+    headers: &HeaderMap,
+    expected_start: u64,
+    expected_end: u64,
+    expected_total: u64,
+) -> PluginResult<()> {
+    let raw = headers
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| PluginError::CorruptDownload {
+            reason: format!(
+                "HTTP 206 missing Content-Range header (expected bytes {expected_start}-{expected_end}/{expected_total})"
+            ),
+        })?;
+    let spec = raw
+        .trim()
+        .strip_prefix("bytes ")
+        .or_else(|| raw.trim().strip_prefix("BYTES "))
+        .ok_or_else(|| PluginError::CorruptDownload {
+            reason: format!("malformed Content-Range header '{raw}'"),
+        })?;
+    let (range_part, total_part) =
+        spec.split_once('/')
+            .ok_or_else(|| PluginError::CorruptDownload {
+                reason: format!("malformed Content-Range header '{raw}'"),
+            })?;
+    let (start_s, end_s) =
+        range_part
+            .split_once('-')
+            .ok_or_else(|| PluginError::CorruptDownload {
+                reason: format!("malformed Content-Range range '{raw}'"),
+            })?;
+    let got_start: u64 = start_s
+        .trim()
+        .parse()
+        .map_err(|_| PluginError::CorruptDownload {
+            reason: format!("invalid Content-Range start in '{raw}'"),
+        })?;
+    let got_end: u64 = end_s
+        .trim()
+        .parse()
+        .map_err(|_| PluginError::CorruptDownload {
+            reason: format!("invalid Content-Range end in '{raw}'"),
+        })?;
+    if got_start != expected_start || got_end != expected_end {
+        return Err(PluginError::CorruptDownload {
+            reason: format!(
+                "Content-Range mismatch: got bytes {got_start}-{got_end}, expected {expected_start}-{expected_end}"
+            ),
+        });
+    }
+    let total_trimmed = total_part.trim();
+    if total_trimmed != "*" {
+        let got_total: u64 = total_trimmed
+            .parse()
+            .map_err(|_| PluginError::CorruptDownload {
+                reason: format!("invalid Content-Range total in '{raw}'"),
+            })?;
+        if got_total != expected_total {
+            return Err(PluginError::CorruptDownload {
+                reason: format!(
+                    "Content-Range total mismatch: got {got_total}, expected {expected_total}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn parse_content_range_total(headers: &HeaderMap) -> Option<u64> {
     let val = headers.get(CONTENT_RANGE)?.to_str().ok()?;
     let (_, total_str) = val.rsplit_once('/')?;
     total_str.trim().parse::<u64>().ok()
+}
+
+fn sub_lang_matches(track_lang: &str, requested: &[String]) -> bool {
+    if requested.is_empty() {
+        return true;
+    }
+    let track_lower = track_lang.to_ascii_lowercase();
+    requested.iter().any(|req| {
+        let r = req.trim().to_ascii_lowercase();
+        r == "all"
+            || r == "*"
+            || track_lower == r
+            || track_lower.starts_with(&format!("{r}-"))
+            || track_lower.starts_with(&format!("{r}_"))
+    })
+}
+
+fn ensure_vtt_query(raw_url: &str) -> String {
+    if raw_url.contains("fmt=") {
+        raw_url.to_string()
+    } else if raw_url.contains('?') {
+        format!("{raw_url}&fmt=vtt")
+    } else {
+        format!("{raw_url}?fmt=vtt")
+    }
+}
+
+/// Converts a WebVTT subtitle document into standard SubRip (`.srt`) format.
+pub fn vtt_to_srt(vtt: &str) -> String {
+    let normalized = vtt.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::new();
+    let mut cue_idx: u64 = 1;
+
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let first = lines[0];
+        if first.starts_with("WEBVTT")
+            || first.starts_with("NOTE")
+            || first.starts_with("STYLE")
+            || first.starts_with("REGION")
+        {
+            continue;
+        }
+
+        // Find the cue timing line containing `-->`.
+        let Some(time_pos) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let timing_raw = lines[time_pos];
+        let Some((start_raw, end_and_settings)) = timing_raw.split_once("-->") else {
+            continue;
+        };
+        let end_raw = end_and_settings
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let start_srt = normalize_srt_timestamp(start_raw.trim());
+        let end_srt = normalize_srt_timestamp(end_raw);
+
+        let text_lines: Vec<String> = lines[time_pos + 1..]
+            .iter()
+            .map(|l| strip_vtt_tags(l))
+            .filter(|l| !l.is_empty())
+            .collect();
+        if text_lines.is_empty() {
+            continue;
+        }
+
+        use std::fmt::Write as _;
+        let _ = writeln!(&mut out, "{cue_idx}");
+        let _ = writeln!(&mut out, "{start_srt} --> {end_srt}");
+        for tl in text_lines {
+            let _ = writeln!(&mut out, "{tl}");
+        }
+        out.push('\n');
+        cue_idx += 1;
+    }
+
+    out
+}
+
+fn normalize_srt_timestamp(ts: &str) -> String {
+    let cleaned = ts.replace('.', ",");
+    let colon_count = cleaned.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        format!("00:{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+fn strip_vtt_tags(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_tag = false;
+    for ch in line.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
 }
 
 fn make_part_path(dest: &Path) -> PathBuf {
@@ -874,10 +1475,7 @@ async fn verify_file_integrity(
 
     if !valid_magic {
         return Err(PluginError::CorruptDownload {
-            reason: format!(
-                "container magic-byte check failed for '{ext}' ({} bytes)",
-                actual_len
-            ),
+            reason: format!("container magic-byte check failed for '{ext}' ({actual_len} bytes)"),
         });
     }
     Ok(())
@@ -957,6 +1555,7 @@ mod tests {
     use mh_types::FormatProvenance;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
     use std::thread;
 
     fn fake_mp4_payload(len: usize) -> Vec<u8> {
@@ -964,6 +1563,12 @@ mod tests {
         buf[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x18]);
         buf[4..8].copy_from_slice(b"ftyp");
         buf[8..12].copy_from_slice(b"isom");
+        buf
+    }
+
+    fn fake_ts_payload(len: usize) -> Vec<u8> {
+        let mut buf = vec![0x11u8; len.max(188)];
+        buf[0] = 0x47;
         buf
     }
 
@@ -1070,6 +1675,24 @@ mod tests {
         assert!(sanitize_filename(&arabic).chars().count() <= 120);
     }
 
+    #[test]
+    fn converts_vtt_to_srt_cleanly() {
+        let vtt = "\
+WEBVTT
+Kind: captions
+Language: en
+
+00:00.500 --> 00:02.750 align:start position:0%
+Hello <c>world</c>
+
+00:01:02.100 --> 00:01:05.250
+Second <00:01:03.000>line
+";
+        let srt = vtt_to_srt(vtt);
+        assert!(srt.contains("1\n00:00:00,500 --> 00:00:02,750\nHello world\n"));
+        assert!(srt.contains("2\n00:01:02,100 --> 00:01:05,250\nSecond line\n"));
+    }
+
     #[tokio::test]
     async fn rejects_zero_byte_download_without_committing(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1081,7 +1704,10 @@ mod tests {
         let fmt = make_test_format(url, None);
 
         let res = dl.download_format(&fmt, &dest, "progressive", None).await;
-        assert!(matches!(res, Err(PluginError::CorruptDownload { .. })));
+        assert!(
+            matches!(res, Err(PluginError::CorruptDownload { .. })),
+            "got: {res:?}"
+        );
         assert!(!dest.exists(), "0-byte file must never be committed");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
@@ -1098,7 +1724,6 @@ mod tests {
         fs::create_dir_all(&dir).await?;
         let dest = dir.join("resumed.mp4");
         let part = make_part_path(&dest);
-        // Simulate a previously interrupted download that wrote the first 1024 bytes.
         fs::write(&part, &payload[..1024]).await?;
 
         let fmt = make_test_format(url, Some(payload.len() as u64));
@@ -1114,7 +1739,6 @@ mod tests {
     #[tokio::test]
     async fn resumes_concurrent_ranges_from_part_meta() -> Result<(), Box<dyn std::error::Error>> {
         let payload = fake_mp4_payload(256 * 1024);
-        // Only 2 chunks needed when chunk 0 and chunk 1 are already marked complete.
         let url = spawn_mock_http_server(payload.clone(), 6)?;
         let net = NetClient::new(NetConfig::default())?;
         let dl = Downloader::new(
@@ -1131,7 +1755,6 @@ mod tests {
         let part = make_part_path(&dest);
         let meta_path = make_meta_path(&part);
 
-        // Pre-populate first 2 chunks (128 KiB) and mark them done in `.part.meta`.
         let mut partial = vec![0u8; payload.len()];
         partial[..128 * 1024].copy_from_slice(&payload[..128 * 1024]);
         fs::write(&part, &partial).await?;
@@ -1146,6 +1769,213 @@ mod tests {
         assert_eq!(fs::read(&dest).await?, payload);
         assert!(!part.exists());
         assert!(!meta_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_content_range_on_206() -> Result<(), Box<dyn std::error::Error>> {
+        let payload = fake_mp4_payload(128 * 1024);
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let total = payload.len();
+        thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    // Deliberately return wrong start offset (bytes 10-65545 instead of 0-65535).
+                    let slice = &payload[0..65536];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-65545/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(slice);
+                }
+            }
+        });
+
+        let net = NetClient::new(NetConfig::default())?;
+        let dl = Downloader::new(
+            net,
+            DownloadOptions {
+                concurrency: 1,
+                chunk_size_bytes: 64 * 1024,
+                ..DownloadOptions::default()
+            },
+        );
+        let dir = std::env::temp_dir().join(format!("mh-dl-bad-cr-{}", std::process::id()));
+        fs::create_dir_all(&dir).await?;
+        let dest = dir.join("bad_cr.mp4");
+        let fmt = make_test_format(format!("http://{addr}/video.mp4"), Some(total as u64));
+
+        let res = dl.download_format(&fmt, &dest, "video", None).await;
+        assert!(
+            matches!(res, Err(PluginError::CorruptDownload { .. })),
+            "got: {res:?}"
+        );
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preserves_part_and_meta_on_transient_range_error_and_retries_503(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload = fake_mp4_payload(128 * 1024);
+        let total = payload.len();
+
+        // Server 1: succeeds on chunk 0, fails with 503 on every attempt for chunk 1.
+        let listener1 = TcpListener::bind("127.0.0.1:0")?;
+        let addr1 = listener1.local_addr()?;
+        let p1 = payload.clone();
+        thread::spawn(move || {
+            for _ in 0..8 {
+                if let Ok((mut stream, _)) = listener1.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("bytes=0-") {
+                        let slice = &p1[0..65536];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-65535/{total}\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else {
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let net = NetClient::new(NetConfig::default())?;
+        let dl = Downloader::new(
+            net,
+            DownloadOptions {
+                concurrency: 1,
+                chunk_size_bytes: 64 * 1024,
+                ..DownloadOptions::default()
+            },
+        );
+        let dir = std::env::temp_dir().join(format!("mh-dl-preserve-{}", std::process::id()));
+        fs::create_dir_all(&dir).await?;
+        let dest = dir.join("preserve.mp4");
+        let part = make_part_path(&dest);
+        let meta_path = make_meta_path(&part);
+
+        let fmt1 = make_test_format(format!("http://{addr1}/v.mp4"), Some(total as u64));
+        let err = dl.download_format(&fmt1, &dest, "video", None).await;
+        assert!(err.is_err());
+        // Critical P0 guarantee: `.part` and `.part.meta` MUST still exist with chunk 0 completed.
+        assert!(part.exists(), ".part must be preserved on transient error");
+        assert!(
+            meta_path.exists(),
+            ".part.meta must be preserved on transient error"
+        );
+        let saved_meta = PartMeta::load(&meta_path)
+            .await
+            .ok_or("missing saved meta")?;
+        assert_eq!(saved_meta.completed, vec![true, false]);
+
+        // Server 2: returns 503 once on chunk 1, then succeeds on retry.
+        let listener2 = TcpListener::bind("127.0.0.1:0")?;
+        let addr2 = listener2.local_addr()?;
+        let p2 = payload.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener2.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let attempt = hits_clone.fetch_add(1, Ordering::Relaxed);
+                    if attempt == 0 {
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let slice = &p2[65536..131072];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 65536-131071/{total}\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(slice);
+                    }
+                }
+            }
+        });
+
+        let fmt2 = make_test_format(format!("http://{addr2}/v.mp4"), Some(total as u64));
+        let final_path = dl.download_format(&fmt2, &dest, "video", None).await?;
+        assert_eq!(final_path, dest);
+        assert_eq!(fs::read(&dest).await?, payload);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloads_hls_media_playlist_and_cleans_up_fragments(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let seg0 = fake_ts_payload(512);
+        let seg1 = fake_ts_payload(512);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&seg0);
+        expected.extend_from_slice(&seg1);
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let s0 = seg0.clone();
+        let s1 = seg1.clone();
+        thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /index.m3u8") {
+                        let body = "#EXTM3U\n#EXTINF:5.0,\nseg0.ts\n#EXTINF:5.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if req.starts_with("GET /seg0.ts") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            s0.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&s0);
+                    } else if req.starts_with("GET /seg1.ts") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            s1.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&s1);
+                    }
+                }
+            }
+        });
+
+        let net = NetClient::new(NetConfig::default())?;
+        let dl = Downloader::new(net, DownloadOptions::default());
+        let dir = std::env::temp_dir().join(format!("mh-dl-hls-{}", std::process::id()));
+        fs::create_dir_all(&dir).await?;
+        let dest = dir.join("live.ts");
+        let mut fmt = make_test_format(format!("http://{addr}/index.m3u8"), None);
+        fmt.container = "ts".to_string();
+        fmt.is_hls = true;
+
+        let saved = dl.download_format(&fmt, &dest, "hls", None).await?;
+        assert_eq!(saved, dest);
+        assert_eq!(fs::read(&dest).await?, expected);
+        assert!(!dir.join("live.ts.part.frag.0").exists());
+        assert!(!dir.join("live.ts.part.frag.1").exists());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

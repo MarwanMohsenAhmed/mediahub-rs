@@ -26,22 +26,24 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "mh",
     version,
-    about = "MediaHub — fast, plugin-based media extractor and downloader"
+    about = "MediaHub — fast, plugin-based Rust media extractor and downloader",
+    long_about = "MediaHub (mh) is a fast, native Rust media extraction engine and CLI.\n\nAll machine-readable --json output is written cleanly to stdout;\nprogress bars, warnings, and debug logs are always written to stderr.",
+    after_help = "EXAMPLES:\n  mh info \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh formats \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh search \"El Waili\" --limit 5\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p -o downloads\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 720p --write-subs --sub-langs en,ar --sub-format srt"
 )]
 struct Cli {
-    /// Path to a Netscape cookies.txt file.
-    #[arg(long, global = true)]
+    /// Path to a Netscape cookies.txt file (only sent to cookie-capable clients).
+    #[arg(long, global = true, value_name = "PATH")]
     cookies: Option<PathBuf>,
 
     /// Directory for disk TTL cache (defaults to ./.mediahub-cache).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
 
-    /// Emit machine-readable JSON output where supported.
+    /// Emit machine-readable JSON output on stdout (logs/warnings stay on stderr).
     #[arg(long, global = true)]
     json: bool,
 
-    /// Enable verbose debug logging.
+    /// Enable verbose debug logging on stderr.
     #[arg(short, long, global = true)]
     verbose: bool,
 
@@ -51,62 +53,90 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Fetch and display media metadata for a URL.
+    /// Fetch and display video metadata, formats count, subtitles, and chapters.
+    #[command(
+        after_help = "EXAMPLE:\n  mh info --json \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\""
+    )]
     Info {
-        /// Media URL to inspect.
+        /// Video URL or 11-character YouTube video ID.
         url: String,
     },
-    /// List all extracted stream formats and provenance for a URL.
+    /// List all extracted stream formats (direct + expanded HLS) with client provenance.
+    #[command(
+        after_help = "EXAMPLE:\n  mh formats \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\""
+    )]
     Formats {
-        /// Media URL to inspect.
+        /// Video URL or 11-character YouTube video ID.
         url: String,
     },
     /// Search a plugin (default: youtube) for videos, channels, and playlists.
+    #[command(
+        after_help = "EXAMPLES:\n  mh search \"الوايلي\" --limit 5\n  mh search \"lofi hip hop\" --limit 10 --json"
+    )]
     Search {
-        /// Search query text.
+        /// Search query text (supports Arabic, Franco, English, and typos).
         query: String,
         /// Plugin ID to search.
         #[arg(long, default_value = "youtube")]
         plugin: String,
         /// Optional pagination continuation token from a previous search.
-        #[arg(long)]
+        #[arg(long, value_name = "TOKEN")]
         continuation: Option<String>,
-        /// Maximum number of cards to return.
+        /// Maximum number of cards to return (honored in both text and --json modes).
         #[arg(long, default_value_t = 15)]
         limit: usize,
     },
     /// Browse a channel or playlist URL with optional continuation pagination.
+    #[command(
+        after_help = "EXAMPLE:\n  mh browse \"https://www.youtube.com/@BlenderFoundation\" --limit 10"
+    )]
     Browse {
-        /// Channel or playlist URL (or browse ID).
+        /// Channel URL, playlist URL, or browse ID.
         url: String,
-        /// Optional continuation token.
-        #[arg(long)]
+        /// Optional pagination continuation token from a previous browse call.
+        #[arg(long, value_name = "TOKEN")]
         continuation: Option<String>,
-        /// Maximum number of cards to return.
+        /// Maximum number of cards to return (honored in both text and --json modes).
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Download a media URL using a format preset (best, progressive, audio, 1080p, 720p, 360p).
+    /// Download media with automatic .part resume, HLS support, and optional subtitles.
+    #[command(
+        long_about = "Download a media URL using a format preset.\n\nPresets:\n  best         Highest-resolution video + best audio (ffmpeg -c copy mux)\n  progressive  Single pre-muxed video+audio stream (no ffmpeg required)\n  audio        Best audio-only stream (Opus preferred over M4A)\n  <height>p    Cap resolution, e.g. 2160p, 1080p, 720p, 480p, 360p\n\nInterrupted downloads preserve .part and .part.meta (1 MiB chunk bitmap)\nand resume automatically on rerun unless --no-resume is passed.",
+        after_help = "EXAMPLES:\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p -o downloads\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" audio -o music\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 720p --write-subs --write-auto-subs --sub-langs en,ar --sub-format srt"
+    )]
     Download {
-        /// Media URL to download.
+        /// Media URL or 11-character YouTube video ID.
         url: String,
-        /// Format selection preset (default: best).
+        /// Format selection preset: best, progressive, audio, or <height>p (default: best).
         #[arg(default_value = "best")]
         preset: String,
-        /// Output directory (default: current working directory).
-        #[arg(short, long, default_value = ".")]
+        /// Output directory (created automatically if missing; default: current directory).
+        #[arg(short, long, default_value = ".", value_name = "DIR")]
         output: PathBuf,
-        /// Concurrent range connections for large downloads.
-        #[arg(short = 'j', long, default_value_t = 4)]
+        /// Concurrent 1 MiB byte-range or HLS fragment workers.
+        #[arg(short = 'j', long, default_value_t = 4, value_name = "N")]
         concurrency: usize,
-        /// Path or command name for ffmpeg.
-        #[arg(long, default_value = "ffmpeg")]
+        /// Path or command name for ffmpeg (required for adaptive video+audio muxing).
+        #[arg(long, default_value = "ffmpeg", value_name = "BIN")]
         ffmpeg: String,
-        /// Disable resuming existing .part files.
+        /// Discard any existing .part/.part.meta files and download from scratch.
         #[arg(long)]
         no_resume: bool,
+        /// Download manual (creator-uploaded) subtitle tracks alongside the media.
+        #[arg(long)]
+        write_subs: bool,
+        /// Download auto-generated (ASR) subtitle tracks alongside the media.
+        #[arg(long)]
+        write_auto_subs: bool,
+        /// Comma-separated subtitle language codes (e.g. "en,ar" or "all"; default: "en").
+        #[arg(long, default_value = "en", value_name = "LANGS")]
+        sub_langs: String,
+        /// Subtitle output format: "vtt" (default) or "srt".
+        #[arg(long, default_value = "vtt", value_name = "FMT")]
+        sub_format: String,
     },
-    /// Inspect registered site plugins.
+    /// Inspect registered site plugins and their capabilities (offline, 2 ms).
     Plugins {
         #[command(subcommand)]
         action: PluginCommands,
@@ -115,7 +145,7 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum PluginCommands {
-    /// List all registered site plugins, domains, and capabilities.
+    /// List all registered site plugins, supported domains, and capability flags.
     List,
 }
 
@@ -231,6 +261,14 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("Live: {}", item.is_live);
                 println!("Formats: {}", item.formats.len());
+                if !item.subtitles.is_empty() {
+                    let manual = item.subtitles.iter().filter(|s| !s.is_auto).count();
+                    let auto = item.subtitles.len().saturating_sub(manual);
+                    println!("Subtitles: {manual} manual, {auto} auto");
+                }
+                if !item.chapters.is_empty() {
+                    println!("Chapters: {}", item.chapters.len());
+                }
                 for w in &result.warnings {
                     eprintln!("warning: {w}");
                 }
@@ -263,7 +301,6 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut page = dispatcher
                 .search(&plugin, &query, continuation.as_deref())
                 .await?;
-            // Honor `--limit` uniformly in both `--json` and text output modes.
             page.items.truncate(limit);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&page)?);
@@ -285,7 +322,6 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             limit,
         } => {
             let mut page = dispatcher.browse(&url, continuation.as_deref()).await?;
-            // Honor `--limit` uniformly in both `--json` and text output modes.
             page.items.truncate(limit);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&page)?);
@@ -310,6 +346,10 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             concurrency,
             ffmpeg,
             no_resume,
+            write_subs,
+            write_auto_subs,
+            sub_langs,
+            sub_format,
         } => {
             let parsed_preset = FormatPreset::parse(&preset)?;
             let result = dispatcher.extract(&url).await?;
@@ -317,28 +357,37 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             match &selected {
                 SelectedStream::Progressive(f) => {
                     println!(
-                        "Selected progressive format {} ({}, {}p, via {})",
+                        "Selected progressive format {} ({}, {}p, via {}{})",
                         f.format_id,
                         f.container,
                         f.height.unwrap_or(0),
-                        f.provenance.client_name
+                        f.provenance.client_name,
+                        if f.is_hls { ", HLS" } else { "" }
                     );
                 }
                 SelectedStream::AudioOnly(f) => {
                     println!(
-                        "Selected audio format {} ({}, via {})",
-                        f.format_id, f.container, f.provenance.client_name
+                        "Selected audio format {} ({}, via {}{})",
+                        f.format_id,
+                        f.container,
+                        f.provenance.client_name,
+                        if f.is_hls { ", HLS" } else { "" }
                     );
                 }
                 SelectedStream::VideoAndAudio { video, audio } => {
                     println!(
-                        "Selected adaptive formats: video {} ({}p {}) + audio {} ({} via {})",
+                        "Selected adaptive formats: video {} ({}p {}) + audio {} ({} via {}{})",
                         video.format_id,
                         video.height.unwrap_or(0),
                         video.container,
                         audio.format_id,
                         audio.container,
-                        video.provenance.client_name
+                        video.provenance.client_name,
+                        if video.is_hls || audio.is_hls {
+                            ", HLS"
+                        } else {
+                            ""
+                        }
                     );
                 }
             }
@@ -394,6 +443,29 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             let _ = progress_task.await;
             println!("Saved: {}", final_path.display());
+
+            if write_subs || write_auto_subs {
+                let langs: Vec<String> = sub_langs
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let sub_paths = downloader
+                    .download_subtitles(
+                        &result.item.subtitles,
+                        &output,
+                        &base_name,
+                        write_subs,
+                        write_auto_subs,
+                        &langs,
+                        &sub_format,
+                    )
+                    .await?;
+                for p in sub_paths {
+                    println!("Saved subtitle: {}", p.display());
+                }
+            }
         }
         Commands::Plugins { .. } => {}
     }
@@ -426,7 +498,13 @@ fn print_format_row(fmt: &MediaFormat) {
         _ => "-".to_string(),
     };
     let kind = if fmt.is_hls {
-        "hls"
+        if fmt.is_audio_only() {
+            "hls-audio"
+        } else if fmt.is_video_only() {
+            "hls-video"
+        } else {
+            "hls"
+        }
     } else if fmt.is_progressive() {
         "progressive"
     } else if fmt.is_video_only() {

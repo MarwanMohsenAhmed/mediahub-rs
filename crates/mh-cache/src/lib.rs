@@ -1,39 +1,49 @@
 //! Lightweight disk key-value cache with per-entry TTL expiration.
 //!
-//! Entries are stored in a single directory using SHA-256 hex filenames so arbitr
+//! Entries are stored in a single directory using SHA-256 hex filenames so arbitrary
 //! keys (such as URLs or continuation tokens) are always filesystem-safe on both
 //! Windows and Linux.
 //!
 //! Binary on-disk layout:
 //! `[0..16] big-endian u128 Unix expiration timestamp in milliseconds`
 //! `[16..] raw payload bytes`
+
 use mh_types::{PluginError, PluginResult};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tracing::{debug, warn};
+
 /// Header size in bytes (`u128` big-endian expiration timestamp).
 const HEADER_LEN: usize = 16;
+
+/// Monotonic per-process counter preventing temp filename collisions within the same millisecond.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Persistent disk-backed key-value cache with TTL support.
 #[derive(Debug, Clone)]
 pub struct DiskCache {
     root_dir: PathBuf,
 }
+
 impl DiskCache {
-    /// Creates a new `DiskCache` rooted at `root_dir`, creating the directory if
+    /// Creates a new `DiskCache` rooted at `root_dir`, creating the directory if needed.
     pub fn new(root_dir: impl Into<PathBuf>) -> PluginResult<Self> {
         let root_dir = root_dir.into();
         std::fs::create_dir_all(&root_dir)?;
         Ok(Self { root_dir })
     }
+
     /// Returns the directory where cache entries are stored.
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
     }
+
     /// Retrieves a cached value if it exists and has not expired.
     ///
-    /// Expired or corrupted files are lazily deleted and treated as cache misses
+    /// Expired or corrupted files are lazily deleted and treated as cache misses.
     pub async fn get(&self, key: &str) -> PluginResult<Option<Vec<u8>>> {
         let path = self.entry_path(key);
         let raw = match fs::read(&path).await {
@@ -71,6 +81,7 @@ impl DiskCache {
         self.set_with_ttl(key, value, Duration::from_secs(ttl_secs))
             .await
     }
+
     /// Stores `value` under `key` with an arbitrary [`Duration`] TTL.
     pub async fn set_with_ttl(&self, key: &str, value: &[u8], ttl: Duration) -> PluginResult<()> {
         let path = self.entry_path(key);
@@ -83,12 +94,15 @@ impl DiskCache {
         let mut buf = Vec::with_capacity(HEADER_LEN + value.len());
         buf.extend_from_slice(&expires_at_ms.to_be_bytes());
         buf.extend_from_slice(value);
-        // Write to a temporary file first, then atomically replace the target.
+
+        // Write to a unique temporary file first, then atomically replace the target.
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            "{}.{}.{}.tmp",
+            "{}.{}.{}.{}.tmp",
             hash_key(key),
             std::process::id(),
-            current_unix_ms()
+            current_unix_ms(),
+            seq
         );
         let tmp_path = self.root_dir.join(tmp_name);
         fs::write(&tmp_path, &buf).await.map_err(|err| {
@@ -97,7 +111,7 @@ impl DiskCache {
                 tmp_path.display()
             ))
         })?;
-        // On Windows, `rename` fails if the destination already exists, so remove
+        // On Windows, `rename` fails if the destination already exists, so remove and retry.
         if let Err(first_err) = fs::rename(&tmp_path, &path).await {
             let _ = fs::remove_file(&path).await;
             if let Err(second_err) = fs::rename(&tmp_path, &path).await {
@@ -150,6 +164,7 @@ impl DiskCache {
         }
         Ok(removed)
     }
+
     fn entry_path(&self, key: &str) -> PathBuf {
         self.root_dir.join(format!("{}.cache", hash_key(key)))
     }
@@ -173,18 +188,23 @@ fn current_unix_ms() -> u128 {
         .map(|d| d.as_millis())
         .unwrap_or(0)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn temp_cache_dir(label: &str) -> PathBuf {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let unique = format!(
-            "mh-cache-test-{}-{}-{}",
+            "mh-cache-test-{}-{}-{}-{}",
             label,
             std::process::id(),
-            current_unix_ms()
+            current_unix_ms(),
+            seq
         );
         std::env::temp_dir().join(unique)
     }
+
     #[tokio::test]
     async fn cache_roundtrip_and_overwrite() -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_cache_dir("roundtrip");
@@ -199,6 +219,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
     #[tokio::test]
     async fn cache_ttl_expiration_and_purge() -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_cache_dir("ttl");
@@ -213,7 +234,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(cache.get("short-lived").await?, None);
         assert_eq!(cache.get("long-lived").await?, Some(b"persistent".to_vec()));
-        // Re-insert an expired entry and verify purge_expired cleans it up.
         cache
             .set_with_ttl("to-purge", b"bye", Duration::from_millis(20))
             .await?;
@@ -223,6 +243,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
     #[tokio::test]
     async fn cache_recovers_from_corrupted_file() -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_cache_dir("corrupt");
@@ -231,6 +252,26 @@ mod tests {
         fs::write(&path, b"short").await?;
         assert_eq!(cache.get("bad-entry").await?, None);
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_key_writes_do_not_collide() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_cache_dir("concurrent");
+        let cache = DiskCache::new(&dir)?;
+        let mut handles = Vec::new();
+        for i in 0..16u32 {
+            let c = cache.clone();
+            handles.push(tokio::spawn(async move {
+                let payload = format!("val-{i}");
+                c.set("shared-key", payload.as_bytes(), 60).await
+            }));
+        }
+        for h in handles {
+            h.await??;
+        }
+        assert!(cache.get("shared-key").await?.is_some());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -1,5 +1,5 @@
-//! `reqwest` (rustls) HTTP client with session cookie store, bounded retries,
-//! offline fast-fail, and [`HostServices`] integration.
+//! `reqwest` (rustls) HTTP client with client-scoped cookie isolation, bounded
+//! retries, `Retry-After` cap, offline fast-fail, and [`HostServices`] integration.
 
 use crate::cookies::CookieJar;
 use async_trait::async_trait;
@@ -14,6 +14,9 @@ use url::Url;
 
 /// Maximum retry attempts for immediate TCP/TLS connect failures (offline/dead proxy).
 const MAX_CONNECT_RETRIES: u32 = 1;
+
+/// Maximum sleep duration honored from an upstream `Retry-After` header (30 seconds).
+const MAX_RETRY_AFTER_SECS: u64 = 30;
 
 /// Configuration for [`NetClient`].
 #[derive(Debug, Clone)]
@@ -45,58 +48,71 @@ impl Default for NetConfig {
     }
 }
 
-/// Reusable rustls HTTP client with session cookie store, Netscape cookie injection,
-/// and bounded exponential backoff.
+/// Reusable rustls HTTP client with separate cookie-enabled and cookieless pools,
+/// Netscape cookie injection, and bounded exponential backoff.
 #[derive(Debug, Clone)]
 pub struct NetClient {
     inner: reqwest::Client,
+    inner_cookieless: reqwest::Client,
     config: Arc<NetConfig>,
 }
 
 impl NetClient {
-    /// Builds a new `NetClient` using `rustls-tls` (no OpenSSL dependency) and an
-    /// in-memory session cookie store so upstream `Set-Cookie` headers persist across calls.
+    /// Builds a new `NetClient` using `rustls-tls` (no OpenSSL dependency).
+    ///
+    /// Maintains both a cookie-store client (for web/TV profiles) and a cookieless
+    /// client (for native profiles like `VISIONOS` and `IOS_PRODUCER`).
     pub fn new(config: NetConfig) -> PluginResult<Self> {
-        let mut builder = reqwest::Client::builder().use_rustls_tls();
-        // Root certificates are Mozilla's bundled store (webpki-roots), which
-        // works identically on every OS including Termux. Additionally honor
-        // SSL_CERT_FILE when set, so users behind a corporate/sandbox proxy
-        // with a custom CA can add their roots without a rebuild.
-        if let Ok(cert_path) = std::env::var("SSL_CERT_FILE") {
-            if let Ok(pem) = std::fs::read(&cert_path) {
-                match reqwest::Certificate::from_pem_bundle(&pem) {
-                    Ok(certs) => {
-                        for cert in certs {
-                            builder = builder.add_root_certificate(cert);
+        let build_client = |with_cookies: bool| {
+            let mut builder = reqwest::Client::builder().use_rustls_tls();
+            // Roots are Mozilla's bundled store (webpki-roots), identical on
+            // every OS including Termux. Additionally honor SSL_CERT_FILE
+            // when set, so users behind a corporate/sandbox proxy with a
+            // custom CA can add their roots without a rebuild.
+            if let Ok(cert_path) = std::env::var("SSL_CERT_FILE") {
+                if let Ok(pem) = std::fs::read(&cert_path) {
+                    match reqwest::Certificate::from_pem_bundle(&pem) {
+                        Ok(certs) => {
+                            for cert in certs {
+                                builder = builder.add_root_certificate(cert);
+                            }
                         }
-                    }
-                    Err(err) => {
-                        warn!(path = %cert_path, error = %err, "ignoring unparsable SSL_CERT_FILE");
+                        Err(err) => {
+                            warn!(path = %cert_path, error = %err, "ignoring unparsable SSL_CERT_FILE");
+                        }
                     }
                 }
             }
-        }
-        let inner = builder
-            .cookie_store(true)
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.timeout)
-            .user_agent(&config.user_agent)
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|err| PluginError::Network {
-                message: format!("failed to build HTTP client: {err}"),
-                status: None,
-                retryable: false,
-            })?;
+            builder
+                .cookie_store(with_cookies)
+                .connect_timeout(config.connect_timeout)
+                .timeout(config.timeout)
+                .user_agent(&config.user_agent)
+                .pool_idle_timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|err| PluginError::Network {
+                    message: format!("failed to build HTTP client: {err}"),
+                    status: None,
+                    retryable: false,
+                })
+        };
+        let inner = build_client(true)?;
+        let inner_cookieless = build_client(false)?;
         Ok(Self {
             inner,
+            inner_cookieless,
             config: Arc::new(config),
         })
     }
 
-    /// Returns a reference to the underlying `reqwest::Client` for streaming downloads.
+    /// Returns a reference to the underlying cookie-enabled `reqwest::Client` for streaming downloads.
     pub fn reqwest_client(&self) -> &reqwest::Client {
         &self.inner
+    }
+
+    /// Returns a reference to the cookieless `reqwest::Client`.
+    pub fn cookieless_client(&self) -> &reqwest::Client {
+        &self.inner_cookieless
     }
 
     /// Computes the `Cookie` header value for a URL string using the configured Netscape jar.
@@ -114,19 +130,29 @@ impl NetClient {
             let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
                 PluginError::Other(format!("invalid header name '{name}': {err}"))
             })?;
+            // Never allow a caller-supplied Cookie header to slip through when send_cookies is false.
+            if !req.send_cookies && header_name == COOKIE {
+                continue;
+            }
             let header_value = HeaderValue::from_str(value).map_err(|err| {
                 PluginError::Other(format!("invalid header value for '{name}': {err}"))
             })?;
             headers.insert(header_name, header_value);
         }
-        // Inject Netscape cookies unless the caller explicitly supplied a Cookie header.
-        if !headers.contains_key(COOKIE) {
+        // Inject Netscape cookies only when this request permits cookies and none were supplied.
+        if req.send_cookies && !headers.contains_key(COOKIE) {
             if let Some(cookie_val) = self.config.cookies.header_for_url(&parsed_url) {
                 if let Ok(header_val) = HeaderValue::from_str(&cookie_val) {
                     headers.insert(COOKIE, header_val);
                 }
             }
         }
+
+        let client = if req.send_cookies {
+            &self.inner
+        } else {
+            &self.inner_cookieless
+        };
 
         let mut attempt: u32 = 0;
         loop {
@@ -135,8 +161,7 @@ impl NetClient {
                 HttpMethod::Post => reqwest::Method::POST,
                 HttpMethod::Head => reqwest::Method::HEAD,
             };
-            let mut builder = self
-                .inner
+            let mut builder = client
                 .request(method, parsed_url.clone())
                 .headers(headers.clone());
             if let Some(secs) = req.timeout_secs {
@@ -146,16 +171,17 @@ impl NetClient {
                 builder = builder.body(body.clone());
             }
 
-            debug!(url = %req.url, attempt, "sending HTTP request");
+            debug!(
+                url = %req.url,
+                attempt,
+                send_cookies = req.send_cookies,
+                "sending HTTP request"
+            );
             match builder.send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let final_url = resp.url().to_string();
-                    let retry_after = resp
-                        .headers()
-                        .get(RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    let retry_after = parse_capped_retry_after(resp.headers());
 
                     if is_retryable_status(status) && attempt < self.config.max_retries {
                         let delay = retry_after
@@ -205,7 +231,7 @@ impl NetClient {
                 }
                 Err(err) => {
                     let is_connect = err.is_connect();
-                    let retryable = err.is_timeout() || is_connect || err.is_request();
+                    let retryable = err.is_timeout() || is_connect || err.is_body();
                     // Fast-fail offline/dead-proxy connect errors after 1 quick retry.
                     let retry_limit = if is_connect {
                         self.config.max_retries.min(MAX_CONNECT_RETRIES)
@@ -238,6 +264,14 @@ impl NetClient {
             }
         }
     }
+}
+
+fn parse_capped_retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| secs.min(MAX_RETRY_AFTER_SECS))
 }
 
 fn is_retryable_status(status: u16) -> bool {
@@ -289,5 +323,70 @@ impl HostServices for NetHost {
             Some(cache) => cache.set(key, value, ttl_secs).await,
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn caps_retry_after_at_30_seconds() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("86400"));
+        assert_eq!(parse_capped_retry_after(&headers), Some(30));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(parse_capped_retry_after(&headers), Some(5));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-number"));
+        assert_eq!(parse_capped_retry_after(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn suppresses_cookies_when_send_cookies_is_false(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || {
+            let mut saw_cookies = Vec::new();
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_cookie = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("cookie:"));
+                    saw_cookies.push(has_cookie);
+                    let resp = "HTTP/1.1 200 OK\r\nSet-Cookie: SID=abc; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+            saw_cookies
+        });
+
+        let cookies = CookieJar::from_netscape_str("127.0.0.1\tFALSE\t/\tFALSE\t0\tAUTH\tsecret\n");
+        let client = NetClient::new(NetConfig {
+            cookies,
+            ..NetConfig::default()
+        })?;
+        let url = format!("http://{addr}/test");
+
+        // Request 1: send_cookies = true -> Netscape cookie attached.
+        let _ = client.execute(HttpRequest::get(&url)).await?;
+        // Request 2: send_cookies = false -> no Cookie header sent.
+        let _ = client
+            .execute(HttpRequest::get(&url).with_cookies(false))
+            .await?;
+
+        let saw = server
+            .join()
+            .map_err(|_| "server thread panicked".to_string())?;
+        assert_eq!(saw, vec![true, false]);
+        Ok(())
     }
 }
