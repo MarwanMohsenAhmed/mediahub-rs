@@ -64,6 +64,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Fetch and display video metadata, formats count, subtitles, and chapters.
     #[command(
