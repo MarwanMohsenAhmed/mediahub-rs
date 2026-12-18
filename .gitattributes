@@ -1,0 +1,2 @@
+benchmarks/**/*.py linguist-vendored
+harsh-test/**/*.py linguist-vendored
