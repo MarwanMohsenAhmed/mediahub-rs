@@ -1,0 +1,571 @@
+[
+ {
+  "label": "varied-el-waili",
+  "video": "ryPoN3rxFWk",
+  "preset": "144p",
+  "extra": [],
+  "rc": 0,
+  "sec": 9.34,
+  "file": "La2 __ لأ [ryPoN3rxFWk].mkv",
+  "size": 5403001,
+  "streams": [
+   "video:h264:256x144",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "La2 __ لأ [ryPoN3rxFWk].mkv",
+    5403001
+   ]
+  ],
+  "stdout_tail": "edded_subs\": 0,\n  \"error\": null,\n  \"format_ids\": [\n    \"160\",\n    \"251\"\n  ],\n  \"id\": \"ryPoN3rxFWk\",\n  \"path\": \"/home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/varied-el-waili/La2 __ لأ [ryPoN3rxFWk].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"La2 // لأ\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "MiB) @ 0.74 MiB/s \n[audio]  98.4% (4.6 MiB) @ 0.74 MiB/s \n[audio]  98.8% (4.6 MiB) @ 0.74 MiB/s \n[audio]  99.1% (4.6 MiB) @ 0.74 MiB/s \n[audio]  99.4% (4.7 MiB) @ 0.74 MiB/s \n[audio]  99.8% (4.7 MiB) @ 0.74 MiB/s \n[audio] 100.0% (4.7 MiB) @ 0.74 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "varied-nasa-rocket-launch",
+  "video": "zctTKdQcmVA",
+  "preset": "240p",
+  "extra": [],
+  "rc": 0,
+  "sec": 13.07,
+  "file": "Artemis-1 Launch Cinematic 4K (FULL VOLUME) No Music (NASA's SLS Rocket) [zctTKdQcmVA].mkv",
+  "size": 6703126,
+  "streams": [
+   "video:h264:426x240",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Artemis-1 Launch Cinematic 4K (FULL VOLUME) No Music (NASA's SLS Rocket) [zctTKdQcmVA].mkv",
+    6703126
+   ]
+  ],
+  "stdout_tail": "iahub-rs/alpha3-soak-downloads/varied-nasa-rocket-launch/Artemis-1 Launch Cinematic 4K (FULL VOLUME) No Music (NASA's SLS Rocket) [zctTKdQcmVA].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Artemis-1 Launch Cinematic 4K (FULL VOLUME) No Music (NASA's SLS Rocket)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "MiB) @ 0.38 MiB/s \n[audio]  98.1% (4.0 MiB) @ 0.38 MiB/s \n[audio]  98.5% (4.0 MiB) @ 0.38 MiB/s \n[audio]  98.9% (4.0 MiB) @ 0.39 MiB/s \n[audio]  99.2% (4.1 MiB) @ 0.39 MiB/s \n[audio]  99.6% (4.1 MiB) @ 0.39 MiB/s \n[audio] 100.0% (4.1 MiB) @ 0.39 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "varied-cooking-pasta-recipe",
+  "video": "UYhKDweME3A",
+  "preset": "360p",
+  "extra": [],
+  "rc": 0,
+  "sec": 10.94,
+  "file": "How To Cook The Perfect Pasta _ Gordon Ramsay [UYhKDweME3A].mkv",
+  "size": 5919671,
+  "streams": [
+   "video:h264:640x360",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "How To Cook The Perfect Pasta _ Gordon Ramsay [UYhKDweME3A].mkv",
+    5919671
+   ]
+  ],
+  "stdout_tail": " \"UYhKDweME3A\",\n  \"path\": \"/home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/varied-cooking-pasta-recipe/How To Cook The Perfect Pasta _ Gordon Ramsay [UYhKDweME3A].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"How To Cook The Perfect Pasta | Gordon Ramsay\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "MiB) @ 0.14 MiB/s \n[audio]  95.1% (1.3 MiB) @ 0.14 MiB/s \n[audio]  96.3% (1.3 MiB) @ 0.14 MiB/s \n[audio]  97.5% (1.3 MiB) @ 0.14 MiB/s \n[audio]  98.7% (1.3 MiB) @ 0.14 MiB/s \n[audio]  99.9% (1.3 MiB) @ 0.15 MiB/s \n[audio] 100.0% (1.3 MiB) @ 0.15 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "varied-football-highlights",
+  "video": "-H0R6mmfA80",
+  "preset": "480p",
+  "extra": [],
+  "rc": 2,
+  "sec": 0.0,
+  "file": null,
+  "size": 0,
+  "streams": [],
+  "files": [],
+  "stdout_tail": "",
+  "stderr_tail": "error: unexpected argument '-H' found\n\n  tip: to pass '-H' as a value, use '-- -H'\n\nUsage: mh download [OPTIONS] <URL> [PRESET]\n\nFor more information, try '--help'.\n"
+ },
+ {
+  "label": "varied-ted-talk-short",
+  "video": "1qq7lDL-bzY",
+  "preset": "720p",
+  "extra": [],
+  "rc": 0,
+  "sec": 29.04,
+  "file": "Why students should have mental health days _ Hailey Hardcastle [1qq7lDL-bzY].mkv",
+  "size": 26148230,
+  "streams": [
+   "video:h264:1280x720",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Why students should have mental health days _ Hailey Hardcastle [1qq7lDL-bzY].mkv",
+    26148230
+   ]
+  ],
+  "stdout_tail": "me/hatch/workspace/mediahub-rs/alpha3-soak-downloads/varied-ted-talk-short/Why students should have mental health days _ Hailey Hardcastle [1qq7lDL-bzY].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Why students should have mental health days | Hailey Hardcastle\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 0.73 MiB/s \n[video]  99.7% (19.4 MiB) @ 0.73 MiB/s \n[video]  99.8% (19.4 MiB) @ 0.73 MiB/s \n[video]  99.8% (19.4 MiB) @ 0.73 MiB/s \n[video]  99.9% (19.4 MiB) @ 0.73 MiB/s \n[video] 100.0% (19.4 MiB) @ 0.73 MiB/s \n[video] 100.0% (19.4 MiB) @ 0.73 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "varied-anime-trailer",
+  "video": "XXZx-Qpyja4",
+  "preset": "1080p",
+  "extra": [],
+  "rc": 0,
+  "sec": 29.08,
+  "file": "The Guy She Was Interested In Wasn't a Guy at All _ Main Trailer _ Crunchyroll [XXZx-Qpyja4].mkv",
+  "size": 32402209,
+  "streams": [
+   "video:h264:1920x1080",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "The Guy She Was Interested In Wasn't a Guy at All _ Main Trailer _ Crunchyroll [XXZx-Qpyja4].mkv",
+    32402209
+   ]
+  ],
+  "stdout_tail": "s/alpha3-soak-downloads/varied-anime-trailer/The Guy She Was Interested In Wasn't a Guy at All _ Main Trailer _ Crunchyroll [XXZx-Qpyja4].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"The Guy She Was Interested In Wasn't a Guy at All | Main Trailer | Crunchyroll\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 1.10 MiB/s \n[video]  99.8% (29.6 MiB) @ 1.10 MiB/s \n[video]  99.8% (29.6 MiB) @ 1.10 MiB/s \n[video]  99.9% (29.6 MiB) @ 1.10 MiB/s \n[video]  99.9% (29.6 MiB) @ 1.10 MiB/s \n[video] 100.0% (29.6 MiB) @ 1.10 MiB/s \n[video] 100.0% (29.6 MiB) @ 1.10 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "varied-cairokee",
+  "video": "G7W-wsx4Mec",
+  "preset": "progressive",
+  "extra": [],
+  "rc": 1,
+  "sec": 1.89,
+  "file": null,
+  "size": 0,
+  "streams": [],
+  "files": [],
+  "stdout_tail": "",
+  "stderr_tail": "error: media unavailable: no progressive (video+audio) format available\n"
+ },
+ {
+  "label": "rick-144p",
+  "video": "dQw4w9WgXcQ",
+  "preset": "144p",
+  "extra": [],
+  "rc": 0,
+  "sec": 11.11,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "size": 5463443,
+  "streams": [
+   "video:h264:256x144",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+    5463443
+   ]
+  ],
+  "stdout_tail": "home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/rick-144p/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "MiB) @ 0.21 MiB/s \n[video]  96.5% (1.9 MiB) @ 0.21 MiB/s \n[video]  97.3% (1.9 MiB) @ 0.21 MiB/s \n[video]  98.1% (1.9 MiB) @ 0.22 MiB/s \n[video]  98.9% (1.9 MiB) @ 0.22 MiB/s \n[video]  99.7% (2.0 MiB) @ 0.22 MiB/s \n[video] 100.0% (2.0 MiB) @ 0.22 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "rick-240p",
+  "video": "dQw4w9WgXcQ",
+  "preset": "240p",
+  "extra": [],
+  "rc": 0,
+  "sec": 15.49,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "size": 7716280,
+  "streams": [
+   "video:h264:426x240",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+    7716280
+   ]
+  ],
+  "stdout_tail": "home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/rick-240p/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "MiB) @ 0.31 MiB/s \n[video]  97.7% (4.0 MiB) @ 0.31 MiB/s \n[video]  98.1% (4.0 MiB) @ 0.31 MiB/s \n[video]  98.5% (4.0 MiB) @ 0.31 MiB/s \n[video]  99.2% (4.1 MiB) @ 0.31 MiB/s \n[video]  99.6% (4.1 MiB) @ 0.31 MiB/s \n[video] 100.0% (4.1 MiB) @ 0.31 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "rick-360p",
+  "video": "dQw4w9WgXcQ",
+  "preset": "360p",
+  "extra": [],
+  "rc": 0,
+  "sec": 16.07,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "size": 11797212,
+  "streams": [
+   "video:h264:640x360",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+    11797212
+   ]
+  ],
+  "stdout_tail": "home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/rick-360p/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "MiB) @ 0.59 MiB/s \n[video]  99.0% (7.9 MiB) @ 0.59 MiB/s \n[video]  99.2% (7.9 MiB) @ 0.59 MiB/s \n[video]  99.4% (8.0 MiB) @ 0.59 MiB/s \n[video]  99.6% (8.0 MiB) @ 0.59 MiB/s \n[video]  99.8% (8.0 MiB) @ 0.59 MiB/s \n[video] 100.0% (8.0 MiB) @ 0.59 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "rick-480p",
+  "video": "dQw4w9WgXcQ",
+  "preset": "480p",
+  "extra": [],
+  "rc": 0,
+  "sec": 18.78,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "size": 17509736,
+  "streams": [
+   "video:h264:854x480",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+    17509736
+   ]
+  ],
+  "stdout_tail": "home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/rick-480p/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 0.85 MiB/s \n[video]  99.4% (13.4 MiB) @ 0.85 MiB/s \n[video]  99.5% (13.4 MiB) @ 0.85 MiB/s \n[video]  99.7% (13.4 MiB) @ 0.84 MiB/s \n[video]  99.8% (13.4 MiB) @ 0.84 MiB/s \n[video]  99.9% (13.4 MiB) @ 0.84 MiB/s \n[video] 100.0% (13.5 MiB) @ 0.84 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "rick-720p",
+  "video": "dQw4w9WgXcQ",
+  "preset": "720p",
+  "extra": [],
+  "rc": 0,
+  "sec": 26.85,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "size": 29862143,
+  "streams": [
+   "video:h264:1280x720",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+    29862143
+   ]
+  ],
+  "stdout_tail": "home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/rick-720p/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 1.04 MiB/s \n[video]  99.7% (25.2 MiB) @ 1.04 MiB/s \n[video]  99.8% (25.2 MiB) @ 1.04 MiB/s \n[video]  99.8% (25.2 MiB) @ 1.04 MiB/s \n[video]  99.9% (25.2 MiB) @ 1.04 MiB/s \n[video]  99.9% (25.2 MiB) @ 1.04 MiB/s \n[video] 100.0% (25.2 MiB) @ 1.04 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "rick-1080p",
+  "video": "dQw4w9WgXcQ",
+  "preset": "1080p",
+  "extra": [],
+  "rc": 0,
+  "sec": 58.11,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "size": 84319649,
+  "streams": [
+   "video:h264:1920x1080",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+    84319649
+   ]
+  ],
+  "stdout_tail": "ome/hatch/workspace/mediahub-rs/alpha3-soak-downloads/rick-1080p/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 1.39 MiB/s \n[video]  99.9% (77.1 MiB) @ 1.39 MiB/s \n[video]  99.9% (77.1 MiB) @ 1.39 MiB/s \n[video]  99.9% (77.1 MiB) @ 1.39 MiB/s \n[video] 100.0% (77.1 MiB) @ 1.39 MiB/s \n[video] 100.0% (77.1 MiB) @ 1.39 MiB/s \n[video] 100.0% (77.2 MiB) @ 1.39 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "rick-best",
+  "video": "dQw4w9WgXcQ",
+  "preset": "best",
+  "extra": [],
+  "rc": 0,
+  "sec": 202.44,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "size": 362044717,
+  "streams": [
+   "video:vp9:3840x2160",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+    362044717
+   ]
+  ],
+  "stdout_tail": "home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/rick-best/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "MiB/s \n[video] 100.0% (341.9 MiB) @ 1.84 MiB/s \n[video] 100.0% (341.9 MiB) @ 1.84 MiB/s \n[video] 100.0% (341.9 MiB) @ 1.84 MiB/s \n[video] 100.0% (342.0 MiB) @ 1.84 MiB/s \n[video] 100.0% (342.0 MiB) @ 1.84 MiB/s \n[video] 100.0% (342.0 MiB) @ 1.84 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "rick-progressive",
+  "video": "dQw4w9WgXcQ",
+  "preset": "progressive",
+  "extra": [],
+  "rc": 1,
+  "sec": 2.55,
+  "file": null,
+  "size": 0,
+  "streams": [],
+  "files": [],
+  "stdout_tail": "",
+  "stderr_tail": "error: media unavailable: no progressive (video+audio) format available\n"
+ },
+ {
+  "label": "rick-audio",
+  "video": "dQw4w9WgXcQ",
+  "preset": "audio",
+  "extra": [],
+  "rc": 0,
+  "sec": 5.83,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].webm",
+  "size": 3433755,
+  "streams": [
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].webm",
+    3433755
+   ]
+  ],
+  "stdout_tail": "me/hatch/workspace/mediahub-rs/alpha3-soak-downloads/rick-audio/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].webm\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "2% (3.2 MiB) @ 0.97 MiB/s \n[audio]  97.7% (3.2 MiB) @ 0.97 MiB/s \n[audio]  98.2% (3.2 MiB) @ 0.98 MiB/s \n[audio]  98.7% (3.2 MiB) @ 0.98 MiB/s \n[audio]  98.9% (3.2 MiB) @ 0.98 MiB/s \n[audio]  99.3% (3.3 MiB) @ 0.97 MiB/s \n[audio]  99.8% (3.3 MiB) @ 0.97 MiB/s \n[audio] 100.0% (3.3 MiB) @ 0.97 MiB/s \n"
+ },
+ {
+  "label": "rick-f137-251",
+  "video": "dQw4w9WgXcQ",
+  "preset": "best",
+  "extra": [
+   "-f",
+   "137+251"
+  ],
+  "rc": 0,
+  "sec": 55.86,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "size": 84319649,
+  "streams": [
+   "video:h264:1920x1080",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+    84319649
+   ]
+  ],
+  "stdout_tail": "/hatch/workspace/mediahub-rs/alpha3-soak-downloads/rick-f137-251/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 1.68 MiB/s \n[video]  99.9% (77.1 MiB) @ 1.68 MiB/s \n[video]  99.9% (77.1 MiB) @ 1.68 MiB/s \n[video]  99.9% (77.1 MiB) @ 1.67 MiB/s \n[video] 100.0% (77.1 MiB) @ 1.67 MiB/s \n[video] 100.0% (77.1 MiB) @ 1.67 MiB/s \n[video] 100.0% (77.2 MiB) @ 1.67 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "rick-f18",
+  "video": "dQw4w9WgXcQ",
+  "preset": "best",
+  "extra": [
+   "-f",
+   "18"
+  ],
+  "rc": 1,
+  "sec": 2.54,
+  "file": null,
+  "size": 0,
+  "streams": [],
+  "files": [],
+  "stdout_tail": "",
+  "stderr_tail": "error: media unavailable: format '18' not found in extracted streams\n"
+ },
+ {
+  "label": "subs-embed",
+  "video": "aircAruvnKk",
+  "preset": "360p",
+  "extra": [
+   "--write-subs",
+   "--write-auto-subs",
+   "--sub-langs",
+   "en,ar,es",
+   "--embed-subs",
+   "--embed-chapters"
+  ],
+  "rc": 0,
+  "sec": 34.95,
+  "file": "But what is a neural network_ _ Deep learning chapter 1 [aircAruvnKk].mkv",
+  "size": 26843327,
+  "streams": [
+   "video:h264:640x360",
+   "audio:opus:x",
+   "subtitle:subrip:x",
+   "subtitle:subrip:x",
+   "subtitle:subrip:x",
+   "subtitle:subrip:x",
+   "subtitle:subrip:x"
+  ],
+  "files": [
+   [
+    "But what is a neural network_ _ Deep learning chapter 1 [aircAruvnKk].ar.srt",
+    31781
+   ],
+   [
+    "But what is a neural network_ _ Deep learning chapter 1 [aircAruvnKk].en.srt",
+    28333
+   ],
+   [
+    "But what is a neural network_ _ Deep learning chapter 1 [aircAruvnKk].en.auto.srt",
+    92452
+   ],
+   [
+    "But what is a neural network_ _ Deep learning chapter 1 [aircAruvnKk].es.srt",
+    26250
+   ],
+   [
+    "But what is a neural network_ _ Deep learning chapter 1 [aircAruvnKk].es.auto.srt",
+    96896
+   ],
+   [
+    "But what is a neural network_ _ Deep learning chapter 1 [aircAruvnKk].mkv",
+    26843327
+   ]
+  ],
+  "stdout_tail": "_ _ Deep learning chapter 1 [aircAruvnKk].es.srt\",\n    \"/home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/subs-embed/But what is a neural network_ _ Deep learning chapter 1 [aircAruvnKk].es.auto.srt\"\n  ],\n  \"title\": \"But what is a neural network? | Deep learning chapter 1\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 0.96 MiB/s \n[audio]  99.6% (17.8 MiB) @ 0.96 MiB/s \n[audio]  99.7% (17.9 MiB) @ 0.96 MiB/s \n[audio]  99.7% (17.9 MiB) @ 0.96 MiB/s \n[audio]  99.8% (17.9 MiB) @ 0.96 MiB/s \n[audio]  99.9% (17.9 MiB) @ 0.96 MiB/s \n[audio] 100.0% (17.9 MiB) @ 0.96 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "subs-auto-srt",
+  "video": "dQw4w9WgXcQ",
+  "preset": "144p",
+  "extra": [
+   "--write-auto-subs",
+   "--sub-langs",
+   "ar,fr,de,ja",
+   "--sub-format",
+   "srt"
+  ],
+  "rc": 0,
+  "sec": 24.13,
+  "file": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+  "size": 5463443,
+  "streams": [
+   "video:h264:256x144",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].fr.srt",
+    7493
+   ],
+   [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mkv",
+    5463443
+   ]
+  ],
+  "stdout_tail": "cceeded\",\n  \"subtitles\": [\n    \"/home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/subs-auto-srt/Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].fr.srt\"\n  ],\n  \"title\": \"Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "MiB) @ 0.64 MiB/s \n[audio]  97.8% (3.2 MiB) @ 0.64 MiB/s \n[audio]  98.3% (3.2 MiB) @ 0.65 MiB/s \n[audio]  98.8% (3.2 MiB) @ 0.65 MiB/s \n[audio]  99.0% (3.2 MiB) @ 0.65 MiB/s \n[audio]  99.4% (3.3 MiB) @ 0.64 MiB/s \n[audio] 100.0% (3.3 MiB) @ 0.64 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "dub-es",
+  "video": "0e3GPea1Tyg",
+  "preset": "360p",
+  "extra": [
+   "--audio-lang",
+   "es"
+  ],
+  "rc": 1,
+  "sec": 2.69,
+  "file": null,
+  "size": 0,
+  "streams": [],
+  "files": [],
+  "stdout_tail": "",
+  "stderr_tail": "t\n\u001b[2m2026-12-18T11:57:12.372129Z\u001b[0m \u001b[33m WARN\u001b[0m client extraction failed \u001b[3mvideo_id\u001b[0m\u001b[2m=\u001b[0m0e3GPea1Tyg \u001b[3mclient\u001b[0m\u001b[2m=\u001b[0m\"WEB\" \u001b[3merror\u001b[0m\u001b[2m=\u001b[0mmedia unavailable: The page needs to be reloaded.\nerror: PO token required for client 'VISIONOS': Sign in to confirm you’re not a bot\n"
+ },
+ {
+  "label": "dub-ar",
+  "video": "0e3GPea1Tyg",
+  "preset": "360p",
+  "extra": [
+   "--audio-lang",
+   "ar"
+  ],
+  "rc": 0,
+  "sec": 66.61,
+  "file": "$456,000 Squid Game In Real Life! [0e3GPea1Tyg].mkv",
+  "size": 103456854,
+  "streams": [
+   "video:h264:640x360",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "$456,000 Squid Game In Real Life! [0e3GPea1Tyg].mkv",
+    103456854
+   ]
+  ],
+  "stdout_tail": "t_ids\": [\n    \"134\",\n    \"251-0\"\n  ],\n  \"id\": \"0e3GPea1Tyg\",\n  \"path\": \"/home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/dub-ar/$456,000 Squid Game In Real Life! [0e3GPea1Tyg].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"$456,000 Squid Game In Real Life!\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 1.21 MiB/s \n[video]  99.9% (74.8 MiB) @ 1.21 MiB/s \n[video]  99.9% (74.9 MiB) @ 1.21 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.21 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.21 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.21 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.21 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "dub-hi",
+  "video": "0e3GPea1Tyg",
+  "preset": "360p",
+  "extra": [
+   "--audio-lang",
+   "hi"
+  ],
+  "rc": 0,
+  "sec": 63.55,
+  "file": "$456,000 Squid Game In Real Life! [0e3GPea1Tyg].mkv",
+  "size": 103507427,
+  "streams": [
+   "video:h264:640x360",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "$456,000 Squid Game In Real Life! [0e3GPea1Tyg].mkv",
+    103507427
+   ]
+  ],
+  "stdout_tail": "t_ids\": [\n    \"134\",\n    \"251-5\"\n  ],\n  \"id\": \"0e3GPea1Tyg\",\n  \"path\": \"/home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/dub-hi/$456,000 Squid Game In Real Life! [0e3GPea1Tyg].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"$456,000 Squid Game In Real Life!\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 1.27 MiB/s \n[video]  99.9% (74.9 MiB) @ 1.27 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.27 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.27 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.27 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.27 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.27 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "dub-orig",
+  "video": "0e3GPea1Tyg",
+  "preset": "360p",
+  "extra": [
+   "--audio-lang",
+   "orig"
+  ],
+  "rc": 0,
+  "sec": 63.94,
+  "file": "$456,000 Squid Game In Real Life! [0e3GPea1Tyg].mkv",
+  "size": 102497474,
+  "streams": [
+   "video:h264:640x360",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "$456,000 Squid Game In Real Life! [0e3GPea1Tyg].mkv",
+    102497474
+   ]
+  ],
+  "stdout_tail": "ds\": [\n    \"134\",\n    \"251-23\"\n  ],\n  \"id\": \"0e3GPea1Tyg\",\n  \"path\": \"/home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/dub-orig/$456,000 Squid Game In Real Life! [0e3GPea1Tyg].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"$456,000 Squid Game In Real Life!\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": " 1.27 MiB/s \n[video]  99.9% (74.8 MiB) @ 1.27 MiB/s \n[video]  99.9% (74.9 MiB) @ 1.27 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.27 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.27 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.27 MiB/s \n[video] 100.0% (74.9 MiB) @ 1.27 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ },
+ {
+  "label": "resume",
+  "video": "aqz-KE-bpKQ",
+  "preset": "1080p",
+  "extra": [],
+  "rc": 0,
+  "sec": 140.33,
+  "file": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film [aqz-KE-bpKQ].mkv",
+  "size": 292221347,
+  "streams": [
+   "video:h264:1920x1080",
+   "audio:opus:x"
+  ],
+  "files": [
+   [
+    "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film [aqz-KE-bpKQ].mkv",
+    292221347
+   ]
+  ],
+  "stdout_tail": " \"path\": \"/home/hatch/workspace/mediahub-rs/alpha3-soak-downloads/resume/Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film [aqz-KE-bpKQ].mkv\",\n  \"status\": \"succeeded\",\n  \"subtitles\": [],\n  \"title\": \"Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film\",\n  \"warnings\": []\n}\n",
+  "stderr_tail": "MiB/s \n[video] 100.0% (269.1 MiB) @ 2.00 MiB/s \n[video] 100.0% (269.1 MiB) @ 2.00 MiB/s \n[video] 100.0% (269.1 MiB) @ 2.00 MiB/s \n[video] 100.0% (269.1 MiB) @ 2.00 MiB/s \n[video] 100.0% (269.1 MiB) @ 2.00 MiB/s \n[video] 100.0% (269.1 MiB) @ 2.00 MiB/s \n[mux] merging streams/metadata with ffmpeg...\n\n"
+ }
+]
