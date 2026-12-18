@@ -1,0 +1,198 @@
+//! Atomic file writes, `.part`/`.part.meta` paths, container magic-byte integrity
+//! verification, and cross-platform filename sanitization.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+use mh_types::{classify_io_error, PluginError, PluginResult};
+use tokio::fs;
+use tokio::io::AsyncReadExt;
+
+use super::META_TMP_SEQ;
+
+pub(crate) async fn atomic_write_file(dest_path: &Path, bytes: &[u8]) -> PluginResult<()> {
+    let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = PathBuf::from(format!(
+        "{}.{}.{}.tmp",
+        dest_path.display(),
+        std::process::id(),
+        seq
+    ));
+    if let Err(err) = fs::write(&tmp_path, bytes).await {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(classify_io_error(err));
+    }
+    if fs::rename(&tmp_path, dest_path).await.is_err() {
+        let _ = fs::remove_file(dest_path).await;
+        if let Err(err) = fs::rename(&tmp_path, dest_path).await {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(classify_io_error(err));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn make_part_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+pub(crate) fn make_meta_path(part_path: &Path) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(".meta");
+    PathBuf::from(os)
+}
+
+/// Hard download integrity gate: checks non-zero size, expected length, and
+/// container magic bytes before renaming `.part` to `dest_path`.
+pub(crate) async fn validate_and_commit_part(
+    part_path: &Path,
+    meta_path: &Path,
+    dest_path: &Path,
+    expected_len: Option<u64>,
+    container: &str,
+) -> PluginResult<()> {
+    if let Err(err) = verify_file_integrity(part_path, expected_len, container).await {
+        // Remove corrupt/empty .part so it can never be mistaken for valid media.
+        let _ = fs::remove_file(part_path).await;
+        let _ = fs::remove_file(meta_path).await;
+        return Err(err);
+    }
+    if let Err(first_err) = fs::rename(part_path, dest_path).await {
+        let _ = fs::remove_file(dest_path).await;
+        if let Err(second_err) = fs::rename(part_path, dest_path).await {
+            return Err(PluginError::Other(format!(
+                "failed moving {} to {} ({first_err}; retry: {second_err})",
+                part_path.display(),
+                dest_path.display()
+            )));
+        }
+    }
+    let _ = fs::remove_file(meta_path).await;
+    Ok(())
+}
+
+fn is_isobmff_magic(head: &[u8]) -> bool {
+    head.len() >= 8
+        && matches!(
+            &head[4..8],
+            b"ftyp" | b"styp" | b"moov" | b"mdat" | b"free" | b"wide"
+        )
+}
+
+fn is_adts_or_id3_magic(head: &[u8]) -> bool {
+    (head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xF0) == 0xF0)
+        || (head.len() >= 3 && &head[0..3] == b"ID3")
+}
+
+/// Verifies a media file is non-empty, matches `expected_len` (when known),
+/// and begins with valid container magic bytes for known container types.
+pub(crate) async fn verify_file_integrity(
+    path: &Path,
+    expected_len: Option<u64>,
+    container: &str,
+) -> PluginResult<()> {
+    let meta = fs::metadata(path)
+        .await
+        .map_err(|err| PluginError::CorruptDownload {
+            reason: format!("output file missing ({}): {err}", path.display()),
+        })?;
+    let actual_len = meta.len();
+    if actual_len == 0 {
+        return Err(PluginError::CorruptDownload {
+            reason: format!("downloaded file is 0 bytes ({})", path.display()),
+        });
+    }
+    if let Some(exp) = expected_len.filter(|&n| n > 0) {
+        if actual_len != exp {
+            return Err(PluginError::CorruptDownload {
+                reason: format!(
+                    "size mismatch for {}: got {actual_len} bytes, expected {exp} bytes",
+                    path.display()
+                ),
+            });
+        }
+    }
+
+    let mut file = fs::File::open(path).await?;
+    let mut header = [0u8; 16];
+    let n = file.read(&mut header).await?;
+    let head = &header[..n];
+
+    let ext = container.to_ascii_lowercase();
+    let valid_magic = match ext.as_str() {
+        "mp4" | "m4a" | "m4v" | "mov" | "3gp" => is_isobmff_magic(head),
+        "webm" | "mkv" => head.len() >= 4 && head[0..4] == [0x1A, 0x45, 0xDF, 0xA3],
+        "ts" | "m2ts" => !head.is_empty() && head[0] == 0x47,
+        "hls" => {
+            (!head.is_empty() && head[0] == 0x47)
+                || is_isobmff_magic(head)
+                || is_adts_or_id3_magic(head)
+        }
+        _ => true,
+    };
+
+    if !valid_magic {
+        return Err(PluginError::CorruptDownload {
+            reason: format!("container magic-byte check failed for '{ext}' ({actual_len} bytes)"),
+        });
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitizes an arbitrary media title into a safe cross-platform filename.
+pub fn sanitize_filename(input: &str) -> String {
+    let mut out = String::new();
+    for (count, ch) in input.chars().enumerate() {
+        if count >= 120 {
+            break;
+        }
+        let forbidden = matches!(
+            ch,
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f'
+        );
+        if forbidden {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "mediahub_download".to_string()
+    } else if is_windows_reserved_device_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}

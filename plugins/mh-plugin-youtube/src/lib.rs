@@ -1,7 +1,7 @@
 //! YouTube extractor plugin powered by the InnerTube API.
 //!
 //! Features:
-//! - Multi-client fallback matrix (`VISIONOS`, `IOS_PRODUCER`, `TV_SAMSUNG`, `ANDROID_VR`, `WEB`)
+//! - Multi-client fallback matrix (`VISIONOS`, `IOS_PRODUCER`, `TV_SAMSUNG`, `WEB`)
 //! - Direct-URL format extraction with full [`mh_types::FormatProvenance`]
 //! - Pluggable Proof-of-Origin (`PoTokenProvider`: static token + `bgutil` HTTP)
 //! - Typed errors for signature decipher, PO token, and SABR requirements
@@ -44,7 +44,7 @@ impl YouTubePlugin {
                 name: "YouTube".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 description:
-                    "YouTube InnerTube extractor (VISIONOS, IOS_PRODUCER, TV_SAMSUNG, ANDROID_VR, WEB)"
+                    "YouTube InnerTube extractor (VISIONOS, IOS_PRODUCER, TV_SAMSUNG, WEB)"
                         .to_string(),
                 domains: vec![
                     "youtube.com".to_string(),

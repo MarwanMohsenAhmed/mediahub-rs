@@ -1,0 +1,338 @@
+//! CLI argument definitions (`clap`) and pre-parse normalization for dash-leading
+//! bare YouTube video IDs (e.g. `-H0R6mmfA80`).
+
+use clap::{Parser, Subcommand};
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+/// Default inter-track delay (ms) between subtitle downloads to avoid timedtext HTTP 429s.
+pub const DEFAULT_SLEEP_SUBTITLES_MS: u64 = 1_200;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mh",
+    version,
+    about = "MediaHub — fast, plugin-based Rust media extractor and downloader",
+    long_about = "MediaHub (mh) is a fast, native Rust media extraction engine and CLI.\n\nAll machine-readable --json output is written cleanly to stdout;\nprogress bars, warnings, and debug logs are always written to stderr.",
+    after_help = "EXAMPLES:\n  mh info \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh info dQw4w9WgXcQ\n  mh info -H0R6mmfA80\n  mh formats \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh search \"El Waili\" --limit 5\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p --embed-subs --embed-chapters -o downloads\n  mh download \"https://www.youtube.com/watch?v=0e3GPea1Tyg\" 1080p --audio-lang es -o downloads\n  mh download \"https://www.youtube.com/playlist?list=PL...\" 720p --playlist-items 1-5 --ignore-errors --download-archive archive.txt -o downloads"
+)]
+pub struct Cli {
+    /// Path to a Netscape cookies.txt file (only sent to cookie-capable clients).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub cookies: Option<PathBuf>,
+
+    /// Directory for disk TTL cache (defaults to ./.mediahub-cache).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Static YouTube Proof-of-Origin (PO) token (overrides MH_PO_TOKEN env var).
+    #[arg(long, global = true, value_name = "TOKEN")]
+    pub po_token: Option<String>,
+
+    /// Base URL of a bgutil-compatible HTTP PO-token provider (overrides MH_PO_TOKEN_URL, e.g. http://127.0.0.1:4416).
+    #[arg(long, global = true, value_name = "URL")]
+    pub po_token_url: Option<String>,
+
+    /// Emit machine-readable JSON output on stdout (logs/warnings stay on stderr).
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Enable verbose debug logging on stderr.
+    #[arg(short, long, global = true)]
+    pub verbose: bool,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+pub enum Commands {
+    /// Fetch and display video metadata, formats count, subtitles, and chapters.
+    #[command(
+        after_help = "EXAMPLE:\n  mh info --json \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh info dQw4w9WgXcQ\n  mh info -H0R6mmfA80"
+    )]
+    Info {
+        /// Video URL, schemeless URL, or 11-character YouTube video ID.
+        url: String,
+    },
+    /// List all extracted stream formats (direct + expanded HLS) with client provenance.
+    #[command(
+        after_help = "EXAMPLE:\n  mh formats \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\""
+    )]
+    Formats {
+        /// Video URL, schemeless URL, or 11-character YouTube video ID.
+        url: String,
+    },
+    /// Search a plugin (default: youtube) for videos, channels, and playlists.
+    #[command(
+        after_help = "EXAMPLES:\n  mh search \"El Waili\" --limit 5\n  mh search \"lofi hip hop\" --limit 10 --json"
+    )]
+    Search {
+        /// Search query text (supports Arabic, Franco, English, and typos).
+        query: String,
+        /// Plugin ID to search.
+        #[arg(long, default_value = "youtube")]
+        plugin: String,
+        /// Optional pagination continuation token from a previous search.
+        #[arg(long, value_name = "TOKEN")]
+        continuation: Option<String>,
+        /// Maximum number of cards to return (honored in both text and --json modes).
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Browse a channel or playlist URL with optional continuation pagination.
+    #[command(
+        after_help = "EXAMPLE:\n  mh browse \"https://www.youtube.com/@BlenderFoundation\" --limit 10"
+    )]
+    Browse {
+        /// Channel URL, playlist URL, or browse ID.
+        url: String,
+        /// Optional pagination continuation token from a previous browse call.
+        #[arg(long, value_name = "TOKEN")]
+        continuation: Option<String>,
+        /// Maximum number of cards to return (honored in both text and --json modes).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Download a video, playlist, or channel with .part resume, HLS, subtitles, and metadata embedding.
+    #[command(
+        long_about = "Download a media URL, playlist, or channel using a format preset or explicit format IDs.\n\nPresets & Selectors:\n  best         Highest-resolution video + best audio (ffmpeg -c copy mux)\n  progressive  Single pre-muxed video+audio stream (no ffmpeg required)\n  audio        Best audio-only stream (Opus preferred over M4A)\n  <height>p    Cap resolution, e.g. 2160p, 1080p, 720p, 480p, 360p\n  <id>         Explicit single format ID from `mh formats` (e.g. 18, 251, 140-drc)\n  <vid>+<aid>  Explicit adaptive video+audio pair (e.g. 137+251, 248+251-0)\n\nInterrupted downloads preserve .part and .part.meta (1 MiB chunk bitmap)\nand resume automatically on rerun unless --no-resume is passed.",
+        after_help = "EXAMPLES:\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p -o downloads\n  mh download -H0R6mmfA80 480p -o downloads\n  mh download dQw4w9WgXcQ -f 137+251 -o downloads\n  mh download \"https://www.youtube.com/watch?v=0e3GPea1Tyg\" 720p --audio-lang es -o downloads\n  mh download \"https://www.youtube.com/watch?v=aircAruvnKk\" 720p --embed-subs --embed-chapters -o downloads\n  mh download \"https://www.youtube.com/playlist?list=PL...\" 720p --playlist-items 1-5 --ignore-errors --download-archive done.txt -o downloads"
+    )]
+    Download {
+        /// Video, playlist, or channel URL, schemeless URL, or 11-character YouTube video ID.
+        url: String,
+        /// Format selection preset or explicit ID: best, progressive, audio, <height>p, <id>, or <vid>+<aid>.
+        #[arg(default_value = "best")]
+        preset: String,
+        /// Explicit format selector (overrides positional preset; e.g. `-f 137+251` or `-f 251`).
+        #[arg(short = 'f', long = "format", value_name = "SPEC")]
+        format: Option<String>,
+        /// Preferred audio language code for multi-audio videos (e.g. "en", "es", "ar", "orig").
+        #[arg(long, value_name = "LANG")]
+        audio_lang: Option<String>,
+        /// Output directory (created automatically if missing; default: current directory).
+        #[arg(short, long, default_value = ".", value_name = "DIR")]
+        output: PathBuf,
+        /// Concurrent 1 MiB byte-range or HLS fragment workers.
+        #[arg(short = 'j', long, default_value_t = 4, value_name = "N")]
+        concurrency: usize,
+        /// Path or command name for ffmpeg (required for adaptive muxing and embedding).
+        #[arg(long, default_value = "ffmpeg", value_name = "BIN")]
+        ffmpeg: String,
+        /// Discard any existing .part/.part.meta files and download from scratch.
+        #[arg(long)]
+        no_resume: bool,
+        /// Download manual (creator-uploaded) subtitle tracks alongside the media.
+        #[arg(long)]
+        write_subs: bool,
+        /// Download auto-generated (ASR / auto-translated) subtitle tracks alongside the media.
+        #[arg(long)]
+        write_auto_subs: bool,
+        /// Comma-separated subtitle language codes (e.g. "en,ar" or "all"; default: "en").
+        #[arg(long, default_value = "en", value_name = "LANGS")]
+        sub_langs: String,
+        /// Subtitle output format: "vtt" (default) or "srt".
+        #[arg(long, default_value = "vtt", value_name = "FMT")]
+        sub_format: String,
+        /// Inter-track pacing delay in milliseconds between subtitle requests (0 disables).
+        #[arg(long, default_value_t = DEFAULT_SLEEP_SUBTITLES_MS, value_name = "MS")]
+        sleep_subtitles: u64,
+        /// Embed downloaded subtitles into the output .mkv/.mp4 container via ffmpeg.
+        #[arg(long)]
+        embed_subs: bool,
+        /// Embed extracted chapter markers into the output .mkv/.mp4 container via ffmpeg.
+        #[arg(long)]
+        embed_chapters: bool,
+        /// 1-indexed playlist/channel item selection (e.g. "1-5", "1,3,5", "2-").
+        #[arg(long, value_name = "SPEC")]
+        playlist_items: Option<String>,
+        /// Maximum number of playlist/channel items to download.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Continue downloading remaining playlist/channel items when an individual item fails.
+        #[arg(short = 'i', long)]
+        ignore_errors: bool,
+        /// Record and skip already-downloaded video IDs in this archive file.
+        #[arg(long, value_name = "FILE")]
+        download_archive: Option<PathBuf>,
+    },
+    /// Inspect registered site plugins and their capabilities (offline).
+    Plugins {
+        #[command(subcommand)]
+        action: PluginCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginCommands {
+    /// List all registered site plugins, supported domains, and capability flags.
+    List,
+}
+
+/// Normalizes CLI arguments before `clap` parses them so bare 11-character YouTube video
+/// IDs beginning with `-` (e.g. `-H0R6mmfA80`) are accepted on `info`, `formats`, and
+/// `download` without breaking flags before or after the positional target.
+pub fn normalize_cli_args(raw_args: Vec<OsString>) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(raw_args.len());
+    let mut subcmd: Option<&'static str> = None;
+    let mut expecting_value = false;
+    let mut after_double_dash = false;
+    let mut positional_seen = false;
+
+    for (idx, arg) in raw_args.into_iter().enumerate() {
+        if idx == 0 || after_double_dash {
+            out.push(arg);
+            continue;
+        }
+        let Some(s) = arg.to_str() else {
+            expecting_value = false;
+            out.push(arg);
+            continue;
+        };
+        if expecting_value {
+            expecting_value = false;
+            out.push(arg);
+            continue;
+        }
+        if s == "--" {
+            after_double_dash = true;
+            out.push(arg);
+            continue;
+        }
+        if is_value_taking_option(s) {
+            expecting_value = true;
+            out.push(arg);
+            continue;
+        }
+        if subcmd.is_none() {
+            match s {
+                "info" => subcmd = Some("info"),
+                "formats" => subcmd = Some("formats"),
+                "download" => subcmd = Some("download"),
+                "search" => subcmd = Some("search"),
+                "browse" => subcmd = Some("browse"),
+                "plugins" => subcmd = Some("plugins"),
+                _ => {}
+            }
+            out.push(arg);
+            continue;
+        }
+
+        let target_accepts_video_id = matches!(subcmd, Some("info" | "formats" | "download"));
+        if target_accepts_video_id && !positional_seen {
+            if is_dash_leading_youtube_id(s) {
+                positional_seen = true;
+                out.push(OsString::from(format!(
+                    "https://www.youtube.com/watch?v={s}"
+                )));
+                continue;
+            }
+            if !s.starts_with('-') {
+                positional_seen = true;
+            }
+        }
+        out.push(arg);
+    }
+    out
+}
+
+fn is_value_taking_option(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--cookies"
+            | "--cache-dir"
+            | "--po-token"
+            | "--po-token-url"
+            | "-f"
+            | "--format"
+            | "--audio-lang"
+            | "-o"
+            | "--output"
+            | "-j"
+            | "--concurrency"
+            | "--ffmpeg"
+            | "--sub-langs"
+            | "--sub-format"
+            | "--sleep-subtitles"
+            | "--playlist-items"
+            | "--limit"
+            | "--download-archive"
+            | "--plugin"
+            | "--continuation"
+    )
+}
+
+fn is_dash_leading_youtube_id(s: &str) -> bool {
+    s.len() == 11
+        && s.starts_with('-')
+        && !s.starts_with("--")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn norm(args: &[&str]) -> Vec<String> {
+        normalize_cli_args(args.iter().map(OsString::from).collect())
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn rewrites_dash_leading_video_id_preserving_surrounding_flags(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from(norm(&[
+            "mh",
+            "download",
+            "-H0R6mmfA80",
+            "480p",
+            "-o",
+            "downloads",
+        ]))?;
+        match cli.command {
+            Commands::Download {
+                url,
+                preset,
+                output,
+                ..
+            } => {
+                assert_eq!(url, "https://www.youtube.com/watch?v=-H0R6mmfA80");
+                assert_eq!(preset, "480p");
+                assert_eq!(output, PathBuf::from("downloads"));
+            }
+            _ => return Err("expected Download command".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn handles_global_flags_before_dash_leading_id() -> Result<(), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from(norm(&["mh", "info", "--json", "-H0R6mmfA80"]))?;
+        assert!(cli.json);
+        match cli.command {
+            Commands::Info { url } => {
+                assert_eq!(url, "https://www.youtube.com/watch?v=-H0R6mmfA80");
+            }
+            _ => return Err("expected Info command".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_rewrite_option_values_or_double_dash_or_help() {
+        let out = norm(&["mh", "download", "-o", "-H0R6mmfA80", "dQw4w9WgXcQ"]);
+        assert_eq!(out[3], "-H0R6mmfA80");
+        assert_eq!(out[4], "dQw4w9WgXcQ");
+
+        let dd = norm(&["mh", "download", "--", "-H0R6mmfA80"]);
+        assert_eq!(dd[3], "-H0R6mmfA80");
+
+        let help = norm(&["mh", "info", "--help"]);
+        assert_eq!(help[2], "--help");
+    }
+}

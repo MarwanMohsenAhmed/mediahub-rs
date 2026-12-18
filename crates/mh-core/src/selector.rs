@@ -246,7 +246,7 @@ fn select_from_pool(
             .cloned()
             .map(SelectedStream::Progressive)
             .ok_or_else(|| PluginError::Unavailable {
-                reason: "no progressive (video+audio) format available".to_string(),
+                reason: "no progressive (single-file video+audio) format available from JS-less clients; use 360p or best (requires ffmpeg)".to_string(),
             }),
         FormatPreset::AudioOnly => {
             if let Some(audio) = pick_best_audio(pool, audio_lang) {
@@ -324,10 +324,18 @@ fn pick_best_progressive<'a>(
     max_height: Option<u32>,
     audio_lang: Option<&str>,
 ) -> Option<&'a MediaFormat> {
-    formats
-        .iter()
+    // Prefer true single-file progressive (e.g. itag 18); HLS master/variants
+    // also report video+audio but can be huge — only fall back to them.
+    let non_hls: Vec<&MediaFormat> = formats.iter().copied().filter(|f| !f.is_hls).collect();
+    let pool: &[&MediaFormat] = if non_hls.iter().any(|f| f.is_progressive()) {
+        &non_hls
+    } else {
+        formats
+    };
+    pool.iter()
         .copied()
         .filter(|f| f.is_progressive())
+        .filter(|f| f.format_id != "hls")
         .filter(|f| match audio_lang {
             Some(lang) => format_matches_audio_lang(f, lang),
             None => true,

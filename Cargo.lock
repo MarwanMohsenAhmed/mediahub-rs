@@ -772,6 +772,7 @@ dependencies = [
  "reqwest",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

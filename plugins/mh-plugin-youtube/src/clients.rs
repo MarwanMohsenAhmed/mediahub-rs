@@ -82,7 +82,8 @@ pub const TV_SAMSUNG: InnerTubeClient = InnerTubeClient {
     supports_cookies: true,
 };
 
-/// Android VR (Meta Quest 3) fallback client.
+/// Android VR (Meta Quest 3) client (removed from default matrix in alpha.4:
+/// YouTube returns HTTP 403 on all formats for version 1.65.10 since 2026-08-17).
 pub const ANDROID_VR: InnerTubeClient = InnerTubeClient {
     name: "ANDROID_VR",
     version: "1.65.10",
@@ -145,9 +146,14 @@ pub const WEB: InnerTubeClient = InnerTubeClient {
 /// Ordered 2026 player extraction fallback matrix.
 ///
 /// JS-less direct-URL clients (`VISIONOS`, `IOS_PRODUCER`) run first, followed
-/// by `TV_SAMSUNG`, `ANDROID_VR`, and `WEB` as last-resort fallbacks.
-pub const PLAYER_CLIENT_MATRIX: &[InnerTubeClient] =
-    &[VISIONOS, IOS_PRODUCER, TV_SAMSUNG, ANDROID_VR, WEB];
+/// by `TV_SAMSUNG` and `WEB` as last-resort fallbacks. Stale `ANDROID_VR`
+/// (`1.65.10`, 403'd since 2026-08-17) is excluded from the default matrix.
+pub const PLAYER_CLIENT_MATRIX: &[InnerTubeClient] = &[VISIONOS, IOS_PRODUCER, TV_SAMSUNG, WEB];
+
+/// Secondary clients probed lazily ONLY when `progressive` or an unfound explicit
+/// format ID (such as `18`) is requested after the primary client (`VISIONOS`) returns
+/// adaptive-only streams.
+pub const PROGRESSIVE_PROBE_CLIENTS: &[InnerTubeClient] = &[IOS_PRODUCER, TV_SAMSUNG, WEB];
 
 impl InnerTubeClient {
     /// Builds the `context` JSON object required by InnerTube endpoints without `visitorData`.

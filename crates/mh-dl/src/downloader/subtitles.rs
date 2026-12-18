@@ -1,0 +1,394 @@
+//! Subtitle downloading (VTT/SRT) with inter-track pacing, `Retry-After` + 429
+//! exponential backoff, safe `fmt=vtt` query normalization, and surfaced warnings.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use mh_types::{PluginResult, SubtitleTrack};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
+use tokio::fs;
+use tracing::warn;
+use url::Url;
+
+use super::io::{atomic_write_file, sanitize_filename};
+use super::{Downloader, META_TMP_SEQ};
+
+/// Maximum retry attempts for subtitle requests (tuned for YouTube `/api/timedtext` HTTP 429).
+pub(crate) const MAX_SUBTITLE_RETRIES: u32 = 4;
+
+/// Base backoff for HTTP 429 rate limits on timedtext endpoints (2s -> 4s -> 8s -> 16s).
+const SUBTITLE_429_BASE_MS: u64 = 2_000;
+
+/// Base backoff for transient 5xx/network subtitle errors.
+const SUBTITLE_TRANSIENT_BASE_MS: u64 = 500;
+
+/// Maximum `Retry-After` sleep honored per attempt (seconds).
+const MAX_RETRY_AFTER_SECS: u64 = 30;
+
+/// Outcome of [`Downloader::download_subtitles_with_warnings`]: saved sidecar paths plus
+/// any non-fatal warnings for tracks that failed (e.g. HTTP 429) or produced empty output.
+#[derive(Debug, Clone, Default)]
+pub struct SubtitleDownloadResult {
+    /// Successfully written `.vtt` / `.srt` sidecar file paths.
+    pub saved: Vec<PathBuf>,
+    /// Human-readable warnings for skipped or failed subtitle tracks.
+    pub warnings: Vec<String>,
+}
+
+impl Downloader {
+    /// Downloads matching manual and/or auto-generated subtitle tracks as VTT or SRT files.
+    ///
+    /// Thin wrapper over [`Self::download_subtitles_with_warnings`] retained for API compatibility.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_subtitles(
+        &self,
+        tracks: &[SubtitleTrack],
+        output_dir: &Path,
+        base_name: &str,
+        write_subs: bool,
+        write_auto_subs: bool,
+        sub_langs: &[String],
+        sub_format: &str,
+    ) -> PluginResult<Vec<PathBuf>> {
+        let res = self
+            .download_subtitles_with_warnings(
+                tracks,
+                output_dir,
+                base_name,
+                write_subs,
+                write_auto_subs,
+                sub_langs,
+                sub_format,
+            )
+            .await?;
+        Ok(res.saved)
+    }
+
+    /// Downloads matching manual and/or auto-generated subtitle tracks with inter-track pacing,
+    /// `Retry-After` / HTTP 429 backoff, and explicit per-track failure warnings.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_subtitles_with_warnings(
+        &self,
+        tracks: &[SubtitleTrack],
+        output_dir: &Path,
+        base_name: &str,
+        write_subs: bool,
+        write_auto_subs: bool,
+        sub_langs: &[String],
+        sub_format: &str,
+    ) -> PluginResult<SubtitleDownloadResult> {
+        if !write_subs && !write_auto_subs {
+            return Ok(SubtitleDownloadResult::default());
+        }
+        fs::create_dir_all(output_dir).await?;
+        let safe_stem = sanitize_filename(base_name);
+        let target_fmt = if sub_format.eq_ignore_ascii_case("srt") {
+            "srt"
+        } else {
+            "vtt"
+        };
+
+        let mut out = SubtitleDownloadResult::default();
+        let mut seen_keys: HashSet<(String, bool)> = HashSet::new();
+        let manual_langs: HashSet<String> = tracks
+            .iter()
+            .filter(|t| !t.is_auto)
+            .map(|t| t.lang.to_ascii_lowercase())
+            .collect();
+
+        let mut attempted_requests: usize = 0;
+
+        for track in tracks {
+            if track.is_auto && !write_auto_subs {
+                continue;
+            }
+            if !track.is_auto && !write_subs {
+                continue;
+            }
+            if !sub_lang_matches(&track.lang, sub_langs) {
+                continue;
+            }
+            let lang_key = track.lang.to_ascii_lowercase();
+            if !seen_keys.insert((lang_key.clone(), track.is_auto)) {
+                continue;
+            }
+
+            // Pace back-to-back timedtext requests to avoid YouTube HTTP 429 bursts.
+            if attempted_requests > 0 && self.options.subtitle_sleep_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.options.subtitle_sleep_ms)).await;
+            }
+            attempted_requests += 1;
+
+            let kind_label = if track.is_auto { "auto" } else { "manual" };
+            let fetch_url = ensure_vtt_query(&track.url);
+            let body = match self.fetch_subtitle_text(&track.lang, &fetch_url).await {
+                Ok(text) => text,
+                Err(reason) => {
+                    let msg = format!(
+                        "subtitle '{}' ({kind_label}): {reason}; skipped",
+                        track.lang
+                    );
+                    warn!(lang = %track.lang, kind = kind_label, "{msg}");
+                    out.warnings.push(msg);
+                    continue;
+                }
+            };
+            if body.trim().is_empty() {
+                let msg = format!(
+                    "subtitle '{}' ({kind_label}): empty response body; skipped",
+                    track.lang
+                );
+                warn!(lang = %track.lang, kind = kind_label, "{msg}");
+                out.warnings.push(msg);
+                continue;
+            }
+
+            let content = if target_fmt == "srt" {
+                vtt_to_srt(&body)
+            } else {
+                body
+            };
+            if content.trim().is_empty() {
+                let msg = format!(
+                    "subtitle '{}' ({kind_label}): conversion to {target_fmt} produced empty output; skipped",
+                    track.lang
+                );
+                warn!(lang = %track.lang, format = target_fmt, "{msg}");
+                out.warnings.push(msg);
+                continue;
+            }
+
+            let safe_lang = sanitize_filename(&track.lang);
+            let file_name = if track.is_auto && write_subs && manual_langs.contains(&lang_key) {
+                format!("{safe_stem}.{safe_lang}.auto.{target_fmt}")
+            } else {
+                format!("{safe_stem}.{safe_lang}.{target_fmt}")
+            };
+            let dest = output_dir.join(file_name);
+            atomic_write_file(&dest, content.as_bytes()).await?;
+            out.saved.push(dest);
+        }
+
+        Ok(out)
+    }
+
+    async fn fetch_subtitle_text(&self, lang: &str, url: &str) -> Result<String, String> {
+        let client = self.net.cookieless_client();
+        for attempt in 0..=MAX_SUBTITLE_RETRIES {
+            match client.get(url).send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        match resp.text().await {
+                            Ok(text) => return Ok(text),
+                            Err(err) => {
+                                if attempt < MAX_SUBTITLE_RETRIES {
+                                    let delay = subtitle_backoff(attempt, false, None);
+                                    warn!(
+                                        lang,
+                                        attempt,
+                                        delay_ms = delay.as_millis() as u64,
+                                        error = %err,
+                                        "subtitle body read failed transiently; retrying"
+                                    );
+                                    tokio::time::sleep(delay).await;
+                                    continue;
+                                }
+                                return Err(format!("body read failed: {err}"));
+                            }
+                        }
+                    }
+                    let is_rate_limited = status == 429;
+                    let retryable = is_rate_limited || status >= 500;
+                    if retryable && attempt < MAX_SUBTITLE_RETRIES {
+                        let retry_after = parse_retry_after_secs(resp.headers());
+                        let delay = subtitle_backoff(attempt, is_rate_limited, retry_after);
+                        warn!(
+                            lang,
+                            status,
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            "subtitle download returned transient HTTP status; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(format!("HTTP {status} after {attempt} retries"));
+                }
+                Err(err) => {
+                    if attempt < MAX_SUBTITLE_RETRIES {
+                        let delay = subtitle_backoff(attempt, false, None);
+                        warn!(
+                            lang,
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "subtitle request failed transiently; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(format!("request failed: {err}"));
+                }
+            }
+        }
+        Err("exhausted subtitle retries".to_string())
+    }
+}
+
+/// Parses a numeric `Retry-After` header in seconds, clamped to `1..=30` seconds.
+pub(crate) fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(secs.clamp(1, MAX_RETRY_AFTER_SECS))
+}
+
+fn subtitle_backoff(attempt: u32, is_429: bool, retry_after_secs: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs);
+    }
+    let base_unit = if is_429 {
+        SUBTITLE_429_BASE_MS
+    } else {
+        SUBTITLE_TRANSIENT_BASE_MS
+    };
+    let shift = attempt.min(4);
+    let base_ms = base_unit.saturating_mul(1u64 << shift);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let jitter_cap = (base_ms / 4).max(100);
+    let jitter_ms = nanos.wrapping_add(seq.wrapping_mul(37)) % jitter_cap;
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
+/// Ensures the timedtext URL requests `fmt=vtt`, replacing any pre-existing `fmt=` value
+/// (such as `fmt=srv3` or `fmt=json3`) so WebVTT parsing and SRT conversion never receive XML/JSON.
+pub(crate) fn ensure_vtt_query(raw_url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw_url) else {
+        return if raw_url.contains('?') {
+            format!("{raw_url}&fmt=vtt")
+        } else {
+            format!("{raw_url}?fmt=vtt")
+        };
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("fmt"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("fmt", "vtt");
+    }
+    parsed.into()
+}
+
+fn sub_lang_matches(track_lang: &str, requested: &[String]) -> bool {
+    if requested.is_empty() {
+        return true;
+    }
+    let track_lower = track_lang.to_ascii_lowercase();
+    requested.iter().any(|req| {
+        let r = req.trim().to_ascii_lowercase();
+        r == "all"
+            || r == "*"
+            || track_lower == r
+            || track_lower.starts_with(&format!("{r}-"))
+            || track_lower.starts_with(&format!("{r}_"))
+    })
+}
+
+/// Converts a WebVTT subtitle document into standard SubRip (`.srt`) format.
+pub fn vtt_to_srt(vtt: &str) -> String {
+    let normalized = vtt.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::new();
+    let mut cue_idx: u64 = 1;
+
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let first = lines[0];
+        if first.starts_with("WEBVTT")
+            || first.starts_with("NOTE")
+            || first.starts_with("STYLE")
+            || first.starts_with("REGION")
+        {
+            continue;
+        }
+
+        // Find the cue timing line containing `-->`.
+        let Some(time_pos) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let timing_raw = lines[time_pos];
+        let Some((start_raw, end_and_settings)) = timing_raw.split_once("-->") else {
+            continue;
+        };
+        let end_raw = end_and_settings
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let start_srt = normalize_srt_timestamp(start_raw.trim());
+        let end_srt = normalize_srt_timestamp(end_raw);
+
+        let text_lines: Vec<String> = lines[time_pos + 1..]
+            .iter()
+            .map(|l| strip_vtt_tags(l))
+            .filter(|l| !l.is_empty())
+            .collect();
+        if text_lines.is_empty() {
+            continue;
+        }
+
+        use std::fmt::Write as _;
+        let _ = writeln!(&mut out, "{cue_idx}");
+        let _ = writeln!(&mut out, "{start_srt} --> {end_srt}");
+        for tl in text_lines {
+            let _ = writeln!(&mut out, "{tl}");
+        }
+        out.push('\n');
+        cue_idx += 1;
+    }
+
+    out
+}
+
+fn normalize_srt_timestamp(ts: &str) -> String {
+    let cleaned = ts.replace('.', ",");
+    let colon_count = cleaned.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        format!("00:{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+fn strip_vtt_tags(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_tag = false;
+    for ch in line.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}

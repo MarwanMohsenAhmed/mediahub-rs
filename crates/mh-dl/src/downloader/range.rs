@@ -1,0 +1,561 @@
+//! Byte-range probing, 1 MiB `.part` concurrent chunk downloading with `.part.meta`
+//! bitmap resume, strict HTTP 206 `Content-Range` validation, and single-stream fallback.
+
+use std::io::SeekFrom;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use mh_types::{classify_io_error, PluginError, PluginResult};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, RANGE};
+use tokio::fs::{self, OpenOptions};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::task::JoinSet;
+use tracing::{debug, warn};
+
+use crate::progress::DownloadProgress;
+
+use super::part_meta::PartMeta;
+use super::{emit_progress, Downloader, CHUNK_RETRY_BASE_MS, MAX_CHUNK_RETRIES, META_TMP_SEQ};
+
+/// Internal error classification for byte-range chunk execution.
+pub(crate) enum RangeRunError {
+    /// Server ignored `Range` (returned HTTP 200) before any chunks completed;
+    /// safe to fall back to single-stream download.
+    ServerIgnoredRange,
+    /// Transient or terminal error; caller must preserve `.part` and `.part.meta`.
+    Fatal(PluginError),
+}
+
+impl Downloader {
+    pub(crate) async fn probe_range_support(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        send_cookies: bool,
+    ) -> Option<u64> {
+        let resp = self
+            .client_for(send_cookies)
+            .head(url)
+            .headers(headers.clone())
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let accepts = resp
+            .headers()
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+        if !accepts {
+            return None;
+        }
+        resp.content_length().filter(|&len| len > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn download_concurrent_ranges(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        send_cookies: bool,
+        part_path: &Path,
+        meta_path: &Path,
+        total_len: u64,
+        existing_meta: Option<PartMeta>,
+        label: &str,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> Result<(), RangeRunError> {
+        if total_len == 0 {
+            return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
+                reason: "upstream reported 0-byte content length".to_string(),
+            }));
+        }
+
+        let default_chunk = self
+            .options
+            .chunk_size_bytes
+            .min((total_len / self.options.concurrency.max(1) as u64).max(256 * 1024))
+            .max(64 * 1024);
+
+        let meta = match existing_meta {
+            Some(m) if m.total_len == total_len && fs::metadata(part_path).await.is_ok() => m,
+            _ => PartMeta::new(total_len, default_chunk),
+        };
+        let chunk_size = meta.chunk_size;
+
+        // Immediately create/pre-allocate `.part` so bytes land directly on disk
+        // from the first network packet (real resume even on SIGINT/SIGKILL).
+        let prealloc = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(part_path)
+            .await
+            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+        let current_file_len = prealloc
+            .metadata()
+            .await
+            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?
+            .len();
+        if current_file_len != total_len {
+            if let Err(err) = prealloc.set_len(total_len).await {
+                drop(prealloc);
+                let classified = classify_io_error(err);
+                if matches!(classified, PluginError::DiskLimit { .. }) {
+                    let _ = fs::remove_file(part_path).await;
+                    let _ = fs::remove_file(meta_path).await;
+                }
+                return Err(RangeRunError::Fatal(classified));
+            }
+        }
+        drop(prealloc);
+        meta.save(meta_path).await.map_err(RangeRunError::Fatal)?;
+
+        let initial_done = meta.completed_bytes();
+        let meta_state = Arc::new(Mutex::new(meta));
+        let downloaded_total = Arc::new(AtomicU64::new(initial_done));
+        let semaphore = Arc::new(Semaphore::new(self.options.concurrency.max(1)));
+        let started_at = Instant::now();
+        let mut join_set = JoinSet::new();
+
+        let num_chunks = total_len.div_ceil(chunk_size) as usize;
+        for idx in 0..num_chunks {
+            let already_done = {
+                let guard = meta_state.lock().await;
+                guard.completed.get(idx).copied().unwrap_or(false)
+            };
+            if already_done {
+                continue;
+            }
+            let start = (idx as u64) * chunk_size;
+            let end = (start + chunk_size).min(total_len) - 1;
+            let expected_chunk_len = (end - start) + 1;
+
+            let permit = semaphore.clone().acquire_owned().await.map_err(|err| {
+                RangeRunError::Fatal(PluginError::Other(format!("semaphore closed: {err}")))
+            })?;
+            let client = self.client_for(send_cookies).clone();
+            let mut req_headers = headers.clone();
+            req_headers.insert(
+                RANGE,
+                HeaderValue::from_str(&format!("bytes={start}-{end}")).map_err(|err| {
+                    RangeRunError::Fatal(PluginError::Other(format!("invalid Range header: {err}")))
+                })?,
+            );
+            let url = url.to_string();
+            let part_path = part_path.to_path_buf();
+            let meta_path = meta_path.to_path_buf();
+            let counter = Arc::clone(&downloaded_total);
+            let meta_arc = Arc::clone(&meta_state);
+            let tx_clone = progress_tx.clone();
+            let label_owned = label.to_string();
+
+            join_set.spawn(async move {
+                let _permit = permit;
+                let mut attempt: u32 = 0;
+                loop {
+                    let mut written = 0u64;
+                    let attempt_res: Result<(), RangeRunError> = async {
+                        let resp = client
+                            .get(&url)
+                            .headers(req_headers.clone())
+                            .send()
+                            .await
+                            .map_err(|err| {
+                                RangeRunError::Fatal(PluginError::Network {
+                                    message: format!("range chunk {idx} request failed: {err}"),
+                                    status: err.status().map(|s| s.as_u16()),
+                                    retryable: true,
+                                })
+                            })?;
+                        let status = resp.status().as_u16();
+                        if status == 200 {
+                            return Err(RangeRunError::ServerIgnoredRange);
+                        }
+                        if status != 206 {
+                            return Err(RangeRunError::Fatal(PluginError::Network {
+                                message: format!("range chunk {idx} returned HTTP {status}"),
+                                status: Some(status),
+                                retryable: status >= 500 || status == 429,
+                            }));
+                        }
+
+                        // Strictly verify Content-Range bounds before writing any bytes into `.part`.
+                        validate_content_range(resp.headers(), start, end, total_len)
+                            .map_err(RangeRunError::Fatal)?;
+
+                        // Stream directly into `.part` at `start`.
+                        let mut file = OpenOptions::new()
+                            .write(true)
+                            .open(&part_path)
+                            .await
+                            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+                        file.seek(SeekFrom::Start(start))
+                            .await
+                            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+                        let mut stream = resp.bytes_stream();
+                        while let Some(buf) = stream.next().await {
+                            let buf = buf.map_err(|err| {
+                                RangeRunError::Fatal(PluginError::Network {
+                                    message: format!("range chunk {idx} stream failed: {err}"),
+                                    status: None,
+                                    retryable: true,
+                                })
+                            })?;
+                            if buf.is_empty() {
+                                continue;
+                            }
+                            if written + (buf.len() as u64) > expected_chunk_len {
+                                return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
+                                    reason: format!(
+                                        "range chunk {idx} exceeded expected length ({expected_chunk_len} bytes)"
+                                    ),
+                                }));
+                            }
+                            file.write_all(&buf)
+                                .await
+                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+                            let n = buf.len() as u64;
+                            written += n;
+                            let total_so_far = counter.fetch_add(n, Ordering::Relaxed) + n;
+                            emit_progress(
+                                &tx_clone,
+                                &label_owned,
+                                total_so_far,
+                                Some(total_len),
+                                started_at,
+                            );
+                        }
+                        file.flush()
+                            .await
+                            .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+
+                        if written != expected_chunk_len {
+                            return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
+                                reason: format!(
+                                    "range chunk {idx} truncated: got {written} bytes, expected {expected_chunk_len}"
+                                ),
+                            }));
+                        }
+
+                        let mut guard = meta_arc.lock().await;
+                        if let Some(slot) = guard.completed.get_mut(idx) {
+                            *slot = true;
+                        }
+                        guard.save(&meta_path).await.map_err(RangeRunError::Fatal)?;
+                        Ok(())
+                    }
+                    .await;
+
+                    match attempt_res {
+                        Ok(()) => return Ok(()),
+                        Err(RangeRunError::ServerIgnoredRange) => {
+                            if written > 0 {
+                                counter.fetch_sub(written, Ordering::Relaxed);
+                            }
+                            return Err(RangeRunError::ServerIgnoredRange);
+                        }
+                        Err(RangeRunError::Fatal(err)) => {
+                            if written > 0 {
+                                counter.fetch_sub(written, Ordering::Relaxed);
+                            }
+                            if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES {
+                                let delay = chunk_backoff(attempt);
+                                warn!(
+                                    chunk = idx,
+                                    attempt,
+                                    delay_ms = delay.as_millis() as u64,
+                                    error = %err,
+                                    "range chunk failed transiently; retrying"
+                                );
+                                tokio::time::sleep(delay).await;
+                                attempt += 1;
+                                continue;
+                            }
+                            return Err(RangeRunError::Fatal(err));
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut first_err: Option<RangeRunError> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                        join_set.abort_all();
+                    }
+                }
+                Err(join_err) if join_err.is_cancelled() && first_err.is_some() => {
+                    // Expected cancellation of sibling tasks after abort_all().
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(RangeRunError::Fatal(PluginError::Other(format!(
+                            "chunk task panicked: {join_err}"
+                        ))));
+                        join_set.abort_all();
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            // Only allow single-stream fallback if zero chunks were completed.
+            if matches!(err, RangeRunError::ServerIgnoredRange) {
+                let any_done = {
+                    let guard = meta_state.lock().await;
+                    guard.completed.iter().any(|&b| b)
+                };
+                if any_done {
+                    return Err(RangeRunError::Fatal(PluginError::Network {
+                        message: "server unexpectedly returned HTTP 200 mid-range download"
+                            .to_string(),
+                        status: Some(200),
+                        retryable: true,
+                    }));
+                }
+            }
+            return Err(err);
+        }
+
+        let all_done = {
+            let guard = meta_state.lock().await;
+            guard.completed.iter().all(|&b| b)
+        };
+        if !all_done {
+            return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
+                reason: "not all byte-range chunks completed".to_string(),
+            }));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn download_single_stream(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        send_cookies: bool,
+        part_path: &Path,
+        existing_len: u64,
+        total_hint: Option<u64>,
+        label: &str,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<Option<u64>> {
+        let mut req_headers = headers.clone();
+        if existing_len > 0 {
+            req_headers.insert(
+                RANGE,
+                HeaderValue::from_str(&format!("bytes={existing_len}-"))
+                    .map_err(|err| PluginError::Other(format!("invalid Range header: {err}")))?,
+            );
+        }
+        let resp = self
+            .client_for(send_cookies)
+            .get(url)
+            .headers(req_headers)
+            .send()
+            .await
+            .map_err(|err| PluginError::Network {
+                message: format!("download request failed: {err}"),
+                status: err.status().map(|s| s.as_u16()),
+                retryable: true,
+            })?;
+        let status = resp.status().as_u16();
+        if status == 416 && existing_len > 0 {
+            if let Some(total) = parse_content_range_total(resp.headers()) {
+                if total > 0 && existing_len == total {
+                    debug!(
+                        part = %part_path.display(),
+                        existing_len,
+                        "server returned 416 matching exact size; treating part as complete"
+                    );
+                    return Ok(Some(total));
+                }
+            }
+            return Err(PluginError::CorruptDownload {
+                reason: format!(
+                    "server returned HTTP 416 for existing .part ({existing_len} bytes) without matching Content-Range"
+                ),
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(PluginError::Network {
+                message: format!("download returned HTTP {status}"),
+                status: Some(status),
+                retryable: status >= 500 || status == 429,
+            });
+        }
+
+        let append = existing_len > 0 && status == 206;
+        if existing_len > 0 && status == 200 {
+            debug!("server ignored Range header (HTTP 200); restarting download from scratch");
+        }
+        let expected_total = resp
+            .content_length()
+            .filter(|&len| len > 0)
+            .map(|len| if append { len + existing_len } else { len })
+            .or(total_hint.filter(|&len| len > 0));
+
+        let mut file = if append {
+            OpenOptions::new().append(true).open(part_path).await?
+        } else {
+            fs::File::create(part_path).await?
+        };
+        let mut downloaded = if append { existing_len } else { 0 };
+        let started_at = Instant::now();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| PluginError::Network {
+                message: format!("download stream failed: {err}"),
+                status: None,
+                retryable: true,
+            })?;
+            if chunk.is_empty() {
+                continue;
+            }
+            if let Err(err) = file.write_all(&chunk).await {
+                let classified = classify_io_error(err);
+                if matches!(classified, PluginError::DiskLimit { .. }) {
+                    let _ = fs::remove_file(part_path).await;
+                }
+                return Err(classified);
+            }
+            downloaded += chunk.len() as u64;
+            emit_progress(&progress_tx, label, downloaded, expected_total, started_at);
+        }
+        if let Err(err) = file.flush().await {
+            let classified = classify_io_error(err);
+            if matches!(classified, PluginError::DiskLimit { .. }) {
+                let _ = fs::remove_file(part_path).await;
+            }
+            return Err(classified);
+        }
+
+        if downloaded == 0 {
+            return Err(PluginError::CorruptDownload {
+                reason: "upstream returned HTTP 200 with 0 bytes".to_string(),
+            });
+        }
+        if let Some(exp) = expected_total {
+            if downloaded != exp {
+                return Err(PluginError::CorruptDownload {
+                    reason: format!(
+                        "incomplete download: received {downloaded} bytes, expected {exp} bytes"
+                    ),
+                });
+            }
+        }
+        Ok(expected_total)
+    }
+}
+
+pub(crate) fn is_retryable_chunk_error(err: &PluginError) -> bool {
+    match err {
+        PluginError::Network {
+            retryable: true, ..
+        } => true,
+        PluginError::CorruptDownload { reason } => reason.contains("truncated"),
+        _ => false,
+    }
+}
+
+pub(crate) fn chunk_backoff(attempt: u32) -> Duration {
+    let shift = attempt.min(4);
+    let base_ms = CHUNK_RETRY_BASE_MS.saturating_mul(1u64 << shift);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let jitter_cap = (base_ms / 2).max(50);
+    let jitter_ms = nanos.wrapping_add(seq.wrapping_mul(37)) % jitter_cap;
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
+/// Validates that an HTTP `206 Partial Content` response carries a `Content-Range`
+/// header matching the requested byte span `bytes <start>-<end>/<total_len|*>`.
+pub(crate) fn validate_content_range(
+    headers: &HeaderMap,
+    expected_start: u64,
+    expected_end: u64,
+    expected_total: u64,
+) -> PluginResult<()> {
+    let raw = headers
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| PluginError::CorruptDownload {
+            reason: format!(
+                "HTTP 206 missing Content-Range header (expected bytes {expected_start}-{expected_end}/{expected_total})"
+            ),
+        })?;
+    let spec = raw
+        .trim()
+        .strip_prefix("bytes ")
+        .or_else(|| raw.trim().strip_prefix("BYTES "))
+        .ok_or_else(|| PluginError::CorruptDownload {
+            reason: format!("malformed Content-Range header '{raw}'"),
+        })?;
+    let (range_part, total_part) =
+        spec.split_once('/')
+            .ok_or_else(|| PluginError::CorruptDownload {
+                reason: format!("malformed Content-Range header '{raw}'"),
+            })?;
+    let (start_s, end_s) =
+        range_part
+            .split_once('-')
+            .ok_or_else(|| PluginError::CorruptDownload {
+                reason: format!("malformed Content-Range range '{raw}'"),
+            })?;
+    let got_start: u64 = start_s
+        .trim()
+        .parse()
+        .map_err(|_| PluginError::CorruptDownload {
+            reason: format!("invalid Content-Range start in '{raw}'"),
+        })?;
+    let got_end: u64 = end_s
+        .trim()
+        .parse()
+        .map_err(|_| PluginError::CorruptDownload {
+            reason: format!("invalid Content-Range end in '{raw}'"),
+        })?;
+    if got_start != expected_start || got_end != expected_end {
+        return Err(PluginError::CorruptDownload {
+            reason: format!(
+                "Content-Range mismatch: got bytes {got_start}-{got_end}, expected {expected_start}-{expected_end}"
+            ),
+        });
+    }
+    let total_trimmed = total_part.trim();
+    if total_trimmed != "*" {
+        let got_total: u64 = total_trimmed
+            .parse()
+            .map_err(|_| PluginError::CorruptDownload {
+                reason: format!("invalid Content-Range total in '{raw}'"),
+            })?;
+        if got_total != expected_total {
+            return Err(PluginError::CorruptDownload {
+                reason: format!(
+                    "Content-Range total mismatch: got {got_total}, expected {expected_total}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_content_range_total(headers: &HeaderMap) -> Option<u64> {
+    let val = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+    let (_, total_str) = val.rsplit_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
