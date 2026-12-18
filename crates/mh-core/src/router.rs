@@ -1,17 +1,103 @@
-//! O(1) domain router mapping normalized hostnames to [`mh_types::SitePlugin`] in
+//! O(1) domain router mapping normalized hostnames to [`mh_types::SitePlugin`] instances,
+//! plus fast URL normalization for bare YouTube IDs and schemeless URLs.
+
 use mh_types::{PluginError, PluginResult, SitePlugin};
 use std::collections::HashMap;
 use std::sync::Arc;
 use url::Url;
+
+/// Normalizes user-supplied media URLs and bare YouTube video IDs before routing.
+///
+/// - Bare 11-character YouTube IDs (e.g. `dQw4w9WgXcQ`) become `https://www.youtube.com/watch?v=<id>`.
+/// - Schemeless URLs with a domain/path (e.g. `youtube.com/watch?v=...`, `youtu.be/...`) get `https://`.
+/// - Already-schemed URLs (e.g. `https://...`, `ftp://...`) are returned verbatim for `DomainRouter`.
+/// - Empty strings, whitespace-containing text, and path traversal strings fail immediately.
+pub fn normalize_input_url(raw: &str) -> PluginResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PluginError::InvalidUrl(
+            ": relative URL without a base".to_string(),
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(PluginError::InvalidUrl(format!(
+            "{trimmed}: relative URL without a base"
+        )));
+    }
+    if trimmed.contains("://") {
+        return Ok(trimmed.to_string());
+    }
+    if is_bare_youtube_video_id(trimmed) {
+        return Ok(format!("https://www.youtube.com/watch?v={trimmed}"));
+    }
+    if looks_like_schemeless_url(trimmed) {
+        let candidate = format!("https://{trimmed}");
+        let parsed = Url::parse(&candidate)
+            .map_err(|err| PluginError::InvalidUrl(format!("{trimmed}: {err}")))?;
+        if parsed.host_str().is_some_and(|h| h.contains('.')) {
+            return Ok(candidate);
+        }
+    }
+    Err(PluginError::InvalidUrl(format!(
+        "{trimmed}: relative URL without a base"
+    )))
+}
+
+/// Normalizes channel/playlist browse targets (including bare `UC...`, `PL...`, `VL...`, `UU...`, `OL...` IDs).
+pub fn normalize_browse_url(raw: &str) -> PluginResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(PluginError::InvalidUrl(format!(
+            "{trimmed}: invalid browse target"
+        )));
+    }
+    if !trimmed.contains('/') && !trimmed.contains(':') {
+        if trimmed.starts_with("UC") && trimmed.len() >= 10 {
+            return Ok(format!("https://www.youtube.com/channel/{trimmed}"));
+        }
+        if let Some(pl) = trimmed.strip_prefix("VL") {
+            if !pl.is_empty() {
+                return Ok(format!("https://www.youtube.com/playlist?list={pl}"));
+            }
+        }
+        if (trimmed.starts_with("PL") || trimmed.starts_with("UU") || trimmed.starts_with("OL"))
+            && trimmed.len() >= 10
+        {
+            return Ok(format!("https://www.youtube.com/playlist?list={trimmed}"));
+        }
+    }
+    normalize_input_url(trimmed)
+}
+
+fn is_bare_youtube_video_id(s: &str) -> bool {
+    s.len() == 11
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn looks_like_schemeless_url(s: &str) -> bool {
+    if s.starts_with('.') || s.starts_with('/') || s.starts_with('\\') || s.contains("..") {
+        return false;
+    }
+    let host_part = s.split(['/', '?', '#']).next().unwrap_or("");
+    if host_part.is_empty() || !host_part.contains('.') {
+        return false;
+    }
+    host_part
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+}
+
 /// Fast hash-table domain router.
 ///
 /// Lookup normalizes the URL's host to lowercase and probes exact host matches
-/// first, then walks parent domain suffixes (e.g. `m.youtube.com` -> `youtube.com
+/// first, then walks parent domain suffixes (e.g. `m.youtube.com` -> `youtube.com`).
 /// Because DNS label depth is bounded by a small constant, routing is O(1).
 #[derive(Default)]
 pub struct DomainRouter {
     routes: HashMap<String, Arc<dyn SitePlugin>>,
 }
+
 impl DomainRouter {
     /// Creates an empty router.
     pub fn new() -> Self {
@@ -19,6 +105,7 @@ impl DomainRouter {
             routes: HashMap::new(),
         }
     }
+
     /// Registers all domains declared in `plugin.manifest().domains`.
     pub fn register(&mut self, plugin: Arc<dyn SitePlugin>) {
         for domain in &plugin.manifest().domains {
@@ -28,6 +115,7 @@ impl DomainRouter {
             }
         }
     }
+
     /// Resolves a URL to its handling plugin in O(1) time.
     pub fn resolve(&self, raw_url: &str) -> PluginResult<Arc<dyn SitePlugin>> {
         let parsed = Url::parse(raw_url)
@@ -42,7 +130,7 @@ impl DomainRouter {
                 return Ok(Arc::clone(plugin));
             }
         }
-        // 2. Walk parent domain suffixes (e.g. "www.youtube.com" -> "youtube.com"
+        // 2. Walk parent domain suffixes (e.g. "www.youtube.com" -> "youtube.com").
         let mut slice = normalized.as_str();
         while let Some(dot_idx) = slice.find('.') {
             slice = &slice[dot_idx + 1..];
@@ -57,11 +145,13 @@ impl DomainRouter {
         }
         Err(PluginError::UnsupportedDomain(normalized))
     }
+
     /// Returns the number of domain routes currently indexed.
     pub fn route_count(&self) -> usize {
         self.routes.len()
     }
 }
+
 fn normalize_domain(domain: &str) -> String {
     domain
         .trim()
@@ -69,12 +159,14 @@ fn normalize_domain(domain: &str) -> String {
         .trim_end_matches('.')
         .to_ascii_lowercase()
 }
+
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
     use mh_types::{Capabilities, ExtractResult, FeedPage, HostServices, PluginManifest};
 
     use super::*;
+
     struct DummyPlugin {
         manifest: PluginManifest,
     }
@@ -92,6 +184,7 @@ mod tests {
             }
         }
     }
+
     #[async_trait]
     impl SitePlugin for DummyPlugin {
         fn manifest(&self) -> &PluginManifest {
@@ -124,6 +217,7 @@ mod tests {
             Err(PluginError::Other("not implemented".to_string()))
         }
     }
+
     #[test]
     fn resolves_exact_and_subdomain_routes() -> Result<(), Box<dyn std::error::Error>> {
         let mut router = DomainRouter::new();
@@ -144,6 +238,30 @@ mod tests {
         assert!(matches!(err, Err(PluginError::UnsupportedDomain(_))));
         let bad = router.resolve("not-a-valid-url");
         assert!(matches!(bad, Err(PluginError::InvalidUrl(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_bare_youtube_ids_and_schemeless_urls() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            normalize_input_url("dQw4w9WgXcQ")?,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            normalize_input_url("youtube.com/watch?v=dQw4w9WgXcQ")?,
+            "https://youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            normalize_input_url("youtu.be/dQw4w9WgXcQ")?,
+            "https://youtu.be/dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            normalize_input_url("ftp://example.com/x")?,
+            "ftp://example.com/x"
+        );
+        assert!(normalize_input_url("").is_err());
+        assert!(normalize_input_url("not a url").is_err());
+        assert!(normalize_input_url("../../etc/passwd").is_err());
         Ok(())
     }
 }

@@ -20,7 +20,7 @@ pub struct SubtitleTrack {
     pub name: String,
     /// Upstream caption track URL.
     pub url: String,
-    /// `true` for automatic speech recognition (ASR) captions; `false` for manual tracks.
+    /// `true` for automatic speech recognition (ASR) or auto-translated captions; `false` for manual tracks.
     pub is_auto: bool,
     /// Default file extension/format (e.g. `"vtt"`).
     pub ext: String,
@@ -59,7 +59,7 @@ pub struct FormatProvenance {
 /// A single downloadable or playable stream variant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaFormat {
-    /// Upstream format identifier (e.g. YouTube `itag` like `"251"` or `"137"`).
+    /// Upstream format identifier (e.g. YouTube `itag` like `"251"`, `"137"`, `"140-drc"`, or `"251-0"`).
     pub format_id: String,
     /// Direct stream or manifest URL.
     pub url: String,
@@ -91,6 +91,24 @@ pub struct MediaFormat {
     pub has_audio: bool,
     /// Whether `url` points to an HLS playlist (`.m3u8`) rather than a single media file.
     pub is_hls: bool,
+    /// BCP-47 language code for multi-audio/dubbed tracks (e.g. `"en"`, `"es-US"`).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Upstream multi-audio track identifier (e.g. `"en.4"`).
+    #[serde(default)]
+    pub audio_track_id: Option<String>,
+    /// `true` when upstream marks this audio track as the default/original language track.
+    #[serde(default)]
+    pub is_default_audio: bool,
+    /// `true` when upstream marks this audio stream as Dynamic Range Compression (`isDrc`).
+    #[serde(default)]
+    pub is_drc: bool,
+    /// Whether `mh-dl` may send browser/session cookies when downloading this format.
+    ///
+    /// Formats extracted by cookieless native clients (`VISIONOS`, `IOS_PRODUCER`, `ANDROID_VR`)
+    /// set this to `false` to preserve client-scoped cookie isolation during download.
+    #[serde(default)]
+    pub send_cookies: bool,
     /// Required HTTP headers to send when downloading this format.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,

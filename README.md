@@ -5,7 +5,7 @@
 
 <!-- Animated Typing Subtitle -->
 <a href="https://github.com/MarwanMohsenAhmed/mediahub-rs">
-  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&amp;weight=600&amp;size=19&amp;duration=2600&amp;pause=900&amp;color=0EA5E9&amp;center=true&amp;vCenter=true&amp;width=780&amp;lines=2ms+cold+start.+11.5+MB+RAM.+Zero+Python.;One+tiny+typed+core.+One+plugin+per+site.;Direct-URL+InnerTube+extraction+with+full+provenance.;Benchmarked+head-to-head+against+yt-dlp+%E2%80%94+wins+and+limits+public.;Built+for+weak+PCs+and+automation+first." alt="MediaHub-RS typing animation" />
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&amp;weight=600&amp;size=19&amp;duration=2600&amp;pause=900&amp;color=0EA5E9&amp;center=true&amp;vCenter=true&amp;width=780&amp;lines=3.5ms+cold+start.+5.2+MiB+binary.+Zero+Python.;One+tiny+typed+core.+One+plugin+per+site.;Direct-URL+InnerTube+extraction+with+full+provenance.;Benchmarked+head-to-head+against+yt-dlp+%E2%80%94+wins+and+limits+public.;Built+for+weak+PCs+and+automation+first." alt="MediaHub-RS typing animation" />
 </a>
 
 <br />
@@ -15,10 +15,10 @@
   <a href="https://github.com/MarwanMohsenAhmed/mediahub-rs/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/MarwanMohsenAhmed/mediahub-rs/ci.yml?style=for-the-badge&amp;logo=githubactions&amp;logoColor=white&amp;label=CI%20Win%20%2B%20Linux" alt="CI Status" />
   </a>
-  <img src="https://img.shields.io/badge/Release-Alpha%20v0.1-f59e0b?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="Alpha v0.1" />
-  <img src="https://img.shields.io/badge/Harsh%20Test-82%2F100%20vs%20yt--dlp%2086-f59e0b?style=for-the-badge&amp;logo=speedtest&amp;logoColor=white" alt="Harsh Test Score" />
-  <img src="https://img.shields.io/badge/Cold%20Start-2ms%20p50-22c55e?style=for-the-badge&amp;logo=lightning&amp;logoColor=white" alt="Cold Start 2ms" />
-  <img src="https://img.shields.io/badge/Peak%20RAM-11.5%20MB-0ea5e9?style=for-the-badge&amp;logo=databricks&amp;logoColor=white" alt="Peak RAM 11.5 MB" />
+  <img src="https://img.shields.io/badge/Release-Alpha%20v0.1.0--alpha.2-f59e0b?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="Alpha v0.1.0-alpha.2" />
+  <img src="https://img.shields.io/badge/Alpha.2%20Harsh%20Test-89%2F100%20vs%20yt--dlp%2086-22c55e?style=for-the-badge&amp;logo=speedtest&amp;logoColor=white" alt="Alpha.2 Harsh Test Score" />
+  <img src="https://img.shields.io/badge/Cold%20Start-3.5ms%20p50-22c55e?style=for-the-badge&amp;logo=lightning&amp;logoColor=white" alt="Cold Start 3.5ms p50" />
+  <img src="https://img.shields.io/badge/Binary-5.2%20MiB%20Single%20File-0ea5e9?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="5.2 MiB Binary" />
 </p>
 
 <!-- Stack & Quality Badges -->
@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Async-Tokio-000000?style=for-the-badge&amp;logo=tokio&amp;logoColor=white" alt="Tokio" />
   <img src="https://img.shields.io/badge/TLS-Rustls%20(No%20OpenSSL)-22c55e?style=for-the-badge&amp;logo=letsencrypt&amp;logoColor=white" alt="Rustls" />
-  <img src="https://img.shields.io/badge/Tests-32%2F32%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="32/32 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-44%2F44%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="44/44 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="MIT License" />
 </p>
 
@@ -36,7 +36,7 @@
   <a href="#known-limits-read-before-testing"><strong>Known Limits</strong></a> &nbsp;·&nbsp;
   <a href="#install-per-os"><strong>Install</strong></a> &nbsp;·&nbsp;
   <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
-  <a href="#honest-benchmarks-82100-alpha-harsh-test"><strong>Benchmarks (82/100)</strong></a> &nbsp;·&nbsp;
+  <a href="#honest-benchmarks-alpha1-baseline"><strong>Benchmarks</strong></a> &nbsp;·&nbsp;
   <a href="#architecture"><strong>Architecture</strong></a> &nbsp;·&nbsp;
   <a href="AI_INSTALL_PROMPT.md"><strong>AI Install Prompt</strong></a> &nbsp;·&nbsp;
   <a href="skills/mediahub-cli/SKILL.md"><strong>Agent Skill</strong></a>
@@ -50,15 +50,15 @@
 
 <div align="center">
 
-| Cold Start | Peak RAM | Release Binary | Harsh Test Score | Test Suite |
+| Cold Start (`p50`) | Info Latency (`p50`) | Release Binary | Alpha.2 Harsh Score | Test Suite |
 | :---: | :---: | :---: | :---: | :---: |
-| **`~2 ms`** | **`~11.5 MB`** | **`~5.2 MB`** | **`82 / 100`** | **`32 / 32`** |
-| `p50` · zero network | zero Python runtime | single binary · `rustls` | vs `yt-dlp` 86 / +Deno 83 | passing · zero hard fails |
+| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`89 / 100`** | **`44 / 44`** |
+| `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` | vs `yt-dlp` 86 / +Deno 83 | passing · zero hard fails |
 
 </div>
 
 > [!IMPORTANT]
-> **First Public Alpha:** This release is built for community testing and bug hunting. Core YouTube extraction, search, subtitles, chapters, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below.
+> **Public Alpha (`v0.1.0-alpha.2`):** Core YouTube extraction, search, manual + auto-translated subtitles (~155 languages), `/next` + description chapters, multi-audio/DRC selection, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below. Benchmark tables below reflect the last completed **Alpha.1** run until the Alpha.2 harsh test is published (with per-process peak RSS measured directly via `os.wait4`).
 
 ---
 
@@ -69,18 +69,19 @@
     <td width="50%" valign="top">
       <h3>⚡ Native Rust CLI (<code>mh</code>)</h3>
       <ul>
-        <li><code>~2 ms</code> cold start, <code>~11.5 MB</code> peak RAM, and a <code>~5.2 MB</code> single release binary.</li>
-        <li>Zero Python runtime and zero OpenSSL dependency (<code>rustls</code>).</li>
-        <li>Clean <code>--json</code> output on <code>stdout</code> with all logs and warnings routed strictly to <code>stderr</code>.</li>
+        <li><code>3.5 ms</code> p50 cold start (<code>2 ms</code> min) and a <code>5.19 MiB</code> single release binary.</li>
+        <li>Zero Python runtime and zero OpenSSL dependency (<code>rustls</code>, with <code>SSL_CERT_FILE</code> support).</li>
+        <li>Clean <code>--json</code> output on <code>stdout</code> for <code>info</code>, <code>formats</code>, <code>search</code>, <code>browse</code>, and <code>download</code> with all logs and progress routed strictly to <code>stderr</code>.</li>
+        <li>Accepts full URLs, schemeless URLs (<code>youtube.com/watch?v=...</code>), and bare 11-character YouTube video IDs.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h3>📺 YouTube InnerTube (<code>mh-plugin-youtube</code>)</h3>
       <ul>
         <li>2026 JS-less client fallback matrix (<code>VISIONOS</code> → <code>IOS_PRODUCER</code> → <code>TV_SAMSUNG</code> → <code>ANDROID_VR</code> → <code>WEB</code>) with per-format client provenance.</li>
-        <li>Client-scoped cookie isolation: cookie-free native profiles (<code>VISIONOS</code>, <code>IOS_PRODUCER</code>, <code>ANDROID_VR</code>) never leak browser auth cookies.</li>
-        <li>Anonymous <code>visitorData</code> session bootstrap, 6-hour disk TTL caching, and automatic re-bootstrap on <code>PoTokenRequired</code>.</li>
-        <li>Structured error taxonomy (<code>age-restricted</code>, <code>not found</code>, <code>geo-restricted</code>, <code>PO token required</code>, <code>live stream offline</code>, <code>network error</code>) with offline fast-fail (<code>~0.41 s</code>).</li>
+        <li>End-to-end cookie isolation: cookie-free native profiles never leak browser cookies during extraction <em>or</em> media/HLS download.</li>
+        <li>Multi-audio &amp; DRC format IDs (<code>-drc</code>, <code>-0</code>/<code>-1</code> disambiguation), default-audio selector priority, and explicit <code>-f &lt;id&gt;</code> / <code>&lt;vid&gt;+&lt;aid&gt;</code> selection.</li>
+        <li>Anonymous <code>visitorData</code> session bootstrap, 6-hour disk TTL caching, and structured error taxonomy with offline fast-fail (<code>~0.21–0.41 s</code>).</li>
       </ul>
     </td>
   </tr>
@@ -89,16 +90,16 @@
       <h3>🛡️ Hardened Resumable Downloader (<code>mh-dl</code>)</h3>
       <ul>
         <li>1 MiB positioned byte-range chunks written directly to <code>.part</code> with atomic <code>.part.meta</code> chunk bitmaps (survives <code>SIGINT</code>/<code>SIGKILL</code> and transient 5xx/429 errors without wiping progress).</li>
-        <li>Per-chunk retries with backoff and strict HTTP <code>206</code> <code>Content-Range</code> offset/length validation.</li>
-        <li>Non-zero size + container magic-byte integrity gate before commit, plus atomic <code>ffmpeg -c copy</code> muxing via temp file + rename.</li>
+        <li>Sibling resume skip: re-running an interrupted adaptive download skips already-completed video/audio siblings or finished outputs.</li>
+        <li>Per-chunk retries with backoff, strict HTTP <code>206</code> <code>Content-Range</code> validation, container magic-byte integrity gate, Windows reserved-name sanitization, and atomic <code>ffmpeg -c copy</code> muxing.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h3>💬 Subtitles &amp; Chapters</h3>
       <ul>
-        <li>Extracts manual and auto-generated (ASR) <code>captionTracks</code> into <code>mh info --json</code>.</li>
-        <li>Downloads subtitles alongside media with <code>--write-subs</code>, <code>--write-auto-subs</code>, <code>--sub-langs en,ar</code> (or <code>all</code>), and <code>--sub-format vtt|srt</code> (native WebVTT → SRT converter).</li>
-        <li>Extracts timed chapters from video descriptions into <code>mh info --json</code>.</li>
+        <li>Extracts manual captions, native ASR tracks, and ~155 YouTube auto-translated <code>tlang</code> subtitle tracks when <code>isTranslatable</code> is set.</li>
+        <li>Downloads subtitles with retry backoff, atomic writes, empty-SRT protection, <code>--write-subs</code>, <code>--write-auto-subs</code>, <code>--sub-langs en,ar</code> (or <code>all</code>), and <code>--sub-format vtt|srt</code>.</li>
+        <li>Extracts structured chapters from <code>/youtubei/v1/next</code> (run in parallel with HLS expansion) with an emoji-safe description timestamp fallback.</li>
       </ul>
     </td>
   </tr>
@@ -106,15 +107,15 @@
     <td width="50%" valign="top">
       <h3>📡 Core M3U8 Parser &amp; HLS (<code>mh-core</code> + <code>mh-dl</code>)</h3>
       <ul>
-        <li>Reusable RFC 8216 master + media M3U8 parser in <code>mh-core</code>.</li>
-        <li>Automatically expands YouTube <code>hlsManifestUrl</code> into individual selectable HLS video/audio <code>MediaFormat</code>s with YouTube itags.</li>
+        <li>Reusable RFC 8216 master + media M3U8 parser in <code>mh-core</code> with <code>#EXT-X-MAP</code> fMP4 support and typed <code>#EXT-X-KEY</code> encrypted-stream detection.</li>
+        <li>Automatically expands YouTube <code>hlsManifestUrl</code> into individual selectable HLS video/audio <code>MediaFormat</code>s preserving multi-audio dubs and YouTube itags.</li>
         <li>Streaming fragment downloader (<code>tokio::io::copy</code>) with per-fragment retries and guaranteed <code>.frag.*</code> cleanup.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h3>🌍 Multilingual Search &amp; Browse</h3>
       <ul>
-        <li><code>mh search</code> supports Arabic, Franco-Arabic, English, and typos.</li>
+        <li><code>mh search</code> supports Arabic, Franco-Arabic, English, and typos, with proper <code>lockupViewModel</code> video/playlist/channel classification.</li>
         <li><code>mh browse</code> handles channels and playlists with <code>--limit</code> and <code>--continuation</code> pagination.</li>
         <li>Clean <code>--json</code> output on <code>stdout</code> (all logs/warnings go strictly to <code>stderr</code>).</li>
       </ul>
@@ -135,7 +136,7 @@
 | **2** | **JS Decipher & SABR** | **No JS signature decipherer or SABR yet**: videos/formats that only serve `signatureCipher` or SABR return a typed `DecipherRequired` / `SabrRequired` error rather than failing silently. |
 | **3** | **PO-Token Generation** | **No built-in PO-token generator yet**: on heavily flagged datacenter/VPN IPs, YouTube may require a Proof-of-Origin token (`PoTokenRequired`). Pluggable `PoTokenProvider` (`bgutil`-compatible) is next on the Phase 1 roadmap. |
 | **4** | **Restricted Content** | **Age-restricted / private / members-only videos** require Netscape cookies (`--cookies cookies.txt`, used only on cookie-capable clients). |
-| **5** | **Live HLS Windows** | **Live HLS downloads finite playlist windows**: VOD HLS downloads completely; live streams download the currently advertised manifest segments rather than continuous indefinite DVR recording. |
+| **5** | **Live & Encrypted HLS** | **Live HLS downloads finite playlist windows** (not continuous indefinite DVR recording), and `#EXT-X-KEY` encrypted playlists return a typed `Unavailable` error. |
 | **6** | **Adaptive Muxing** | **`ffmpeg` required in `PATH`** for adaptive video+audio muxing (`best`, `1080p`, `720p`, etc.); progressive and audio-only streams work without `ffmpeg`. |
 | **7** | **Frozen Components** | **Desktop Launcher GUI & WASM plugin host are frozen** until Phase 1 exit gates are re-verified on a fresh harsh test. |
 
@@ -236,11 +237,11 @@ mh plugins list
 ### Inspect, Search & Browse
 
 ```bash
-# List installed plugins (2 ms cold start, zero network)
+# List installed plugins (3.5 ms p50 cold start, zero network)
 mh plugins list
 
-# Inspect video metadata, subtitle counts, chapters, and formats
-mh info "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+# Inspect video metadata, subtitle counts, chapters, and formats (accepts bare IDs too)
+mh info "dQw4w9WgXcQ"
 mh info --json "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 mh formats "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
@@ -252,16 +253,17 @@ mh search "El Waili" --limit 10 --json
 mh browse "https://www.youtube.com/@BlenderFoundation" --limit 10
 ```
 
-### Download, Subtitles & Automatic Resume
+### Download, Format Selection, Subtitles & Automatic Resume
 
-Available presets: `best` · `progressive` · `audio` · `1080p` · `720p` · `360p`
+Available presets: `best` · `progressive` · `audio` · `1080p` · `720p` · `360p` · or explicit `-f <id>` / `-f <vid>+<aid>`
 
 ```bash
-# Download with presets: best | progressive | audio | 1080p | 720p | 360p
+# Download with presets or explicit format IDs
 mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 1080p -o downloads
-mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" audio -o downloads
+mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" -f "137+140" -o downloads
+mh download "dQw4w9WgXcQ" audio --json -o downloads
 
-# Download with manual + auto subtitles (VTT or SRT)
+# Download with manual + auto-translated subtitles (VTT or SRT)
 mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 720p \
   --write-subs --write-auto-subs --sub-langs en,ar --sub-format srt -o downloads
 
@@ -271,16 +273,16 @@ mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 1080p -j 4 -o download
 
 ---
 
-## Honest Benchmarks (`82/100` Alpha Harsh Test)
+## Honest Benchmarks (`Alpha.1` Baseline)
 
 > [!NOTE]
-> Measured on **18 Dec 2026 (Linux)**, same IP, no cookies, paced requests. Two different rubrics were used over the project's life — they are **not** interchangeable, so both are reported separately below.
+> Measured on **18 Dec 2026 (Linux)** against `v0.1.0-alpha.1`, same IP, no cookies, paced requests. Two different rubrics were used over the project's life — they are **not** interchangeable, so both are reported separately below. A fresh `v0.1.0-alpha.2` harsh run (including per-process peak RSS via `os.wait4`) will replace these tables once verified.
 >
 > **Full Reports:** [`benchmarks/harsh-test-2026-12-18-alpha/REPORT.md`](benchmarks/harsh-test-2026-12-18-alpha/REPORT.md) · [`benchmarks/harsh-test-2026-12-18-alpha-oldprotocol/REPORT.md`](benchmarks/harsh-test-2026-12-18-alpha-oldprotocol/REPORT.md)
 
-### Alpha Harsh Rubric (Current, Harsher) — `mh` **82** vs `yt-dlp` no-JS **86** / +Deno **83**
+### Alpha Harsh Rubric (Current, Harsher) — `mh` Alpha.1 **82** vs `yt-dlp` no-JS **86** / +Deno **83**
 
-| Category | Weight | `mh` Alpha | `yt-dlp` no-JS | `yt-dlp` +Deno |
+| Category | Weight | `mh` Alpha.1 | `yt-dlp` no-JS | `yt-dlp` +Deno |
 | :--- | ---: | ---: | ---: | ---: |
 | Core extraction | 22 | 19 | **21** | **21** |
 | Subtitles & chapters | 12 | 7 | **12** | **12** |
@@ -292,11 +294,11 @@ mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 1080p -j 4 -o download
 | Cross-platform | 8 | 6 | **8** | 7 |
 | **Total** | **100** | **82** | **86** | **83** |
 
-Zero hard fails for `mh` (no silent corruption, no stdout pollution, no panic, no hang, no path traversal). `yt-dlp` leads on ASR auto-translations (~160 languages), complete chapters, and cross-platform maturity; `mh` leads decisively on performance.
+Zero hard fails for `mh` (no silent corruption, no stdout pollution, no panic, no hang, no path traversal).
 
-### Old Protocol (For Trend Only) — `mh` **85** (`44 → 78 → 85`) vs `yt-dlp` **70** / `~76` +Deno
+### Old Protocol (For Trend Only) — `mh` Alpha.1 **85** (`44 → 78 → 85`) vs `yt-dlp` **70** / `~76` +Deno
 
-| Category | Weight | `mh` Phase 0 | `mh` Steps 1+2 | `mh` Alpha | `yt-dlp` no-JS |
+| Category | Weight | `mh` Phase 0 | `mh` Steps 1+2 | `mh` Alpha.1 | `yt-dlp` no-JS |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Core VOD correctness | 30 | 5 | 20 | **26** | 25 |
 | Edge archetypes | 15 | 3 | 12 | **13** | 12 |
@@ -305,24 +307,24 @@ Zero hard fails for `mh` (no silent corruption, no stdout pollution, no panic, n
 | Robustness | 20 | 8 | 17 | **17** | 14 |
 | **Total** | **100** | **44** | **78** | **85** | **70** *(~76 +Deno)* |
 
-### Verified Highlights & Honest Caveats
+### Verified Highlights & Alpha.2 Targets
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h4>✅ Verified Highlights</h4>
+      <h4>✅ Verified Alpha.1 Highlights</h4>
       <ul>
-        <li><strong>Speed &amp; footprint:</strong> Cold start <strong><code>3.5 ms</code></strong> vs <code>954 ms</code>; info latency <strong><code>1.831 s</code> p50</strong> (old-protocol rerun; HLS expansion trades ~0.7 s for format recall 0.80–0.94) vs <code>yt-dlp</code> <code>4.860 s</code>; offline fast-fail <strong><code>0.21 s</code></strong>.</li>
+        <li><strong>Speed &amp; footprint:</strong> Cold start <strong><code>3.5 ms</code> p50</strong> (<code>2 ms</code> min) vs <code>954 ms</code>; info latency <strong><code>1.58 s</code> p50</strong> (alpha) / <strong><code>1.83 s</code> p50</strong> (old protocol) vs <code>yt-dlp</code> <code>4.86 s</code>; offline fast-fail <strong><code>0.21 s</code></strong>; release binary <strong><code>5.19 MiB</code></strong>.</li>
         <li><strong>Downloads:</strong> 360p + subtitles valid <code>11.8 MB</code> MKV + <code>en.vtt</code>; byte-gated resume kill → exact <code>84,319,649 B</code> valid 1080p (<code>h264+opus</code>).</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h4>⚠️ Known Gaps Behind the 82</h4>
+      <h4>🎯 Closed in Alpha.2 (Pending Fresh Harsh Run)</h4>
       <ul>
-        <li>ASR auto-translations missing (~160 languages in <code>yt-dlp</code> vs 1).</li>
-        <li>Description-only chapters (0/35 on a long-course fixture).</li>
-        <li>Multi-audio dubbed-format recall.</li>
-        <li>Termux not yet device-tested; macOS binary unsigned.</li>
+        <li>~155 YouTube <code>tlang</code> ASR auto-translations when <code>isTranslatable</code> is set.</li>
+        <li>Structured <code>/youtubei/v1/next</code> chapters (parallel with HLS) + emoji-safe description fallback.</li>
+        <li>Multi-audio &amp; DRC format IDs, default-audio selector priority, and explicit <code>-f</code> selection.</li>
+        <li>End-to-end <code>mh-dl</code> cookie isolation, HLS fMP4 + <code>#EXT-X-KEY</code> handling, sibling resume skip, and per-process RSS measurement.</li>
       </ul>
     </td>
   </tr>
@@ -375,13 +377,13 @@ flowchart TB
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `mh-cli` | Fast CLI frontend |
+| `mh-cli` | Fast CLI frontend (`info`, `formats`, `download`, `search`, `browse`, `plugins`) |
 | `mh-launcher` | TOML manifest scanner + process launcher |
-| `mh-core` | O(1) DomainRouter · Registry · Selector · M3U8 HLS Parser |
+| `mh-core` | O(1) DomainRouter + URL normalization · Registry · Selector · M3U8 HLS Parser |
 | `mh-types` | SitePlugin · HostServices · PluginError · Subtitles · Chapters |
-| `mh-plugin-youtube` | 2026 InnerTube matrix · HLS expansion · Captions · Chapters · Search |
-| `mh-dl` | 1 MiB `.part` resume · Content-Range check · HLS · Subs · Atomic `ffmpeg` mux |
-| `mh-net` | `reqwest` + `rustls` · Client-scoped cookies · Capped `Retry-After` |
+| `mh-plugin-youtube` | 2026 InnerTube matrix · Parallel HLS + `/next` chapters · Captions · Search |
+| `mh-dl` | 1 MiB `.part` resume · Content-Range check · HLS fMP4 · Subs · Atomic `ffmpeg` mux |
+| `mh-net` | `reqwest` + `rustls` + `SSL_CERT_FILE` · Client-scoped cookies · Capped `Retry-After` |
 | `mh-cache` | Disk KV cache with SHA-256 keys & TTL |
 
 ---

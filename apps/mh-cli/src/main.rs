@@ -15,6 +15,7 @@ use mh_dl::{DownloadOptions, DownloadPhase, DownloadProgress, Downloader};
 use mh_net::{CookieJar, NetClient, NetConfig, NetHost};
 use mh_plugin_youtube::YouTubePlugin;
 use mh_types::MediaFormat;
+use serde_json::json;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,7 +29,7 @@ use tracing_subscriber::EnvFilter;
     version,
     about = "MediaHub — fast, plugin-based Rust media extractor and downloader",
     long_about = "MediaHub (mh) is a fast, native Rust media extraction engine and CLI.\n\nAll machine-readable --json output is written cleanly to stdout;\nprogress bars, warnings, and debug logs are always written to stderr.",
-    after_help = "EXAMPLES:\n  mh info \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh formats \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh search \"El Waili\" --limit 5\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p -o downloads\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 720p --write-subs --sub-langs en,ar --sub-format srt"
+    after_help = "EXAMPLES:\n  mh info \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh info dQw4w9WgXcQ\n  mh formats \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh search \"El Waili\" --limit 5\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p -o downloads\n  mh download dQw4w9WgXcQ -f 137+251 -o downloads\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 720p --write-subs --sub-langs en,ar --sub-format srt"
 )]
 struct Cli {
     /// Path to a Netscape cookies.txt file (only sent to cookie-capable clients).
@@ -55,10 +56,10 @@ struct Cli {
 enum Commands {
     /// Fetch and display video metadata, formats count, subtitles, and chapters.
     #[command(
-        after_help = "EXAMPLE:\n  mh info --json \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\""
+        after_help = "EXAMPLE:\n  mh info --json \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh info dQw4w9WgXcQ"
     )]
     Info {
-        /// Video URL or 11-character YouTube video ID.
+        /// Video URL, schemeless URL, or 11-character YouTube video ID.
         url: String,
     },
     /// List all extracted stream formats (direct + expanded HLS) with client provenance.
@@ -66,7 +67,7 @@ enum Commands {
         after_help = "EXAMPLE:\n  mh formats \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\""
     )]
     Formats {
-        /// Video URL or 11-character YouTube video ID.
+        /// Video URL, schemeless URL, or 11-character YouTube video ID.
         url: String,
     },
     /// Search a plugin (default: youtube) for videos, channels, and playlists.
@@ -102,15 +103,18 @@ enum Commands {
     },
     /// Download media with automatic .part resume, HLS support, and optional subtitles.
     #[command(
-        long_about = "Download a media URL using a format preset.\n\nPresets:\n  best         Highest-resolution video + best audio (ffmpeg -c copy mux)\n  progressive  Single pre-muxed video+audio stream (no ffmpeg required)\n  audio        Best audio-only stream (Opus preferred over M4A)\n  <height>p    Cap resolution, e.g. 2160p, 1080p, 720p, 480p, 360p\n\nInterrupted downloads preserve .part and .part.meta (1 MiB chunk bitmap)\nand resume automatically on rerun unless --no-resume is passed.",
-        after_help = "EXAMPLES:\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p -o downloads\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" audio -o music\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 720p --write-subs --write-auto-subs --sub-langs en,ar --sub-format srt"
+        long_about = "Download a media URL using a format preset or explicit format IDs.\n\nPresets & Selectors:\n  best         Highest-resolution video + best default-language audio (ffmpeg -c copy mux)\n  progressive  Single pre-muxed video+audio stream (no ffmpeg required)\n  audio        Best default-language audio-only stream (Opus preferred over M4A)\n  <height>p    Cap resolution, e.g. 2160p, 1080p, 720p, 480p, 360p\n  <id>         Explicit single format ID from `mh formats` (e.g. 18, 251, 140-drc)\n  <vid>+<aid>  Explicit adaptive video+audio pair (e.g. 137+251, 248+251-0)\n\nInterrupted downloads preserve .part and .part.meta (1 MiB chunk bitmap)\nand resume automatically on rerun unless --no-resume is passed.",
+        after_help = "EXAMPLES:\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p -o downloads\n  mh download dQw4w9WgXcQ -f 137+251 -o downloads\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" audio -o music\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 720p --write-subs --write-auto-subs --sub-langs en,ar --sub-format srt"
     )]
     Download {
-        /// Media URL or 11-character YouTube video ID.
+        /// Media URL, schemeless URL, or 11-character YouTube video ID.
         url: String,
-        /// Format selection preset: best, progressive, audio, or <height>p (default: best).
+        /// Format selection preset or explicit ID: best, progressive, audio, <height>p, <id>, or <vid>+<aid>.
         #[arg(default_value = "best")]
         preset: String,
+        /// Explicit format selector (overrides positional preset; e.g. `-f 137+251` or `-f 251`).
+        #[arg(short = 'f', long = "format", value_name = "SPEC")]
+        format: Option<String>,
         /// Output directory (created automatically if missing; default: current directory).
         #[arg(short, long, default_value = ".", value_name = "DIR")]
         output: PathBuf,
@@ -126,7 +130,7 @@ enum Commands {
         /// Download manual (creator-uploaded) subtitle tracks alongside the media.
         #[arg(long)]
         write_subs: bool,
-        /// Download auto-generated (ASR) subtitle tracks alongside the media.
+        /// Download auto-generated (ASR / auto-translated) subtitle tracks alongside the media.
         #[arg(long)]
         write_auto_subs: bool,
         /// Comma-separated subtitle language codes (e.g. "en,ar" or "all"; default: "en").
@@ -136,7 +140,7 @@ enum Commands {
         #[arg(long, default_value = "vtt", value_name = "FMT")]
         sub_format: String,
     },
-    /// Inspect registered site plugins and their capabilities (offline, 2 ms).
+    /// Inspect registered site plugins and their capabilities (offline).
     Plugins {
         #[command(subcommand)]
         action: PluginCommands,
@@ -281,8 +285,8 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("{} ({})\n", result.item.title, result.item.id);
                 println!(
-                    "{:<6} {:<6} {:<10} {:<12} {:<16} {:<14} {:<10} CLIENT",
-                    "ID", "EXT", "RES", "TYPE", "VCODEC", "ACODEC", "BITRATE"
+                    "{:<12} {:<6} {:<10} {:<12} {:<16} {:<14} {:<10} {:<12} CLIENT",
+                    "ID", "EXT", "RES", "TYPE", "VCODEC", "ACODEC", "BITRATE", "LANG"
                 );
                 for fmt in &result.item.formats {
                     print_format_row(fmt);
@@ -342,6 +346,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Download {
             url,
             preset,
+            format,
             output,
             concurrency,
             ffmpeg,
@@ -351,46 +356,17 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             sub_langs,
             sub_format,
         } => {
-            let parsed_preset = FormatPreset::parse(&preset)?;
+            let selector_str = format.as_deref().unwrap_or(&preset);
+            let parsed_preset = FormatPreset::parse(selector_str)?;
             let result = dispatcher.extract(&url).await?;
             let selected = select_formats(&result.item.formats, parsed_preset)?;
-            match &selected {
-                SelectedStream::Progressive(f) => {
-                    println!(
-                        "Selected progressive format {} ({}, {}p, via {}{})",
-                        f.format_id,
-                        f.container,
-                        f.height.unwrap_or(0),
-                        f.provenance.client_name,
-                        if f.is_hls { ", HLS" } else { "" }
-                    );
-                }
-                SelectedStream::AudioOnly(f) => {
-                    println!(
-                        "Selected audio format {} ({}, via {}{})",
-                        f.format_id,
-                        f.container,
-                        f.provenance.client_name,
-                        if f.is_hls { ", HLS" } else { "" }
-                    );
-                }
-                SelectedStream::VideoAndAudio { video, audio } => {
-                    println!(
-                        "Selected adaptive formats: video {} ({}p {}) + audio {} ({} via {}{})",
-                        video.format_id,
-                        video.height.unwrap_or(0),
-                        video.container,
-                        audio.format_id,
-                        audio.container,
-                        video.provenance.client_name,
-                        if video.is_hls || audio.is_hls {
-                            ", HLS"
-                        } else {
-                            ""
-                        }
-                    );
-                }
+            let (selected_summary, selected_ids) = describe_selection(&selected);
+            if cli.json {
+                eprintln!("{selected_summary}");
+            } else {
+                println!("{selected_summary}");
             }
+
             let (tx, mut rx) = mpsc::channel::<DownloadProgress>(64);
             let progress_task = tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
@@ -442,16 +418,15 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .download_selected(&selected, &output, &base_name, Some(tx))
                 .await?;
             let _ = progress_task.await;
-            println!("Saved: {}", final_path.display());
 
-            if write_subs || write_auto_subs {
+            let sub_paths = if write_subs || write_auto_subs {
                 let langs: Vec<String> = sub_langs
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .collect();
-                let sub_paths = downloader
+                downloader
                     .download_subtitles(
                         &result.item.subtitles,
                         &output,
@@ -461,7 +436,28 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         &langs,
                         &sub_format,
                     )
-                    .await?;
+                    .await?
+            } else {
+                Vec::new()
+            };
+
+            if cli.json {
+                let bytes = tokio::fs::metadata(&final_path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let out_json = json!({
+                    "id": result.item.id,
+                    "title": result.item.title,
+                    "path": final_path.display().to_string(),
+                    "bytes": bytes,
+                    "format_ids": selected_ids,
+                    "subtitles": sub_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                    "warnings": result.warnings,
+                });
+                println!("{}", serde_json::to_string_pretty(&out_json)?);
+            } else {
+                println!("Saved: {}", final_path.display());
                 for p in sub_paths {
                     println!("Saved subtitle: {}", p.display());
                 }
@@ -470,6 +466,49 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Plugins { .. } => {}
     }
     Ok(())
+}
+
+fn describe_selection(selected: &SelectedStream) -> (String, Vec<String>) {
+    match selected {
+        SelectedStream::Progressive(f) => (
+            format!(
+                "Selected progressive format {} ({}, {}p, via {}{})",
+                f.format_id,
+                f.container,
+                f.height.unwrap_or(0),
+                f.provenance.client_name,
+                if f.is_hls { ", HLS" } else { "" }
+            ),
+            vec![f.format_id.clone()],
+        ),
+        SelectedStream::AudioOnly(f) => (
+            format!(
+                "Selected audio format {} ({}, via {}{})",
+                f.format_id,
+                f.container,
+                f.provenance.client_name,
+                if f.is_hls { ", HLS" } else { "" }
+            ),
+            vec![f.format_id.clone()],
+        ),
+        SelectedStream::VideoAndAudio { video, audio } => (
+            format!(
+                "Selected adaptive formats: video {} ({}p {}) + audio {} ({} via {}{})",
+                video.format_id,
+                video.height.unwrap_or(0),
+                video.container,
+                audio.format_id,
+                audio.container,
+                video.provenance.client_name,
+                if video.is_hls || audio.is_hls {
+                    ", HLS"
+                } else {
+                    ""
+                }
+            ),
+            vec![video.format_id.clone(), audio.format_id.clone()],
+        ),
+    }
 }
 
 fn build_registry() -> PluginRegistry {
@@ -518,15 +557,24 @@ fn print_format_row(fmt: &MediaFormat) {
         .bitrate_bps
         .map(|b| format!("{}k", b / 1000))
         .unwrap_or_else(|| "-".to_string());
+    let lang = match (&fmt.language, fmt.is_default_audio, fmt.is_drc) {
+        (Some(l), true, true) => format!("{l}*(drc)"),
+        (Some(l), true, false) => format!("{l}*"),
+        (Some(l), false, true) => format!("{l}(drc)"),
+        (Some(l), false, false) => l.clone(),
+        (None, _, true) => "drc".to_string(),
+        (None, _, false) => "-".to_string(),
+    };
     println!(
-        "{:<6} {:<6} {:<10} {:<12} {:<16} {:<14} {:<10} {}",
-        fmt.format_id,
+        "{:<12} {:<6} {:<10} {:<12} {:<16} {:<14} {:<10} {:<12} {}",
+        truncate(&fmt.format_id, 12),
         fmt.container,
         res,
         kind,
         truncate(vcodec, 15),
         truncate(acodec, 13),
         kbps,
+        truncate(&lang, 11),
         fmt.provenance.client_name
     );
 }

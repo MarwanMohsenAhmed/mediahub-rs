@@ -32,7 +32,7 @@ const MAX_CHUNK_RETRIES: u32 = 3;
 /// Base backoff duration for chunk/fragment retries.
 const CHUNK_RETRY_BASE_MS: u64 = 300;
 
-/// Monotonic counter for unique `.part.meta.*.tmp` atomic save files.
+/// Monotonic counter for unique `.part.meta.*.tmp` / subtitle atomic save files.
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration controlling concurrency, chunk sizing, resume, and muxing.
@@ -143,22 +143,7 @@ impl PartMeta {
     }
 
     async fn save(&self, meta_path: &Path) -> PluginResult<()> {
-        let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = PathBuf::from(format!(
-            "{}.{}.{}.tmp",
-            meta_path.display(),
-            std::process::id(),
-            seq
-        ));
-        fs::write(&tmp_path, self.serialize()).await?;
-        if fs::rename(&tmp_path, meta_path).await.is_err() {
-            let _ = fs::remove_file(meta_path).await;
-            if let Err(err) = fs::rename(&tmp_path, meta_path).await {
-                let _ = fs::remove_file(&tmp_path).await;
-                return Err(PluginError::Io(err));
-            }
-        }
-        Ok(())
+        atomic_write_file(meta_path, self.serialize().as_bytes()).await
     }
 }
 
@@ -175,6 +160,32 @@ impl Downloader {
         Self { net, options }
     }
 
+    fn client_for(&self, send_cookies: bool) -> &reqwest::Client {
+        if send_cookies {
+            self.net.reqwest_client()
+        } else {
+            self.net.cookieless_client()
+        }
+    }
+
+    async fn is_already_complete(
+        &self,
+        path: &Path,
+        expected_len: Option<u64>,
+        container: &str,
+    ) -> bool {
+        if !self.options.resume {
+            return false;
+        }
+        let part_path = make_part_path(path);
+        if fs::metadata(&part_path).await.is_ok() {
+            return false;
+        }
+        verify_file_integrity(path, expected_len, container)
+            .await
+            .is_ok()
+    }
+
     /// Downloads a [`SelectedStream`] into `output_dir` using `base_name`.
     pub async fn download_selected(
         &self,
@@ -189,6 +200,25 @@ impl Downloader {
             SelectedStream::Progressive(fmt) => {
                 let ext = effective_container(fmt);
                 let dest = output_dir.join(format!("{safe_stem}.{ext}"));
+                let check_container = if fmt.is_hls { "hls" } else { ext };
+                if self
+                    .is_already_complete(
+                        &dest,
+                        fmt.content_length.filter(|&n| n > 0),
+                        check_container,
+                    )
+                    .await
+                {
+                    debug!(path = %dest.display(), "progressive file already complete; skipping");
+                    emit_phase(
+                        &progress_tx,
+                        "progressive",
+                        DownloadPhase::Finished,
+                        0,
+                        None,
+                    );
+                    return Ok(dest);
+                }
                 self.download_format(fmt, &dest, "progressive", progress_tx.clone())
                     .await?;
                 emit_phase(
@@ -203,6 +233,19 @@ impl Downloader {
             SelectedStream::AudioOnly(fmt) => {
                 let ext = effective_container(fmt);
                 let dest = output_dir.join(format!("{safe_stem}.{ext}"));
+                let check_container = if fmt.is_hls { "hls" } else { ext };
+                if self
+                    .is_already_complete(
+                        &dest,
+                        fmt.content_length.filter(|&n| n > 0),
+                        check_container,
+                    )
+                    .await
+                {
+                    debug!(path = %dest.display(), "audio file already complete; skipping");
+                    emit_phase(&progress_tx, "audio", DownloadPhase::Finished, 0, None);
+                    return Ok(dest);
+                }
                 self.download_format(fmt, &dest, "audio", progress_tx.clone())
                     .await?;
                 emit_phase(&progress_tx, "audio", DownloadPhase::Finished, 0, None);
@@ -216,11 +259,53 @@ impl Downloader {
                 let final_ext = choose_mux_extension(v_ext, a_ext);
                 let final_path = output_dir.join(format!("{safe_stem}.{final_ext}"));
 
-                // Download adaptive video and audio concurrently.
-                tokio::try_join!(
-                    self.download_format(video, &video_tmp, "video", progress_tx.clone()),
-                    self.download_format(audio, &audio_tmp, "audio", progress_tx.clone()),
-                )?;
+                if self.is_already_complete(&final_path, None, final_ext).await {
+                    debug!(path = %final_path.display(), "muxed output already complete; skipping");
+                    emit_phase(&progress_tx, "mux", DownloadPhase::Finished, 0, None);
+                    return Ok(final_path);
+                }
+
+                let video_ready = self
+                    .is_already_complete(
+                        &video_tmp,
+                        video.content_length.filter(|&n| n > 0),
+                        if video.is_hls { "hls" } else { v_ext },
+                    )
+                    .await;
+                let audio_ready = self
+                    .is_already_complete(
+                        &audio_tmp,
+                        audio.content_length.filter(|&n| n > 0),
+                        if audio.is_hls { "hls" } else { a_ext },
+                    )
+                    .await;
+
+                match (video_ready, audio_ready) {
+                    (true, true) => {
+                        debug!(
+                            video = %video_tmp.display(),
+                            audio = %audio_tmp.display(),
+                            "both sibling streams already complete; skipping straight to mux"
+                        );
+                    }
+                    (true, false) => {
+                        debug!(video = %video_tmp.display(), "video sibling already complete; resuming audio only");
+                        self.download_format(audio, &audio_tmp, "audio", progress_tx.clone())
+                            .await?;
+                    }
+                    (false, true) => {
+                        debug!(audio = %audio_tmp.display(), "audio sibling already complete; resuming video only");
+                        self.download_format(video, &video_tmp, "video", progress_tx.clone())
+                            .await?;
+                    }
+                    (false, false) => {
+                        // Download adaptive video and audio concurrently.
+                        tokio::try_join!(
+                            self.download_format(video, &video_tmp, "video", progress_tx.clone()),
+                            self.download_format(audio, &audio_tmp, "audio", progress_tx.clone()),
+                        )?;
+                    }
+                }
 
                 emit_phase(&progress_tx, "mux", DownloadPhase::Muxing, 0, None);
                 mux_video_audio(
@@ -286,30 +371,9 @@ impl Downloader {
             }
 
             let fetch_url = ensure_vtt_query(&track.url);
-            let resp = self
-                .net
-                .reqwest_client()
-                .get(&fetch_url)
-                .send()
-                .await
-                .map_err(|err| PluginError::Network {
-                    message: format!("subtitle '{}' request failed: {err}", track.lang),
-                    status: err.status().map(|s| s.as_u16()),
-                    retryable: true,
-                })?;
-            if !resp.status().is_success() {
-                warn!(
-                    lang = %track.lang,
-                    status = resp.status().as_u16(),
-                    "subtitle download failed; skipping track"
-                );
+            let Some(body) = self.fetch_subtitle_text(&track.lang, &fetch_url).await else {
                 continue;
-            }
-            let body = resp.text().await.map_err(|err| PluginError::Network {
-                message: format!("subtitle '{}' body read failed: {err}", track.lang),
-                status: None,
-                retryable: true,
-            })?;
+            };
             if body.trim().is_empty() {
                 continue;
             }
@@ -319,6 +383,14 @@ impl Downloader {
             } else {
                 body
             };
+            if content.trim().is_empty() {
+                warn!(
+                    lang = %track.lang,
+                    format = target_fmt,
+                    "subtitle conversion produced empty output; skipping track"
+                );
+                continue;
+            }
 
             let safe_lang = sanitize_filename(&track.lang);
             let file_name = if track.is_auto && write_subs && manual_langs.contains(&lang_key) {
@@ -327,11 +399,75 @@ impl Downloader {
                 format!("{safe_stem}.{safe_lang}.{target_fmt}")
             };
             let dest = output_dir.join(file_name);
-            fs::write(&dest, content.as_bytes()).await?;
+            atomic_write_file(&dest, content.as_bytes()).await?;
             saved.push(dest);
         }
 
         Ok(saved)
+    }
+
+    async fn fetch_subtitle_text(&self, lang: &str, url: &str) -> Option<String> {
+        let client = self.net.cookieless_client();
+        for attempt in 0..=MAX_CHUNK_RETRIES {
+            match client.get(url).send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        match resp.text().await {
+                            Ok(text) => return Some(text),
+                            Err(err) => {
+                                if attempt < MAX_CHUNK_RETRIES {
+                                    let delay = chunk_backoff(attempt);
+                                    warn!(
+                                        lang,
+                                        attempt,
+                                        delay_ms = delay.as_millis() as u64,
+                                        error = %err,
+                                        "subtitle body read failed transiently; retrying"
+                                    );
+                                    tokio::time::sleep(delay).await;
+                                    continue;
+                                }
+                                warn!(lang, error = %err, "subtitle body read failed; skipping track");
+                                return None;
+                            }
+                        }
+                    }
+                    let retryable = status >= 500 || status == 429;
+                    if retryable && attempt < MAX_CHUNK_RETRIES {
+                        let delay = chunk_backoff(attempt);
+                        warn!(
+                            lang,
+                            status,
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            "subtitle download returned transient HTTP status; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    warn!(lang, status, "subtitle download failed; skipping track");
+                    return None;
+                }
+                Err(err) => {
+                    if attempt < MAX_CHUNK_RETRIES {
+                        let delay = chunk_backoff(attempt);
+                        warn!(
+                            lang,
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "subtitle request failed transiently; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    warn!(lang, error = %err, "subtitle request failed; skipping track");
+                    return None;
+                }
+            }
+        }
+        None
     }
 
     /// Downloads a single [`MediaFormat`] to `dest_path` via a `.part` file,
@@ -383,7 +519,8 @@ impl Downloader {
             format.content_length.filter(|&n| n > 0),
         );
 
-        let headers = self.build_headers(&format.url, &format.headers)?;
+        let send_cookies = format.send_cookies;
+        let headers = self.build_headers(&format.url, &format.headers, send_cookies)?;
 
         // Use concurrent positioned byte-ranges whenever total_len > 0 is known
         // AND either we are starting fresh or resuming an existing `.part.meta` session.
@@ -391,7 +528,10 @@ impl Downloader {
         if can_use_ranges {
             let probed = match format.content_length {
                 Some(total) if total > 0 => Some(total),
-                _ => self.probe_range_support(&format.url, &headers).await,
+                _ => {
+                    self.probe_range_support(&format.url, &headers, send_cookies)
+                        .await
+                }
             };
             if let Some(total_len) = probed.filter(|&n| n > 0) {
                 debug!(
@@ -399,12 +539,14 @@ impl Downloader {
                     total_len,
                     concurrency = self.options.concurrency,
                     resuming = existing_meta.is_some(),
+                    send_cookies,
                     "using positioned byte-range download"
                 );
                 match self
                     .download_concurrent_ranges(
                         &format.url,
                         &headers,
+                        send_cookies,
                         &part_path,
                         &meta_path,
                         total_len,
@@ -451,6 +593,7 @@ impl Downloader {
             .download_single_stream(
                 &format.url,
                 &headers,
+                send_cookies,
                 &part_path,
                 single_existing,
                 format.content_length.filter(|&n| n > 0),
@@ -479,35 +622,38 @@ impl Downloader {
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
         emit_phase(&progress_tx, label, DownloadPhase::Starting, 0, None);
-        let headers = self.build_headers(&format.url, &format.headers)?;
+        let send_cookies = format.send_cookies;
+        let headers = self.build_headers(&format.url, &format.headers, send_cookies)?;
+        let client = self.client_for(send_cookies).clone();
 
-        let fetch_playlist = |playlist_url: String, hdrs: HeaderMap| async move {
-            let resp = self
-                .net
-                .reqwest_client()
-                .get(&playlist_url)
-                .headers(hdrs)
-                .send()
-                .await
-                .map_err(|err| PluginError::Network {
-                    message: format!("HLS playlist request failed: {err}"),
-                    status: err.status().map(|s| s.as_u16()),
+        let fetch_playlist = |playlist_url: String, hdrs: HeaderMap| {
+            let client = client.clone();
+            async move {
+                let resp = client
+                    .get(&playlist_url)
+                    .headers(hdrs)
+                    .send()
+                    .await
+                    .map_err(|err| PluginError::Network {
+                        message: format!("HLS playlist request failed: {err}"),
+                        status: err.status().map(|s| s.as_u16()),
+                        retryable: true,
+                    })?;
+                if !resp.status().is_success() {
+                    return Err(PluginError::Network {
+                        message: format!("HLS playlist returned HTTP {}", resp.status()),
+                        status: Some(resp.status().as_u16()),
+                        retryable: resp.status().as_u16() >= 500 || resp.status().as_u16() == 429,
+                    });
+                }
+                let final_url = resp.url().to_string();
+                let text = resp.text().await.map_err(|err| PluginError::Network {
+                    message: format!("HLS playlist body read failed: {err}"),
+                    status: None,
                     retryable: true,
                 })?;
-            if !resp.status().is_success() {
-                return Err(PluginError::Network {
-                    message: format!("HLS playlist returned HTTP {}", resp.status()),
-                    status: Some(resp.status().as_u16()),
-                    retryable: resp.status().as_u16() >= 500 || resp.status().as_u16() == 429,
-                });
+                parse_m3u8(&text, &final_url)
             }
-            let final_url = resp.url().to_string();
-            let text = resp.text().await.map_err(|err| PluginError::Network {
-                message: format!("HLS playlist body read failed: {err}"),
-                status: None,
-                retryable: true,
-            })?;
-            parse_m3u8(&text, &final_url)
         };
 
         let media = match fetch_playlist(format.url.clone(), headers.clone()).await? {
@@ -532,9 +678,16 @@ impl Downloader {
             }
         };
 
-        let mut fragment_urls = Vec::with_capacity(
-            media.segments.len() + usize::from(media.init_segment_url.is_some()),
-        );
+        if let Some(method) = media.encrypted_method.as_deref() {
+            return Err(PluginError::Unavailable {
+                reason: format!(
+                    "encrypted HLS stream (#EXT-X-KEY:METHOD={method}) is not supported yet"
+                ),
+            });
+        }
+
+        let is_fmp4 = media.init_segment_url.is_some();
+        let mut fragment_urls = Vec::with_capacity(media.segments.len() + usize::from(is_fmp4));
         if let Some(init_url) = media.init_segment_url {
             fragment_urls.push(init_url);
         }
@@ -542,9 +695,12 @@ impl Downloader {
             fragment_urls.push(seg.url);
         }
 
-        self.download_fragments(
+        let container_check = if is_fmp4 { "mp4" } else { "hls" };
+        self.download_fragments_with_options(
             &fragment_urls,
             &format.headers,
+            send_cookies,
+            Some(container_check),
             dest_path,
             label,
             progress_tx,
@@ -559,6 +715,29 @@ impl Downloader {
         &self,
         fragment_urls: &[String],
         extra_headers: &BTreeMap<String, String>,
+        dest_path: &Path,
+        label: &str,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<PathBuf> {
+        self.download_fragments_with_options(
+            fragment_urls,
+            extra_headers,
+            false,
+            None,
+            dest_path,
+            label,
+            progress_tx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_fragments_with_options(
+        &self,
+        fragment_urls: &[String],
+        extra_headers: &BTreeMap<String, String>,
+        send_cookies: bool,
+        container_override: Option<&str>,
         dest_path: &Path,
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
@@ -582,6 +761,8 @@ impl Downloader {
                 fragment_urls,
                 &frag_paths,
                 extra_headers,
+                send_cookies,
+                container_override,
                 &part_path,
                 &meta_path,
                 dest_path,
@@ -603,6 +784,8 @@ impl Downloader {
         fragment_urls: &[String],
         frag_paths: &[PathBuf],
         extra_headers: &BTreeMap<String, String>,
+        send_cookies: bool,
+        container_override: Option<&str>,
         part_path: &Path,
         meta_path: &Path,
         dest_path: &Path,
@@ -620,8 +803,8 @@ impl Downloader {
                 .acquire_owned()
                 .await
                 .map_err(|err| PluginError::Other(format!("semaphore closed: {err}")))?;
-            let client = self.net.reqwest_client().clone();
-            let headers = self.build_headers(url, extra_headers)?;
+            let client = self.client_for(send_cookies).clone();
+            let headers = self.build_headers(url, extra_headers, send_cookies)?;
             let url = url.clone();
             let frag_path = frag_paths[idx].clone();
             let counter = Arc::clone(&downloaded_total);
@@ -726,10 +909,12 @@ impl Downloader {
         }
         out.flush().await?;
 
-        let container = dest_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("bin");
+        let container = container_override.unwrap_or_else(|| {
+            dest_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("bin")
+        });
         validate_and_commit_part(
             part_path,
             meta_path,
@@ -741,10 +926,14 @@ impl Downloader {
         Ok(dest_path.to_path_buf())
     }
 
-    async fn probe_range_support(&self, url: &str, headers: &HeaderMap) -> Option<u64> {
+    async fn probe_range_support(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        send_cookies: bool,
+    ) -> Option<u64> {
         let resp = self
-            .net
-            .reqwest_client()
+            .client_for(send_cookies)
             .head(url)
             .headers(headers.clone())
             .send()
@@ -769,6 +958,7 @@ impl Downloader {
         &self,
         url: &str,
         headers: &HeaderMap,
+        send_cookies: bool,
         part_path: &Path,
         meta_path: &Path,
         total_len: u64,
@@ -840,7 +1030,7 @@ impl Downloader {
             let permit = semaphore.clone().acquire_owned().await.map_err(|err| {
                 RangeRunError::Fatal(PluginError::Other(format!("semaphore closed: {err}")))
             })?;
-            let client = self.net.reqwest_client().clone();
+            let client = self.client_for(send_cookies).clone();
             let mut req_headers = headers.clone();
             req_headers.insert(
                 RANGE,
@@ -1045,6 +1235,7 @@ impl Downloader {
         &self,
         url: &str,
         headers: &HeaderMap,
+        send_cookies: bool,
         part_path: &Path,
         existing_len: u64,
         total_hint: Option<u64>,
@@ -1060,8 +1251,7 @@ impl Downloader {
             );
         }
         let resp = self
-            .net
-            .reqwest_client()
+            .client_for(send_cookies)
             .get(url)
             .headers(req_headers)
             .send()
@@ -1151,6 +1341,7 @@ impl Downloader {
         &self,
         url: &str,
         extra: &BTreeMap<String, String>,
+        send_cookies: bool,
     ) -> PluginResult<HeaderMap> {
         let mut map = HeaderMap::new();
         for (name, value) in extra {
@@ -1162,7 +1353,7 @@ impl Downloader {
             })?;
             map.insert(hname, hval);
         }
-        if !map.contains_key(COOKIE) {
+        if send_cookies && !map.contains_key(COOKIE) {
             if let Some(cookie) = self.net.cookie_header_for(url) {
                 if let Ok(val) = HeaderValue::from_str(&cookie) {
                     map.insert(COOKIE, val);
@@ -1171,6 +1362,25 @@ impl Downloader {
         }
         Ok(map)
     }
+}
+
+async fn atomic_write_file(dest_path: &Path, bytes: &[u8]) -> PluginResult<()> {
+    let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = PathBuf::from(format!(
+        "{}.{}.{}.tmp",
+        dest_path.display(),
+        std::process::id(),
+        seq
+    ));
+    fs::write(&tmp_path, bytes).await?;
+    if fs::rename(&tmp_path, dest_path).await.is_err() {
+        let _ = fs::remove_file(dest_path).await;
+        if let Err(err) = fs::rename(&tmp_path, dest_path).await {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(PluginError::Io(err));
+        }
+    }
+    Ok(())
 }
 
 fn effective_container(fmt: &MediaFormat) -> &str {
@@ -1425,6 +1635,19 @@ async fn validate_and_commit_part(
     Ok(())
 }
 
+fn is_isobmff_magic(head: &[u8]) -> bool {
+    head.len() >= 8
+        && matches!(
+            &head[4..8],
+            b"ftyp" | b"styp" | b"moov" | b"mdat" | b"free" | b"wide"
+        )
+}
+
+fn is_adts_or_id3_magic(head: &[u8]) -> bool {
+    (head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xF0) == 0xF0)
+        || (head.len() >= 3 && &head[0..3] == b"ID3")
+}
+
 /// Verifies a media file is non-empty, matches `expected_len` (when known),
 /// and begins with valid container magic bytes for known container types.
 async fn verify_file_integrity(
@@ -1461,15 +1684,14 @@ async fn verify_file_integrity(
 
     let ext = container.to_ascii_lowercase();
     let valid_magic = match ext.as_str() {
-        "mp4" | "m4a" | "m4v" | "mov" | "3gp" => {
-            head.len() >= 8
-                && matches!(
-                    &head[4..8],
-                    b"ftyp" | b"styp" | b"moov" | b"mdat" | b"free" | b"wide"
-                )
-        }
+        "mp4" | "m4a" | "m4v" | "mov" | "3gp" => is_isobmff_magic(head),
         "webm" | "mkv" => head.len() >= 4 && head[0..4] == [0x1A, 0x45, 0xDF, 0xA3],
         "ts" | "m2ts" => !head.is_empty() && head[0] == 0x47,
+        "hls" => {
+            (!head.is_empty() && head[0] == 0x47)
+                || is_isobmff_magic(head)
+                || is_adts_or_id3_magic(head)
+        }
         _ => true,
     };
 
@@ -1523,6 +1745,35 @@ fn emit_progress(
     }
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Sanitizes an arbitrary media title into a safe cross-platform filename.
 pub fn sanitize_filename(input: &str) -> String {
     let mut out = String::new();
@@ -1543,6 +1794,8 @@ pub fn sanitize_filename(input: &str) -> String {
     let trimmed = out.trim().trim_end_matches('.');
     if trimmed.is_empty() {
         "mediahub_download".to_string()
+    } else if is_windows_reserved_device_name(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
     }
@@ -1590,6 +1843,11 @@ mod tests {
             has_video: true,
             has_audio: true,
             is_hls: false,
+            language: None,
+            audio_track_id: None,
+            is_default_audio: false,
+            is_drc: false,
+            send_cookies: false,
             headers: BTreeMap::new(),
             provenance: FormatProvenance {
                 client_name: "TEST".to_string(),
@@ -1670,6 +1928,9 @@ mod tests {
     fn sanitizes_windows_unsafe_names() {
         assert_eq!(sanitize_filename("a/b:c*d?e"), "a_b_c_d_e");
         assert_eq!(sanitize_filename(""), "mediahub_download");
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("COM1"), "_COM1");
         assert_eq!(sanitize_filename("El Waili - track"), "El Waili - track");
         let arabic = "الوايلي ".repeat(30);
         assert!(sanitize_filename(&arabic).chars().count() <= 120);
@@ -1976,6 +2237,286 @@ Second <00:01:03.000>line
         assert_eq!(fs::read(&dest).await?, expected);
         assert!(!dir.join("live.ts.part.frag.0").exists());
         assert!(!dir.join("live.ts.part.frag.1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloads_fmp4_hls_with_init_segment() -> Result<(), Box<dyn std::error::Error>> {
+        let init_seg = fake_mp4_payload(256);
+        let media_seg = vec![0x33u8; 512];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&init_seg);
+        expected.extend_from_slice(&media_seg);
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let i0 = init_seg.clone();
+        let m0 = media_seg.clone();
+        thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /fmp4.m3u8") {
+                        let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.0,\nseg0.m4s\n#EXT-X-ENDLIST\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if req.starts_with("GET /init.mp4") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            i0.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&i0);
+                    } else if req.starts_with("GET /seg0.m4s") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            m0.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&m0);
+                    }
+                }
+            }
+        });
+
+        let net = NetClient::new(NetConfig::default())?;
+        let dl = Downloader::new(net, DownloadOptions::default());
+        let dir = std::env::temp_dir().join(format!("mh-dl-fmp4-{}", std::process::id()));
+        fs::create_dir_all(&dir).await?;
+        // Even with a `.ts` destination name, fMP4 init segment detection must validate ISO-BMFF magic.
+        let dest = dir.join("stream.ts");
+        let mut fmt = make_test_format(format!("http://{addr}/fmp4.m3u8"), None);
+        fmt.container = "m3u8".to_string();
+        fmt.is_hls = true;
+
+        let saved = dl.download_format(&fmt, &dest, "hls", None).await?;
+        assert_eq!(saved, dest);
+        assert_eq!(fs::read(&dest).await?, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_encrypted_hls_playlist_with_typed_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let net = NetClient::new(NetConfig::default())?;
+        let dl = Downloader::new(net, DownloadOptions::default());
+        let dir = std::env::temp_dir().join(format!("mh-dl-enc-hls-{}", std::process::id()));
+        fs::create_dir_all(&dir).await?;
+        let dest = dir.join("enc.ts");
+        let mut fmt = make_test_format(format!("http://{addr}/enc.m3u8"), None);
+        fmt.container = "ts".to_string();
+        fmt.is_hls = true;
+
+        let res = dl.download_format(&fmt, &dest, "hls", None).await;
+        let reason = match res {
+            Err(PluginError::Unavailable { reason }) => reason,
+            other => format!("WRONG:{other:?}"),
+        };
+        assert!(reason.contains("EXT-X-KEY"), "unexpected reason: {reason}");
+        assert!(reason.contains("AES-128"), "unexpected reason: {reason}");
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cookieless_format_does_not_leak_cookie_jar_headers(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload = fake_mp4_payload(2048);
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let observed_clone = Arc::clone(&observed);
+        let p = payload.clone();
+        thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Ok(mut guard) = observed_clone.lock() {
+                        guard.push(req);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&p);
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("mh-dl-cookie-iso-{}", std::process::id()));
+        fs::create_dir_all(&dir).await?;
+        let cookie_file = dir.join("cookies.txt");
+        fs::write(
+            &cookie_file,
+            "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t2147483647\tSID\tSECRET_SESSION\n",
+        )
+        .await?;
+
+        let net = NetClient::new(NetConfig {
+            cookies: mh_net::CookieJar::from_netscape_str("# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t2147483647\tSID\tSECRET_SESSION\n"),
+            ..NetConfig::default()
+        })?;
+        let dl = Downloader::new(net, DownloadOptions::default());
+
+        let dest_no_cookie = dir.join("nocookie.mp4");
+        let mut fmt_no_cookie = make_test_format(format!("http://{addr}/a.mp4"), None);
+        fmt_no_cookie.send_cookies = false;
+        dl.download_format(&fmt_no_cookie, &dest_no_cookie, "video", None)
+            .await?;
+
+        let dest_with_cookie = dir.join("withcookie.mp4");
+        let mut fmt_with_cookie = make_test_format(format!("http://{addr}/b.mp4"), None);
+        fmt_with_cookie.send_cookies = true;
+        dl.download_format(&fmt_with_cookie, &dest_with_cookie, "video", None)
+            .await?;
+
+        let reqs = observed.lock().map_err(|_| "mutex poisoned")?.clone();
+        let no_cookie_reqs: Vec<&String> = reqs.iter().filter(|r| r.contains("/a.mp4")).collect();
+        let with_cookie_reqs: Vec<&String> = reqs.iter().filter(|r| r.contains("/b.mp4")).collect();
+        assert!(!no_cookie_reqs.is_empty());
+        assert!(!with_cookie_reqs.is_empty());
+        assert!(
+            no_cookie_reqs.iter().all(|r| !r.contains("SECRET_SESSION")),
+            "cookieless format leaked cookies: {no_cookie_reqs:?}"
+        );
+        assert!(
+            with_cookie_reqs
+                .iter()
+                .any(|r| r.contains("SID=SECRET_SESSION")),
+            "cookie-enabled format missing cookies: {with_cookie_reqs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retries_subtitle_503_and_skips_empty_srt_output(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let en_hits = Arc::new(AtomicUsize::new(0));
+        let en_hits_clone = Arc::clone(&en_hits);
+        thread::spawn(move || {
+            for _ in 0..6 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/en.vtt") {
+                        let attempt = en_hits_clone.fetch_add(1, Ordering::Relaxed);
+                        if attempt == 0 {
+                            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let body = "WEBVTT\n\n00:00.000 --> 00:01.000\nHello retry\n";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    } else if req.contains("/empty.vtt") {
+                        let body = "WEBVTT\nKind: captions\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let net = NetClient::new(NetConfig::default())?;
+        let dl = Downloader::new(net, DownloadOptions::default());
+        let dir = std::env::temp_dir().join(format!("mh-dl-subs-retry-{}", std::process::id()));
+        fs::create_dir_all(&dir).await?;
+        let tracks = vec![
+            SubtitleTrack {
+                lang: "en".to_string(),
+                name: "English".to_string(),
+                url: format!("http://{addr}/en.vtt?fmt=vtt"),
+                is_auto: false,
+                ext: "vtt".to_string(),
+            },
+            SubtitleTrack {
+                lang: "fr".to_string(),
+                name: "French".to_string(),
+                url: format!("http://{addr}/empty.vtt?fmt=vtt"),
+                is_auto: false,
+                ext: "vtt".to_string(),
+            },
+        ];
+
+        let saved = dl
+            .download_subtitles(&tracks, &dir, "clip", true, false, &[], "srt")
+            .await?;
+        assert_eq!(saved.len(), 1, "only non-empty en.srt should be saved");
+        assert!(saved[0].ends_with("clip.en.srt"));
+        assert!(fs::read_to_string(&saved[0]).await?.contains("Hello retry"));
+        assert!(!dir.join("clip.fr.srt").exists());
+        assert_eq!(en_hits.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_already_complete_progressive_file_on_resume(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload = fake_mp4_payload(4096);
+        let dir = std::env::temp_dir().join(format!("mh-dl-skip-done-{}", std::process::id()));
+        fs::create_dir_all(&dir).await?;
+        let dest = dir.join("already_done.mp4");
+        fs::write(&dest, &payload).await?;
+
+        let net = NetClient::new(NetConfig::default())?;
+        let dl = Downloader::new(net, DownloadOptions::default());
+        // Unreachable port proves download_selected skipped the network call completely.
+        let fmt = make_test_format(
+            "http://127.0.0.1:1/unreachable.mp4".to_string(),
+            Some(payload.len() as u64),
+        );
+        let saved = dl
+            .download_selected(
+                &SelectedStream::Progressive(fmt),
+                &dir,
+                "already_done",
+                None,
+            )
+            .await?;
+        assert_eq!(saved, dest);
+        assert_eq!(fs::read(&dest).await?, payload);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
