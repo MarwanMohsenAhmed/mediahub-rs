@@ -5,7 +5,7 @@
 
 <!-- Animated typing subtitle -->
 <a href="https://github.com/MarwanMohsenAhmed/mediahub-rs">
-  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=20&duration=2600&pause=900&color=0EA5E9&center=true&vCenter=true&width=720&lines=Fast+startup.+No+Python.+No+GC+pauses.;One+plugin+per+site.+One+launcher+for+all.;Direct-URL+InnerTube+extraction+with+provenance.;Built+for+weak+PCs+first." alt="Typing animation" />
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=20&duration=2600&pause=900&color=0EA5E9&center=true&vCenter=true&width=720&lines=Fast+startup.+No+Python.+No+GC+pauses.;One+plugin+per+site.+One+launcher+for+all.;Direct-URL+InnerTube+extraction+with+provenance.;Built+for+weak+PCs+first.;FUCK+YOU+PYTHON+%F0%9F%96%95" alt="Typing animation" />
 </a>
 
 <p>
