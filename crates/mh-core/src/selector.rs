@@ -43,6 +43,27 @@ impl AudioCodecPref {
     }
 }
 
+/// Video codec preference used when ranking candidate video streams.
+///
+/// [`VideoCodecPref::AvoidAv1`] (enabled by `--weak-pc`) excludes software-decoded
+/// AV1 (`av01`) streams whenever any hardware-friendly H.264 (`avc1`) or VP9 (`vp9`/`vp09`)
+/// stream is available, protecting older iGPUs (e.g. Vega 11) and mobile ARM CPUs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoCodecPref {
+    /// Default ranking (resolution primary; slight tie-breaker toward H.264/VP9).
+    #[default]
+    Auto,
+    /// Exclude AV1 (`av01`) whenever non-AV1 video streams exist; fall back to AV1 only if needed.
+    AvoidAv1,
+}
+
+fn is_av1_codec(fmt: &MediaFormat) -> bool {
+    fmt.video_codec
+        .as_deref()
+        .map(|c| c.trim().to_ascii_lowercase().starts_with("av01"))
+        .unwrap_or(false)
+}
+
 /// User-facing format selection presets and explicit format ID selectors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatPreset {
@@ -163,6 +184,25 @@ pub fn select_formats_with_options(
     audio_lang: Option<&str>,
     audio_codec: AudioCodecPref,
 ) -> PluginResult<SelectedStream> {
+    select_formats_with_prefs(
+        formats,
+        preset,
+        audio_lang,
+        audio_codec,
+        VideoCodecPref::Auto,
+    )
+}
+
+/// Selects the optimal format(s) from `formats` according to `preset`, optional
+/// preferred audio language (`--audio-lang`), audio codec preference (`--audio-codec`),
+/// and video codec preference (e.g. [`VideoCodecPref::AvoidAv1`] for `--weak-pc`).
+pub fn select_formats_with_prefs(
+    formats: &[MediaFormat],
+    preset: FormatPreset,
+    audio_lang: Option<&str>,
+    audio_codec: AudioCodecPref,
+    video_codec: VideoCodecPref,
+) -> PluginResult<SelectedStream> {
     let lang = audio_lang.map(str::trim).filter(|s| !s.is_empty());
 
     match &preset {
@@ -195,7 +235,7 @@ pub fn select_formats_with_options(
 
     let direct: Vec<&MediaFormat> = formats.iter().filter(|f| !f.is_hls).collect();
     if !direct.is_empty() {
-        if let Ok(selected) = select_from_pool(&direct, &preset, lang, audio_codec) {
+        if let Ok(selected) = select_from_pool(&direct, &preset, lang, audio_codec, video_codec) {
             return Ok(selected);
         }
     }
@@ -206,7 +246,9 @@ pub fn select_formats_with_options(
         .filter(|f| f.is_hls && f.format_id != "hls")
         .collect();
     if !hls_expanded.is_empty() {
-        if let Ok(selected) = select_from_pool(&hls_expanded, &preset, lang, audio_codec) {
+        if let Ok(selected) =
+            select_from_pool(&hls_expanded, &preset, lang, audio_codec, video_codec)
+        {
             return Ok(selected);
         }
     }
@@ -215,7 +257,7 @@ pub fn select_formats_with_options(
     if lang.is_none() {
         let hls_all: Vec<&MediaFormat> = formats.iter().filter(|f| f.is_hls).collect();
         if !hls_all.is_empty() {
-            return select_from_pool(&hls_all, &preset, None, audio_codec);
+            return select_from_pool(&hls_all, &preset, None, audio_codec, video_codec);
         }
     }
 
@@ -289,9 +331,10 @@ fn select_from_pool(
     preset: &FormatPreset,
     audio_lang: Option<&str>,
     audio_codec: AudioCodecPref,
+    video_codec: VideoCodecPref,
 ) -> PluginResult<SelectedStream> {
     match preset {
-        FormatPreset::Progressive => pick_best_progressive(pool, None, audio_lang)
+        FormatPreset::Progressive => pick_best_progressive(pool, None, audio_lang, video_codec)
             .cloned()
             .map(SelectedStream::Progressive)
             .ok_or_else(|| PluginError::Unavailable {
@@ -301,16 +344,18 @@ fn select_from_pool(
             if let Some(audio) = pick_best_audio(pool, audio_lang, audio_codec) {
                 return Ok(SelectedStream::AudioOnly(audio.clone()));
             }
-            pick_best_progressive(pool, None, audio_lang)
+            pick_best_progressive(pool, None, audio_lang, video_codec)
                 .cloned()
                 .map(SelectedStream::AudioOnly)
                 .ok_or_else(|| PluginError::Unavailable {
                     reason: "no audio format available".to_string(),
                 })
         }
-        FormatPreset::Best => pick_best_video_and_audio(pool, None, audio_lang, audio_codec),
+        FormatPreset::Best => {
+            pick_best_video_and_audio(pool, None, audio_lang, audio_codec, video_codec)
+        }
         FormatPreset::MaxHeight(max_h) => {
-            pick_best_video_and_audio(pool, Some(*max_h), audio_lang, audio_codec)
+            pick_best_video_and_audio(pool, Some(*max_h), audio_lang, audio_codec, video_codec)
         }
         FormatPreset::FormatId(_) | FormatPreset::FormatPair { .. } => {
             Err(PluginError::Unavailable {
@@ -325,10 +370,11 @@ fn pick_best_video_and_audio(
     max_height: Option<u32>,
     audio_lang: Option<&str>,
     audio_codec: AudioCodecPref,
+    video_codec: VideoCodecPref,
 ) -> PluginResult<SelectedStream> {
-    let best_video = pick_best_video_only(formats, max_height);
+    let best_video = pick_best_video_only(formats, max_height, video_codec);
     let best_audio = pick_best_audio(formats, audio_lang, audio_codec);
-    let best_prog = pick_best_progressive(formats, max_height, audio_lang);
+    let best_prog = pick_best_progressive(formats, max_height, audio_lang, video_codec);
     match (best_video, best_audio) {
         (Some(video), Some(audio)) => {
             // If a progressive stream matches or exceeds the adaptive video's quality
@@ -360,8 +406,9 @@ fn pick_best_video_and_audio(
 fn pick_best_video_only<'a>(
     formats: &[&'a MediaFormat],
     max_height: Option<u32>,
+    video_codec: VideoCodecPref,
 ) -> Option<&'a MediaFormat> {
-    formats
+    let candidates: Vec<&'a MediaFormat> = formats
         .iter()
         .copied()
         .filter(|f| f.is_video_only())
@@ -370,13 +417,25 @@ fn pick_best_video_only<'a>(
             (Some(_), None) => false,
             (None, _) => true,
         })
-        .max_by_key(|f| video_score(f))
+        .collect();
+    if video_codec == VideoCodecPref::AvoidAv1 {
+        if let Some(best_non_av1) = candidates
+            .iter()
+            .copied()
+            .filter(|f| !is_av1_codec(f))
+            .max_by_key(|f| video_score(f))
+        {
+            return Some(best_non_av1);
+        }
+    }
+    candidates.into_iter().max_by_key(|f| video_score(f))
 }
 
 fn pick_best_progressive<'a>(
     formats: &[&'a MediaFormat],
     max_height: Option<u32>,
     audio_lang: Option<&str>,
+    video_codec: VideoCodecPref,
 ) -> Option<&'a MediaFormat> {
     // Prefer true single-file progressive (e.g. itag 18); HLS master/variants
     // also report video+audio but can be huge — only fall back to them.
@@ -386,7 +445,8 @@ fn pick_best_progressive<'a>(
     } else {
         formats
     };
-    pool.iter()
+    let candidates: Vec<&'a MediaFormat> = pool
+        .iter()
         .copied()
         .filter(|f| f.is_progressive())
         .filter(|f| f.format_id != "hls")
@@ -399,7 +459,18 @@ fn pick_best_progressive<'a>(
             (Some(_), None) => true,
             (None, _) => true,
         })
-        .max_by_key(|f| video_score(f))
+        .collect();
+    if video_codec == VideoCodecPref::AvoidAv1 {
+        if let Some(best_non_av1) = candidates
+            .iter()
+            .copied()
+            .filter(|f| !is_av1_codec(f))
+            .max_by_key(|f| video_score(f))
+        {
+            return Some(best_non_av1);
+        }
+    }
+    candidates.into_iter().max_by_key(|f| video_score(f))
 }
 
 fn pick_best_audio<'a>(
@@ -756,6 +827,78 @@ mod tests {
             }
         );
         assert!(FormatPreset::parse("nonsense").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn weak_pc_avoid_av1_picks_h264_or_vp9_and_falls_back_when_av1_only(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let formats = vec![
+            mk_fmt(
+                "399",
+                "mp4",
+                Some("av01.0.08M.08"),
+                None,
+                Some(1080),
+                4_000_000,
+            ),
+            mk_fmt(
+                "136",
+                "mp4",
+                Some("avc1.64001f"),
+                None,
+                Some(720),
+                1_800_000,
+            ),
+            mk_fmt("251", "webm", None, Some("opus"), None, 160_000),
+        ];
+
+        // Default Auto picks highest resolution (1080p AV1).
+        let auto_sel = select_formats_with_prefs(
+            &formats,
+            FormatPreset::Best,
+            None,
+            AudioCodecPref::Auto,
+            VideoCodecPref::Auto,
+        )?;
+        assert!(
+            matches!(auto_sel, SelectedStream::VideoAndAudio { video, .. } if video.format_id == "399")
+        );
+
+        // AvoidAv1 skips 1080p AV1 and chooses 720p H.264 for hardware decode on Vega 11 / Termux.
+        let weak_sel = select_formats_with_prefs(
+            &formats,
+            FormatPreset::Best,
+            None,
+            AudioCodecPref::Auto,
+            VideoCodecPref::AvoidAv1,
+        )?;
+        assert!(
+            matches!(weak_sel, SelectedStream::VideoAndAudio { video, .. } if video.format_id == "136")
+        );
+
+        // If only AV1 exists, AvoidAv1 falls back gracefully rather than failing.
+        let av1_only = vec![
+            mk_fmt(
+                "399",
+                "mp4",
+                Some("av01.0.08M.08"),
+                None,
+                Some(1080),
+                4_000_000,
+            ),
+            mk_fmt("251", "webm", None, Some("opus"), None, 160_000),
+        ];
+        let fallback_sel = select_formats_with_prefs(
+            &av1_only,
+            FormatPreset::Best,
+            None,
+            AudioCodecPref::Auto,
+            VideoCodecPref::AvoidAv1,
+        )?;
+        assert!(
+            matches!(fallback_sel, SelectedStream::VideoAndAudio { video, .. } if video.format_id == "399")
+        );
         Ok(())
     }
 }

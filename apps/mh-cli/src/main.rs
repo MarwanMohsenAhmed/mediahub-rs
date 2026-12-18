@@ -5,28 +5,34 @@
 //! - `mh formats <url>`
 //! - `mh search <query>`
 //! - `mh browse <url>`
-//! - `mh download <url> [preset]` (supports single videos, playlists, and channels)
+//! - `mh download <url> [preset]` (supports single videos, playlists, channels, and `--batch-file`)
+//! - `mh update` (GitHub Releases check + remote YouTube client-matrix sync)
 //! - `mh plugins list`
 
 mod args;
 mod cmd_download;
 mod output;
 mod playlist;
+mod update;
 
 use args::{normalize_cli_args, Cli, Commands, PluginCommands};
 use clap::Parser;
-use cmd_download::{download_single_video, run_batch_download, DownloadParams};
+use cmd_download::{
+    download_single_video, run_batch_download, run_batch_file_download, DownloadParams,
+};
 use mh_cache::DiskCache;
-use mh_core::{AudioCodecPref, Dispatcher, FormatPreset, PluginRegistry};
+use mh_core::{AudioCodecPref, Dispatcher, FormatPreset, PluginRegistry, VideoCodecPref};
 use mh_dl::{parse_download_section, AudioCodecChoice, DownloadOptions, Downloader, MergeFormat};
 use mh_net::{CookieJar, NetClient, NetConfig, NetHost};
 use mh_plugin_youtube::{
-    clients::LocaleConfig,
+    clients::{ClientMatrix, LocaleConfig},
     po_token::{build_po_token_provider, PoTokenProvider},
     YouTubePlugin,
 };
-use mh_types::HostServices;
-use output::{format_duration, init_tracing, print_format_row};
+use mh_types::{HostServices, PluginError};
+use output::{
+    format_duration, init_tracing, print_format_row, FriendlyError, EXIT_GENERAL, EXIT_OK,
+};
 use playlist::{
     append_download_archive, archive_entry_key, is_playlist_or_channel_url, load_download_archive,
 };
@@ -34,6 +40,12 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use update::run_update;
+
+/// Weak-PC chunk buffer size (512 KiB) to bound peak RAM on low-memory PCs and Termux.
+const WEAK_PC_CHUNK_BYTES: u64 = 512 * 1024;
+/// Weak-PC maximum concurrent byte-range / fragment workers.
+const WEAK_PC_MAX_CONCURRENCY: usize = 2;
 
 #[cfg(unix)]
 fn ignore_sigxfsz() {
@@ -44,12 +56,71 @@ fn ignore_sigxfsz() {
     }
 }
 
+/// Resolves a safe default cache directory across Termux/Android, Windows, Linux/macOS XDG,
+/// and minimal environments, avoiding writes into read-only `/sdcard` or system directories.
+pub(crate) fn resolve_default_cache_dir() -> PathBuf {
+    resolve_default_cache_dir_from_env(
+        std::env::var_os("TERMUX_VERSION").is_some(),
+        std::env::var("PREFIX").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var("XDG_CACHE_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+pub(crate) fn resolve_default_cache_dir_from_env(
+    has_termux_version: bool,
+    prefix: Option<&str>,
+    local_app_data: Option<&str>,
+    xdg_cache_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    let is_termux = has_termux_version || prefix.map(|p| p.contains("com.termux")).unwrap_or(false);
+
+    if is_termux {
+        if let Some(xdg) = xdg_cache_home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(xdg).join("mediahub");
+        }
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(h).join(".cache").join("mediahub");
+        }
+        if let Some(p) = prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(p).join("tmp").join("mediahub-cache");
+        }
+    }
+
+    if let Some(local) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(local).join("mediahub").join("cache");
+    }
+    if let Some(xdg) = xdg_cache_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("mediahub");
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h).join(".cache").join("mediahub");
+    }
+
+    PathBuf::from(".mediahub-cache")
+}
+
+fn load_active_client_matrix(
+    explicit_path: Option<&PathBuf>,
+    cache_dir: &std::path::Path,
+) -> Result<Arc<ClientMatrix>, PluginError> {
+    if let Some(path) = explicit_path {
+        let matrix = ClientMatrix::load_from_path(path)?;
+        return Ok(Arc::new(matrix));
+    }
+    let (matrix, _source) = ClientMatrix::load_from_cache_or_builtin(cache_dir);
+    Ok(Arc::new(matrix))
+}
+
 fn main() -> ExitCode {
     #[cfg(unix)]
     ignore_sigxfsz();
 
     let normalized = normalize_cli_args(std::env::args_os().collect());
     let cli = Cli::parse_from(normalized);
+    let json_mode = cli.json;
     init_tracing(cli.verbose);
 
     // Fast path: `plugins list` requires zero network/runtime startup.
@@ -57,17 +128,28 @@ fn main() -> ExitCode {
         action: PluginCommands::List,
     } = &cli.command
     {
+        let cache_dir = cli
+            .cache_dir
+            .clone()
+            .unwrap_or_else(resolve_default_cache_dir);
+        let client_matrix = match load_active_client_matrix(cli.client_matrix.as_ref(), &cache_dir)
+        {
+            Ok(m) => m,
+            Err(err) => {
+                return emit_friendly_error(&FriendlyError::from_plugin_error(&err), json_mode)
+            }
+        };
         let po_provider =
             build_po_token_provider(cli.po_token.as_deref(), cli.po_token_url.as_deref());
         let locale = LocaleConfig::new(Some(&cli.hl), cli.gl.as_deref());
-        let registry = build_registry(po_provider, locale);
+        let registry = build_registry(po_provider, locale, client_matrix);
         if cli.json {
             let manifests = registry.list_manifests();
             match serde_json::to_string_pretty(&manifests) {
                 Ok(out) => println!("{out}"),
                 Err(err) => {
                     eprintln!("error: failed to serialize plugins: {err}");
-                    return ExitCode::FAILURE;
+                    return ExitCode::from(EXIT_GENERAL);
                 }
             }
         } else {
@@ -101,7 +183,7 @@ fn main() -> ExitCode {
                 );
             }
         }
-        return ExitCode::SUCCESS;
+        return ExitCode::from(EXIT_OK);
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -111,16 +193,29 @@ fn main() -> ExitCode {
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("error: failed to start async runtime: {err}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(EXIT_GENERAL);
         }
     };
     match runtime.block_on(run_async(cli)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::from(EXIT_OK),
         Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
+            let friendly = FriendlyError::from_boxed_error(err.as_ref());
+            emit_friendly_error(&friendly, json_mode)
         }
     }
+}
+
+fn emit_friendly_error(friendly: &FriendlyError, json_mode: bool) -> ExitCode {
+    if json_mode {
+        if let Ok(rendered) = serde_json::to_string_pretty(&friendly.to_json()) {
+            eprintln!("{rendered}");
+        } else {
+            eprintln!("{}", friendly.render_text());
+        }
+    } else {
+        eprintln!("{}", friendly.render_text());
+    }
+    ExitCode::from(friendly.exit_code)
 }
 
 async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -128,18 +223,42 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => CookieJar::from_netscape_file(path)?,
         None => CookieJar::empty(),
     };
-    let cache_dir = cli
-        .cache_dir
-        .unwrap_or_else(|| PathBuf::from(".mediahub-cache"));
-    let cache = Arc::new(DiskCache::new(cache_dir)?);
+    let cache_dir = cli.cache_dir.unwrap_or_else(resolve_default_cache_dir);
+    let cache = Arc::new(DiskCache::new(cache_dir.clone())?);
     let net_client = NetClient::new(NetConfig {
         cookies,
         ..NetConfig::default()
     })?;
     let host = Arc::new(NetHost::new(net_client.clone(), Some(cache)));
+
+    if let Commands::Update {
+        check_only,
+        clients_only,
+        sync_clients,
+        matrix_url,
+    } = cli.command
+    {
+        run_update(
+            host.as_ref(),
+            &cache_dir,
+            check_only,
+            clients_only,
+            sync_clients,
+            matrix_url.as_deref(),
+            cli.json,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let client_matrix = load_active_client_matrix(cli.client_matrix.as_ref(), &cache_dir)?;
     let po_provider = build_po_token_provider(cli.po_token.as_deref(), cli.po_token_url.as_deref());
     let locale = LocaleConfig::new(Some(&cli.hl), cli.gl.as_deref());
-    let registry = build_registry(Arc::clone(&po_provider), locale.clone());
+    let registry = build_registry(
+        Arc::clone(&po_provider),
+        locale.clone(),
+        Arc::clone(&client_matrix),
+    );
     let dispatcher = Arc::new(Dispatcher::new(
         registry,
         Arc::clone(&host) as Arc<dyn HostServices>,
@@ -250,11 +369,13 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Download {
             url,
             preset,
+            batch_file,
             format,
             audio_lang,
             merge_format,
             audio_codec,
             download_sections,
+            weak_pc,
             output,
             concurrency,
             ffmpeg,
@@ -271,7 +392,17 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ignore_errors,
             download_archive,
         } => {
-            let selector_str = format.as_deref().unwrap_or(&preset);
+            // Support both `mh download -a urls.txt 720p` and `mh download <url> 720p`.
+            let (effective_url, effective_preset_str) =
+                resolve_download_url_and_preset(url, preset, batch_file.is_some());
+
+            if batch_file.is_none() && effective_url.is_none() {
+                return Err(Box::new(PluginError::Other(
+                    "missing URL or --batch-file <FILE> for `mh download`".to_string(),
+                )));
+            }
+
+            let selector_str = format.as_deref().unwrap_or(effective_preset_str.as_str());
             let parsed_preset = FormatPreset::parse(selector_str)?;
             let parsed_merge = MergeFormat::parse(&merge_format)?;
             let parsed_audio_codec = AudioCodecChoice::parse(&audio_codec)?;
@@ -287,14 +418,28 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .map(str::to_string)
                 .collect();
 
+            let (effective_concurrency, chunk_size_bytes, video_codec_pref) = if weak_pc {
+                (
+                    concurrency.clamp(1, WEAK_PC_MAX_CONCURRENCY),
+                    WEAK_PC_CHUNK_BYTES,
+                    VideoCodecPref::AvoidAv1,
+                )
+            } else {
+                (
+                    concurrency.max(1),
+                    DownloadOptions::default().chunk_size_bytes,
+                    VideoCodecPref::Auto,
+                )
+            };
+
             let downloader = Downloader::new(
                 net_client,
                 DownloadOptions {
-                    concurrency,
+                    concurrency: effective_concurrency,
+                    chunk_size_bytes,
                     ffmpeg_bin: ffmpeg,
                     resume: !no_resume,
                     subtitle_sleep_ms: sleep_subtitles,
-                    ..DownloadOptions::default()
                 },
             );
             let params = DownloadParams {
@@ -303,8 +448,10 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 merge_format: parsed_merge,
                 audio_codec: parsed_audio_codec,
                 audio_codec_pref: parsed_audio_pref,
+                video_codec_pref,
                 section: parsed_section,
                 locale,
+                client_matrix,
                 output,
                 write_subs,
                 write_auto_subs,
@@ -315,16 +462,14 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 json_mode: cli.json,
             };
 
-            let is_batch =
-                is_playlist_or_channel_url(&url) || playlist_items.is_some() || limit.is_some();
-
-            if is_batch {
-                run_batch_download(
+            if let Some(batch_path) = batch_file.as_deref() {
+                run_batch_file_download(
                     &dispatcher,
                     &downloader,
                     &host,
                     &po_provider,
-                    &url,
+                    batch_path,
+                    effective_url.as_deref(),
                     &params,
                     playlist_items.as_deref(),
                     limit,
@@ -332,50 +477,159 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     download_archive.as_deref(),
                 )
                 .await?;
-            } else {
-                let mut archive = match download_archive.as_deref() {
-                    Some(p) => load_download_archive(p).await?,
-                    None => HashSet::new(),
-                };
-                let outcome = download_single_video(
-                    &dispatcher,
-                    &downloader,
-                    &host,
-                    &po_provider,
-                    &url,
-                    &params,
-                    &archive,
-                )
-                .await?;
-                if outcome.status == "succeeded" {
-                    if let Some(archive_path) = download_archive.as_deref() {
-                        let key = archive_entry_key("youtube", &outcome.id);
-                        if archive.insert(key.clone()) {
-                            append_download_archive(archive_path, &key).await?;
+            } else if let Some(target_url) = effective_url {
+                let is_batch = is_playlist_or_channel_url(&target_url)
+                    || playlist_items.is_some()
+                    || limit.is_some();
+
+                if is_batch {
+                    run_batch_download(
+                        &dispatcher,
+                        &downloader,
+                        &host,
+                        &po_provider,
+                        &target_url,
+                        &params,
+                        playlist_items.as_deref(),
+                        limit,
+                        ignore_errors,
+                        download_archive.as_deref(),
+                    )
+                    .await?;
+                } else {
+                    let mut archive = match download_archive.as_deref() {
+                        Some(p) => load_download_archive(p).await?,
+                        None => HashSet::new(),
+                    };
+                    let outcome = download_single_video(
+                        &dispatcher,
+                        &downloader,
+                        &host,
+                        &po_provider,
+                        &target_url,
+                        &params,
+                        &archive,
+                    )
+                    .await?;
+                    if outcome.status == "succeeded" {
+                        if let Some(archive_path) = download_archive.as_deref() {
+                            let key = archive_entry_key("youtube", &outcome.id);
+                            if archive.insert(key.clone()) {
+                                append_download_archive(archive_path, &key).await?;
+                            }
                         }
                     }
-                }
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&outcome.to_json())?);
-                } else if outcome.status == "skipped" {
-                    println!("Skipped (already in archive): {}", outcome.id);
-                } else {
-                    if let Some(p) = &outcome.path {
-                        println!("Saved: {}", p.display());
-                    }
-                    for s in &outcome.subtitles {
-                        println!("Saved subtitle: {}", s.display());
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&outcome.to_json())?);
+                    } else if outcome.status == "skipped" {
+                        println!("Skipped (already in archive): {}", outcome.id);
+                    } else {
+                        if let Some(p) = &outcome.path {
+                            println!("Saved: {}", p.display());
+                        }
+                        for s in &outcome.subtitles {
+                            println!("Saved subtitle: {}", s.display());
+                        }
                     }
                 }
             }
         }
-        Commands::Plugins { .. } => {}
+        Commands::Update { .. } | Commands::Plugins { .. } => {}
     }
     Ok(())
 }
 
-fn build_registry(provider: Arc<dyn PoTokenProvider>, locale: LocaleConfig) -> PluginRegistry {
+/// Disambiguates positional `[url] [preset]` when `--batch-file` is passed so
+/// `mh download -a urls.txt 720p` treats `720p` as the format preset instead of a URL.
+fn resolve_download_url_and_preset(
+    url: Option<String>,
+    preset: Option<String>,
+    has_batch_file: bool,
+) -> (Option<String>, String) {
+    if has_batch_file && preset.is_none() {
+        if let Some(candidate) = url {
+            if FormatPreset::parse(&candidate).is_ok() {
+                return (None, candidate);
+            }
+            return (Some(candidate), "best".to_string());
+        }
+    }
+    (url, preset.unwrap_or_else(|| "best".to_string()))
+}
+
+fn build_registry(
+    provider: Arc<dyn PoTokenProvider>,
+    locale: LocaleConfig,
+    client_matrix: Arc<ClientMatrix>,
+) -> PluginRegistry {
     let mut registry = PluginRegistry::new();
-    registry.register(Arc::new(YouTubePlugin::with_config(provider, locale)));
+    registry.register(Arc::new(YouTubePlugin::with_full_config(
+        provider,
+        locale,
+        client_matrix,
+    )));
     registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_termux_windows_xdg_and_fallback_cache_dirs() {
+        let termux = resolve_default_cache_dir_from_env(
+            true,
+            Some("/data/data/com.termux/files/usr"),
+            None,
+            None,
+            Some("/data/data/com.termux/files/home"),
+        );
+        assert_eq!(
+            termux,
+            PathBuf::from("/data/data/com.termux/files/home/.cache/mediahub")
+        );
+
+        let termux_prefix_only = resolve_default_cache_dir_from_env(
+            false,
+            Some("/data/data/com.termux/files/usr"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            termux_prefix_only,
+            PathBuf::from("/data/data/com.termux/files/usr/tmp/mediahub-cache")
+        );
+
+        let win = resolve_default_cache_dir_from_env(
+            false,
+            None,
+            Some(r"C:\Users\Marwan\AppData\Local"),
+            None,
+            None,
+        );
+        assert_eq!(
+            win,
+            PathBuf::from(r"C:\Users\Marwan\AppData\Local")
+                .join("mediahub")
+                .join("cache")
+        );
+
+        let xdg = resolve_default_cache_dir_from_env(false, None, None, Some("/tmp/xdg"), None);
+        assert_eq!(xdg, PathBuf::from("/tmp/xdg/mediahub"));
+
+        let fallback = resolve_default_cache_dir_from_env(false, None, None, None, None);
+        assert_eq!(fallback, PathBuf::from(".mediahub-cache"));
+    }
+
+    #[test]
+    fn resolves_batch_file_positional_preset_cleanly() {
+        let (u, p) = resolve_download_url_and_preset(Some("720p".to_string()), None, true);
+        assert!(u.is_none());
+        assert_eq!(p, "720p");
+
+        let (u2, p2) = resolve_download_url_and_preset(Some("dQw4w9WgXcQ".to_string()), None, true);
+        assert_eq!(u2.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(p2, "best");
+    }
 }

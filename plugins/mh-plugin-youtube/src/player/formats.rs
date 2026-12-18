@@ -40,7 +40,7 @@ pub(crate) async fn expand_hls_manifest(
 ) -> PluginResult<Vec<MediaFormat>> {
     let req = HttpRequest::get(hls_url)
         .with_cookies(client.supports_cookies)
-        .with_header("user-agent", client.user_agent);
+        .with_header("user-agent", client.user_agent.as_ref());
     let resp = host.http(req).await?;
     if !(200..300).contains(&resp.status) {
         return Err(PluginError::Network {

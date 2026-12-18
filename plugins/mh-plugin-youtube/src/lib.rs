@@ -1,7 +1,7 @@
 //! YouTube extractor plugin powered by the InnerTube API.
 //!
 //! Features:
-//! - Multi-client fallback matrix (`VISIONOS`, `IOS_PRODUCER`, `TV_SAMSUNG`, `WEB`)
+//! - Hot-updatable multi-client fallback matrix (`VISIONOS`, `IOS_PRODUCER`, `TV_SAMSUNG`, `WEB`)
 //! - Configurable `hl`/`gl` locale support (e.g. `--hl ar --gl EG`)
 //! - Direct-URL format extraction with full [`mh_types::FormatProvenance`]
 //! - Pluggable Proof-of-Origin (`PoTokenProvider`: static token + `bgutil` HTTP)
@@ -17,7 +17,7 @@ pub mod po_token;
 pub mod search;
 
 use async_trait::async_trait;
-use clients::LocaleConfig;
+use clients::{ClientMatrix, LocaleConfig};
 use mh_types::{
     Capabilities, ExtractResult, FeedPage, HostServices, PluginManifest, PluginResult, SitePlugin,
 };
@@ -30,30 +30,49 @@ pub struct YouTubePlugin {
     manifest: PluginManifest,
     po_token_provider: Arc<dyn PoTokenProvider>,
     locale: LocaleConfig,
+    client_matrix: Arc<ClientMatrix>,
 }
 
 impl YouTubePlugin {
     /// Creates a new `YouTubePlugin` instance using the default environment PO-token provider
-    /// (`MH_PO_TOKEN` / `MH_PO_TOKEN_URL`) and default locale (`hl = "en"`, `gl = None`).
+    /// (`MH_PO_TOKEN` / `MH_PO_TOKEN_URL`), default locale (`hl = "en"`, `gl = None`),
+    /// and the compiled-in default [`ClientMatrix`].
     pub fn new() -> Self {
-        Self::with_config(Arc::new(EnvPoTokenProvider), LocaleConfig::default())
+        Self::with_full_config(
+            Arc::new(EnvPoTokenProvider),
+            LocaleConfig::default(),
+            Arc::new(ClientMatrix::builtin()),
+        )
     }
 
     /// Creates a new `YouTubePlugin` instance with an explicit [`PoTokenProvider`].
     pub fn with_po_token_provider(po_token_provider: Arc<dyn PoTokenProvider>) -> Self {
-        Self::with_config(po_token_provider, LocaleConfig::default())
+        Self::with_full_config(
+            po_token_provider,
+            LocaleConfig::default(),
+            Arc::new(ClientMatrix::builtin()),
+        )
     }
 
     /// Creates a new `YouTubePlugin` instance with explicit [`PoTokenProvider`] and [`LocaleConfig`].
     pub fn with_config(po_token_provider: Arc<dyn PoTokenProvider>, locale: LocaleConfig) -> Self {
+        Self::with_full_config(po_token_provider, locale, Arc::new(ClientMatrix::builtin()))
+    }
+
+    /// Creates a new `YouTubePlugin` instance with explicit [`PoTokenProvider`],
+    /// [`LocaleConfig`], and hot-updatable [`ClientMatrix`].
+    pub fn with_full_config(
+        po_token_provider: Arc<dyn PoTokenProvider>,
+        locale: LocaleConfig,
+        client_matrix: Arc<ClientMatrix>,
+    ) -> Self {
+        let matrix_summary = client_matrix.summary_names();
         Self {
             manifest: PluginManifest {
                 id: "youtube".to_string(),
                 name: "YouTube".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                description:
-                    "YouTube InnerTube extractor (VISIONOS, IOS_PRODUCER, TV_SAMSUNG, WEB)"
-                        .to_string(),
+                description: format!("YouTube InnerTube extractor ({matrix_summary})"),
                 domains: vec![
                     "youtube.com".to_string(),
                     "youtu.be".to_string(),
@@ -71,7 +90,13 @@ impl YouTubePlugin {
             },
             po_token_provider,
             locale,
+            client_matrix,
         }
+    }
+
+    /// Returns a shared handle to the active [`ClientMatrix`].
+    pub fn client_matrix(&self) -> &Arc<ClientMatrix> {
+        &self.client_matrix
     }
 }
 
@@ -103,11 +128,12 @@ impl SitePlugin for YouTubePlugin {
     }
 
     async fn extract(&self, url: &str, host: &dyn HostServices) -> PluginResult<ExtractResult> {
-        player::extract_video_with_options(
+        player::extract_video_with_matrix(
             url,
             host,
             Some(self.po_token_provider.as_ref()),
             &self.locale,
+            &self.client_matrix,
         )
         .await
     }

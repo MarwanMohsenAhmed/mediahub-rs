@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-18",
+  "player_clients": [
+    {
+      "name": "VISIONOS",
+      "version": "1.02",
+      "header_id": "101",
+      "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+      "device_make": "Apple",
+      "device_model": "RealityDevice17,1",
+      "os_name": "visionOS",
+      "os_version": "26.5.23O471",
+      "android_sdk_version": null,
+      "send_web_headers": false,
+      "supports_cookies": false
+    },
+    {
+      "name": "IOS_PRODUCER",
+      "version": "0.147.945",
+      "header_id": "92",
+      "user_agent": "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+      "device_make": "Apple",
+      "device_model": "iPhone16,2",
+      "os_name": "iPhone",
+      "os_version": "18.3.2.22D82",
+      "android_sdk_version": null,
+      "send_web_headers": false,
+      "supports_cookies": false
+    },
+    {
+      "name": "TVHTML5",
+      "version": "5.20260707",
+      "header_id": "7",
+      "user_agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+      "device_make": "Samsung",
+      "device_model": "UKS9800",
+      "os_name": "Tizen",
+      "os_version": "2.4.0",
+      "android_sdk_version": null,
+      "send_web_headers": true,
+      "supports_cookies": true
+    },
+    {
+      "name": "WEB",
+      "version": "2.20260708.00.00",
+      "header_id": "1",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "device_make": null,
+      "device_model": null,
+      "os_name": "Windows",
+      "os_version": "10.0",
+      "android_sdk_version": null,
+      "send_web_headers": true,
+      "supports_cookies": true
+    }
+  ],
+  "progressive_probe_clients": [
+    {
+      "name": "IOS_PRODUCER",
+      "version": "0.147.945",
+      "header_id": "92",
+      "user_agent": "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+      "device_make": "Apple",
+      "device_model": "iPhone16,2",
+      "os_name": "iPhone",
+      "os_version": "18.3.2.22D82",
+      "android_sdk_version": null,
+      "send_web_headers": false,
+      "supports_cookies": false
+    },
+    {
+      "name": "TVHTML5",
+      "version": "5.20260707",
+      "header_id": "7",
+      "user_agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+      "device_make": "Samsung",
+      "device_model": "UKS9800",
+      "os_name": "Tizen",
+      "os_version": "2.4.0",
+      "android_sdk_version": null,
+      "send_web_headers": true,
+      "supports_cookies": true
+    },
+    {
+      "name": "WEB",
+      "version": "2.20260708.00.00",
+      "header_id": "1",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "device_make": null,
+      "device_model": null,
+      "os_name": "Windows",
+      "os_version": "10.0",
+      "android_sdk_version": null,
+      "send_web_headers": true,
+      "supports_cookies": true
+    }
+  ]
+}

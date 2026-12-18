@@ -1,7 +1,8 @@
 //! InnerTube `/youtubei/v1/player` extraction, `visitorData` session bootstrap &
 //! re-bootstrap, playability classification with error precedence, parallel
 //! `/youtubei/v1/player` + `/youtubei/v1/next` chapter extraction, lazy secondary
-//! progressive format probing, translatable ASR subtitles, and 2026 client-matrix fallback.
+//! progressive format probing, translatable ASR subtitles, and hot-updatable
+//! 2026 client-matrix fallback.
 
 pub mod chapters;
 pub mod formats;
@@ -28,7 +29,8 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::clients::{
-    InnerTubeClient, LocaleConfig, PLAYER_CLIENT_MATRIX, PROGRESSIVE_PROBE_CLIENTS, WEB,
+    ClientMatrix, InnerTubeClient, LocaleConfig, PLAYER_CLIENT_MATRIX, PROGRESSIVE_PROBE_CLIENTS,
+    WEB,
 };
 use crate::json_walk::{extract_thumbnails, walk, walk_bool, walk_str, walk_u64};
 use crate::po_token::{append_pot_param, PoTokenProvider};
@@ -43,7 +45,7 @@ const VISITOR_DATA_CACHE_KEY: &str = "yt:visitor_data:v1";
 const VISITOR_DATA_TTL_SECS: u64 = 6 * 60 * 60;
 
 /// Extracts a YouTube video's metadata, playable formats (including expanded HLS
-/// variants), subtitles, and chapters by walking the InnerTube client matrix.
+/// variants), subtitles, and chapters by walking the default InnerTube client matrix.
 pub async fn extract_video(raw_url: &str, host: &dyn HostServices) -> PluginResult<ExtractResult> {
     extract_video_with_po_token(raw_url, host, None).await
 }
@@ -69,6 +71,32 @@ pub async fn extract_video_with_options(
     po_provider: Option<&dyn PoTokenProvider>,
     locale: &LocaleConfig,
 ) -> PluginResult<ExtractResult> {
+    extract_video_with_clients(raw_url, host, po_provider, locale, PLAYER_CLIENT_MATRIX).await
+}
+
+/// Extracts a YouTube video using a hot-updatable [`ClientMatrix`].
+pub async fn extract_video_with_matrix(
+    raw_url: &str,
+    host: &dyn HostServices,
+    po_provider: Option<&dyn PoTokenProvider>,
+    locale: &LocaleConfig,
+    matrix: &ClientMatrix,
+) -> PluginResult<ExtractResult> {
+    let clients = if matrix.player_clients.is_empty() {
+        PLAYER_CLIENT_MATRIX
+    } else {
+        matrix.player_clients.as_slice()
+    };
+    extract_video_with_clients(raw_url, host, po_provider, locale, clients).await
+}
+
+async fn extract_video_with_clients(
+    raw_url: &str,
+    host: &dyn HostServices,
+    po_provider: Option<&dyn PoTokenProvider>,
+    locale: &LocaleConfig,
+    clients: &[InnerTubeClient],
+) -> PluginResult<ExtractResult> {
     let video_id = parse_video_id(raw_url)?;
     let mut visitor_data = load_or_bootstrap_visitor_data(host).await;
     let po_token = match po_provider {
@@ -85,10 +113,10 @@ pub async fn extract_video_with_options(
     let mut best_error: Option<PluginError> = None;
     let mut cached_next_chapters: Option<Vec<Chapter>> = None;
 
-    for (idx, client) in PLAYER_CLIENT_MATRIX.iter().enumerate() {
+    for (idx, client) in clients.iter().enumerate() {
         debug!(
             video_id = %video_id,
-            client = client.name,
+            client = %client.name,
             has_visitor_data = visitor_data.is_some(),
             has_po_token = po_token.is_some(),
             "attempting player extraction"
@@ -148,7 +176,7 @@ pub async fn extract_video_with_options(
                 let msg = format!("{}: {err}", client.name);
                 warn!(
                     video_id = %video_id,
-                    client = client.name,
+                    client = %client.name,
                     error = %err,
                     "client extraction failed"
                 );
@@ -189,13 +217,57 @@ pub async fn probe_secondary_formats(
     .await
 }
 
-/// Locale-aware secondary progressive client probe.
+/// Locale-aware secondary progressive client probe using the compiled-in default matrix.
 pub async fn probe_secondary_formats_with_locale(
     video_id: &str,
     already_tried: &[String],
     host: &dyn HostServices,
     po_provider: Option<&dyn PoTokenProvider>,
     locale: &LocaleConfig,
+) -> (Vec<MediaFormat>, Vec<String>) {
+    probe_secondary_formats_with_clients(
+        video_id,
+        already_tried,
+        host,
+        po_provider,
+        locale,
+        PROGRESSIVE_PROBE_CLIENTS,
+    )
+    .await
+}
+
+/// Locale- and [`ClientMatrix`]-aware secondary progressive client probe.
+pub async fn probe_secondary_formats_with_matrix(
+    video_id: &str,
+    already_tried: &[String],
+    host: &dyn HostServices,
+    po_provider: Option<&dyn PoTokenProvider>,
+    locale: &LocaleConfig,
+    matrix: &ClientMatrix,
+) -> (Vec<MediaFormat>, Vec<String>) {
+    let probe_clients = if matrix.progressive_probe_clients.is_empty() {
+        PROGRESSIVE_PROBE_CLIENTS
+    } else {
+        matrix.progressive_probe_clients.as_slice()
+    };
+    probe_secondary_formats_with_clients(
+        video_id,
+        already_tried,
+        host,
+        po_provider,
+        locale,
+        probe_clients,
+    )
+    .await
+}
+
+async fn probe_secondary_formats_with_clients(
+    video_id: &str,
+    already_tried: &[String],
+    host: &dyn HostServices,
+    po_provider: Option<&dyn PoTokenProvider>,
+    locale: &LocaleConfig,
+    probe_clients: &[InnerTubeClient],
 ) -> (Vec<MediaFormat>, Vec<String>) {
     let visitor_data = load_or_bootstrap_visitor_data(host).await;
     let po_token = match po_provider {
@@ -209,10 +281,10 @@ pub async fn probe_secondary_formats_with_locale(
     let mut extra_formats = Vec::new();
     let mut warnings = Vec::new();
 
-    for client in PROGRESSIVE_PROBE_CLIENTS {
+    for client in probe_clients {
         if already_tried
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(client.name))
+            .any(|name| name.eq_ignore_ascii_case(client.name.as_ref()))
         {
             continue;
         }
@@ -237,7 +309,7 @@ pub async fn probe_secondary_formats_with_locale(
             Err(err) => {
                 debug!(
                     video_id,
-                    client = client.name,
+                    client = %client.name,
                     error = %err,
                     "secondary progressive probe client failed"
                 );

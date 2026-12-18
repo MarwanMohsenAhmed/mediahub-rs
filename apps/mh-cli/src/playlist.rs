@@ -1,8 +1,9 @@
-//! Playlist/channel URL detection, `--playlist-items` range parsing, and
-//! download archive persistence.
+//! Playlist/channel URL detection, `--playlist-items` range parsing,
+//! `--batch-file` input loading (file or `-` stdin), and download archive persistence.
 
 use mh_types::{PluginError, PluginResult};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 
 pub fn is_playlist_or_channel_url(raw: &str) -> bool {
@@ -30,6 +31,40 @@ pub fn is_playlist_or_channel_url(raw: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Parses newline-delimited URLs or bare YouTube video/playlist IDs from a batch text buffer.
+///
+/// Strips any leading UTF-8 BOM (`\u{feff}`), trims whitespace, ignores empty lines and
+/// full-line `#` comments, and preserves `#` fragments inside URLs (such as `#t=10`).
+pub fn parse_batch_entries(raw: &str) -> Vec<String> {
+    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Loads batch download targets from `path`, or from standard input when `path == "-"`.
+pub async fn load_batch_file(path: &Path) -> PluginResult<Vec<String>> {
+    let raw = if path == Path::new("-") {
+        tokio::task::spawn_blocking(|| {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(mh_types::classify_io_error)?;
+            Ok::<String, PluginError>(buf)
+        })
+        .await
+        .map_err(|err| PluginError::Other(format!("failed reading batch stdin: {err}")))??
+    } else {
+        tokio::fs::read_to_string(path)
+            .await
+            .map_err(mh_types::classify_io_error)?
+    };
+    Ok(parse_batch_entries(&raw))
 }
 
 pub fn compute_max_browse_items(
@@ -189,11 +224,27 @@ mod tests {
         assert!(!is_playlist_or_channel_url("dQw4w9WgXcQ"));
     }
 
+    #[test]
+    fn parses_batch_file_entries_stripping_bom_comments_and_blanks() {
+        let input = "\u{feff}# My download queue\n\n  dQw4w9WgXcQ  \r\n# skipped\nhttps://www.youtube.com/watch?v=-H0R6mmfA80#t=10\n   \nPL1234567890abcdef\n";
+        let entries = parse_batch_entries(input);
+        assert_eq!(
+            entries,
+            vec![
+                "dQw4w9WgXcQ",
+                "https://www.youtube.com/watch?v=-H0R6mmfA80#t=10",
+                "PL1234567890abcdef",
+            ]
+        );
+    }
+
     #[tokio::test]
-    async fn download_archive_roundtrip_and_skip() -> Result<(), Box<dyn std::error::Error>> {
+    async fn download_archive_and_batch_file_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("mh-cli-archive-{}", std::process::id()));
         let archive_path = dir.join("archive.txt");
+        let batch_path = dir.join("urls.txt");
         let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await?;
 
         let empty = load_download_archive(&archive_path).await?;
         assert!(empty.is_empty());
@@ -202,6 +253,10 @@ mod tests {
         append_download_archive(&archive_path, &key).await?;
         let loaded = load_download_archive(&archive_path).await?;
         assert!(loaded.contains("youtube dQw4w9WgXcQ"));
+
+        tokio::fs::write(&batch_path, "# header\ndQw4w9WgXcQ\n\n-H0R6mmfA80\n").await?;
+        let batch = load_batch_file(&batch_path).await?;
+        assert_eq!(batch, vec!["dQw4w9WgXcQ", "-H0R6mmfA80"]);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
         Ok(())

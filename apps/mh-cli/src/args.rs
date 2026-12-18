@@ -14,16 +14,20 @@ pub const DEFAULT_SLEEP_SUBTITLES_MS: u64 = 1_200;
     version,
     about = "MediaHub — fast, plugin-based Rust media extractor and downloader",
     long_about = "MediaHub (mh) is a fast, native Rust media extraction engine and CLI.\n\nAll machine-readable --json output is written cleanly to stdout;\nprogress bars, warnings, and debug logs are always written to stderr.",
-    after_help = "EXAMPLES:\n  mh info \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh info dQw4w9WgXcQ\n  mh info -H0R6mmfA80\n  mh --hl ar --gl EG search \"El Waili\" --limit 5\n  mh download dQw4w9WgXcQ 1080p --merge-format mp4 --audio-codec aac -o downloads\n  mh download dQw4w9WgXcQ 720p --download-sections \"*00:10-00:45\" -o downloads\n  mh download dQw4w9WgXcQ audio --audio-codec mp3 -o downloads"
+    after_help = "EXAMPLES:\n  mh info \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"\n  mh info dQw4w9WgXcQ\n  mh info -H0R6mmfA80\n  mh --hl ar --gl EG search \"El Waili\" --limit 5\n  mh download dQw4w9WgXcQ 1080p --merge-format mp4 --audio-codec aac -o downloads\n  mh download dQw4w9WgXcQ 720p --weak-pc -o downloads\n  mh download --batch-file urls.txt 720p --ignore-errors --download-archive done.txt -o downloads\n  mh update --sync-clients"
 )]
 pub struct Cli {
     /// Path to a Netscape cookies.txt file (only sent to cookie-capable clients).
     #[arg(long, global = true, value_name = "PATH")]
     pub cookies: Option<PathBuf>,
 
-    /// Directory for disk TTL cache (defaults to ./.mediahub-cache).
+    /// Directory for disk TTL cache (defaults to OS/Termux-safe user cache directory).
     #[arg(long, global = true, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
+
+    /// Path to a local JSON InnerTube client matrix override (bypasses cached/built-in matrix).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub client_matrix: Option<PathBuf>,
 
     /// Static YouTube Proof-of-Origin (PO) token (overrides MH_PO_TOKEN env var).
     #[arg(long, global = true, value_name = "TOKEN")]
@@ -103,17 +107,19 @@ pub enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Download a video, playlist, or channel with dynamic .part resume, 403 refresh, HLS, clips, subtitles, and muxing.
+    /// Download a video, playlist, channel, or --batch-file queue with .part resume, 403 refresh, HLS, clips, subtitles, and muxing.
     #[command(
-        long_about = "Download a media URL, playlist, or channel using a format preset or explicit format IDs.\n\nPresets & Selectors:\n  best         Highest-resolution video + best audio (ffmpeg -c copy mux)\n  progressive  Single pre-muxed video+audio stream (no ffmpeg required)\n  audio        Best audio-only stream (Opus preferred over M4A)\n  <height>p    Cap resolution, e.g. 2160p, 1080p, 720p, 480p, 360p\n  <id>         Explicit single format ID from `mh formats` (e.g. 18, 251, 140-drc)\n  <vid>+<aid>  Explicit adaptive video+audio pair (e.g. 137+251, 248+251-0)\n\nInterrupted downloads preserve .part and .part.meta (dynamic chunk bitmap)\nand resume automatically on rerun unless --no-resume is passed.",
-        after_help = "EXAMPLES:\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p --merge-format mp4 -o downloads\n  mh download -H0R6mmfA80 480p --download-sections \"*00:10-00:45\" -o downloads\n  mh download dQw4w9WgXcQ audio --audio-codec mp3 -o downloads\n  mh download \"https://www.youtube.com/watch?v=0e3GPea1Tyg\" 720p --audio-lang es -o downloads\n  mh download \"https://www.youtube.com/playlist?list=PL...\" 720p --playlist-items 1-5 --ignore-errors --download-archive done.txt -o downloads"
+        long_about = "Download a media URL, playlist, channel, or --batch-file queue using a format preset or explicit format IDs.\n\nPresets & Selectors:\n  best         Highest-resolution video + best audio (ffmpeg -c copy mux)\n  progressive  Single pre-muxed video+audio stream (no ffmpeg required)\n  audio        Best audio-only stream (Opus preferred over M4A)\n  <height>p    Cap resolution, e.g. 2160p, 1080p, 720p, 480p, 360p\n  <id>         Explicit single format ID from `mh formats` (e.g. 18, 251, 140-drc)\n  <vid>+<aid>  Explicit adaptive video+audio pair (e.g. 137+251, 248+251-0)\n\nInterrupted downloads preserve .part and .part.meta (dynamic chunk bitmap)\nand resume automatically on rerun unless --no-resume is passed.",
+        after_help = "EXAMPLES:\n  mh download \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" 1080p --merge-format mp4 -o downloads\n  mh download -H0R6mmfA80 480p --download-sections \"*00:10-00:45\" -o downloads\n  mh download dQw4w9WgXcQ 1080p --weak-pc -o downloads\n  mh download -a urls.txt 720p --ignore-errors --download-archive done.txt -o downloads\n  mh download \"https://www.youtube.com/playlist?list=PL...\" 720p --playlist-items 1-5 --ignore-errors -o downloads"
     )]
     Download {
-        /// Video, playlist, or channel URL, schemeless URL, or 11-character YouTube video ID.
-        url: String,
+        /// Video, playlist, or channel URL, schemeless URL, or 11-character YouTube video ID (optional when --batch-file is provided).
+        url: Option<String>,
         /// Format selection preset or explicit ID: best, progressive, audio, <height>p, <id>, or <vid>+<aid>.
-        #[arg(default_value = "best")]
-        preset: String,
+        preset: Option<String>,
+        /// Read newline-separated URLs or video IDs from FILE (use '-' for stdin; ignores blank lines and '#' comments).
+        #[arg(short = 'a', long = "batch-file", value_name = "FILE")]
+        batch_file: Option<PathBuf>,
         /// Explicit format selector (overrides positional preset; e.g. `-f 137+251` or `-f 251`).
         #[arg(short = 'f', long = "format", value_name = "SPEC")]
         format: Option<String>,
@@ -129,6 +135,9 @@ pub enum Commands {
         /// Trim download to a time section (e.g. "*00:10-00:45", "*1:00-inf", "*-00:30").
         #[arg(long, value_name = "SPEC")]
         download_sections: Option<String>,
+        /// Low-resource preset for weak PCs (e.g. Vega 11) and Termux/Android: caps concurrency to 2, uses 512 KiB chunks, and avoids software AV1.
+        #[arg(long)]
+        weak_pc: bool,
         /// Output directory (created automatically if missing; default: current directory).
         #[arg(short, long, default_value = ".", value_name = "DIR")]
         output: PathBuf,
@@ -165,15 +174,33 @@ pub enum Commands {
         /// 1-indexed playlist/channel item selection (e.g. "1-5", "1,3,5", "2-").
         #[arg(long, value_name = "SPEC")]
         playlist_items: Option<String>,
-        /// Maximum number of playlist/channel items to download.
+        /// Maximum number of playlist/channel/batch items to download.
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
-        /// Continue downloading remaining playlist/channel items when an individual item fails.
+        /// Continue downloading remaining playlist/channel/batch items when an individual item fails.
         #[arg(short = 'i', long)]
         ignore_errors: bool,
         /// Record and skip already-downloaded video IDs in this archive file.
         #[arg(long, value_name = "FILE")]
         download_archive: Option<PathBuf>,
+    },
+    /// Check GitHub Releases for newer MediaHub versions and/or sync the remote YouTube client matrix.
+    #[command(
+        after_help = "EXAMPLES:\n  mh update\n  mh update --json\n  mh update --clients-only\n  mh update --sync-clients --matrix-url https://example.com/clients_matrix.json"
+    )]
+    Update {
+        /// Check for updates without writing any files to disk.
+        #[arg(long)]
+        check_only: bool,
+        /// Only refresh the remote YouTube InnerTube client matrix into the cache directory.
+        #[arg(long)]
+        clients_only: bool,
+        /// Also refresh the remote YouTube InnerTube client matrix alongside the release check.
+        #[arg(long)]
+        sync_clients: bool,
+        /// Custom URL for the remote clients_matrix.json file (implies client matrix sync unless --check-only).
+        #[arg(long, value_name = "URL")]
+        matrix_url: Option<String>,
     },
     /// Inspect registered site plugins and their capabilities (offline).
     Plugins {
@@ -230,6 +257,7 @@ pub fn normalize_cli_args(raw_args: Vec<OsString>) -> Vec<OsString> {
                 "download" => subcmd = Some("download"),
                 "search" => subcmd = Some("search"),
                 "browse" => subcmd = Some("browse"),
+                "update" => subcmd = Some("update"),
                 "plugins" => subcmd = Some("plugins"),
                 _ => {}
             }
@@ -260,10 +288,13 @@ fn is_value_taking_option(flag: &str) -> bool {
         flag,
         "--cookies"
             | "--cache-dir"
+            | "--client-matrix"
             | "--po-token"
             | "--po-token-url"
             | "--hl"
             | "--gl"
+            | "-a"
+            | "--batch-file"
             | "-f"
             | "--format"
             | "--audio-lang"
@@ -283,6 +314,7 @@ fn is_value_taking_option(flag: &str) -> bool {
             | "--download-archive"
             | "--plugin"
             | "--continuation"
+            | "--matrix-url"
     )
 }
 
@@ -323,6 +355,7 @@ mod tests {
             "aac",
             "--download-sections",
             "*00:10-00:45",
+            "--weak-pc",
             "-o",
             "downloads",
         ]))?;
@@ -335,17 +368,72 @@ mod tests {
                 merge_format,
                 audio_codec,
                 download_sections,
+                weak_pc,
                 output,
                 ..
             } => {
-                assert_eq!(url, "https://www.youtube.com/watch?v=-H0R6mmfA80");
-                assert_eq!(preset, "480p");
+                assert_eq!(
+                    url.as_deref(),
+                    Some("https://www.youtube.com/watch?v=-H0R6mmfA80")
+                );
+                assert_eq!(preset.as_deref(), Some("480p"));
                 assert_eq!(merge_format, "mp4");
                 assert_eq!(audio_codec, "aac");
                 assert_eq!(download_sections.as_deref(), Some("*00:10-00:45"));
+                assert!(weak_pc);
                 assert_eq!(output, PathBuf::from("downloads"));
             }
             _ => return Err("expected Download command".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_batch_file_and_update_subcommand() -> Result<(), Box<dyn std::error::Error>> {
+        let batch_cli = Cli::try_parse_from(norm(&[
+            "mh",
+            "download",
+            "-a",
+            "urls.txt",
+            "720p",
+            "--ignore-errors",
+        ]))?;
+        match batch_cli.command {
+            Commands::Download {
+                url,
+                batch_file,
+                ignore_errors,
+                ..
+            } => {
+                assert_eq!(batch_file, Some(PathBuf::from("urls.txt")));
+                assert_eq!(url.as_deref(), Some("720p"));
+                assert!(ignore_errors);
+            }
+            _ => return Err("expected Download command".into()),
+        }
+
+        let update_cli = Cli::try_parse_from(norm(&[
+            "mh",
+            "--json",
+            "update",
+            "--clients-only",
+            "--matrix-url",
+            "https://example.com/clients_matrix.json",
+        ]))?;
+        assert!(update_cli.json);
+        match update_cli.command {
+            Commands::Update {
+                clients_only,
+                matrix_url,
+                ..
+            } => {
+                assert!(clients_only);
+                assert_eq!(
+                    matrix_url.as_deref(),
+                    Some("https://example.com/clients_matrix.json")
+                );
+            }
+            _ => return Err("expected Update command".into()),
         }
         Ok(())
     }

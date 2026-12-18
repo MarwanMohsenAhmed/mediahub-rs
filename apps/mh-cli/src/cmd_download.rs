@@ -1,15 +1,17 @@
-//! Single-video and playlist/channel batch download orchestration, archive
-//! persistence, HTTP 403 mid-download URL refresher, lazy secondary progressive
-//! probing, container/audio-codec/section wiring, and subtitle warning surfacing.
+//! Single-video, playlist/channel, and `--batch-file` download orchestration,
+//! archive persistence, HTTP 403 mid-download URL refresher, lazy secondary progressive
+//! probing, container/audio-codec/video-codec/section wiring, and subtitle warning surfacing.
 
 use async_trait::async_trait;
-use mh_core::{select_formats_with_options, AudioCodecPref, Dispatcher, FormatPreset};
+use mh_core::{
+    select_formats_with_prefs, AudioCodecPref, Dispatcher, FormatPreset, VideoCodecPref,
+};
 use mh_dl::{
     AudioCodecChoice, DownloadPhase, DownloadProgress, Downloader, EmbedSubtitle, MergeFormat,
     MuxExtras, RefreshedStream, TimeSection, UrlRefresher,
 };
 use mh_net::NetHost;
-use mh_plugin_youtube::clients::LocaleConfig;
+use mh_plugin_youtube::clients::{ClientMatrix, LocaleConfig};
 use mh_plugin_youtube::po_token::PoTokenProvider;
 use mh_types::{MediaCardKind, PluginError, PluginResult};
 use serde_json::{json, Value};
@@ -21,8 +23,8 @@ use tokio::sync::mpsc;
 
 use crate::output::{describe_selection, SingleDownloadOutcome};
 use crate::playlist::{
-    append_download_archive, archive_entry_key, compute_max_browse_items, load_download_archive,
-    parse_playlist_items,
+    append_download_archive, archive_entry_key, compute_max_browse_items,
+    is_playlist_or_channel_url, load_batch_file, load_download_archive, parse_playlist_items,
 };
 
 pub struct DownloadParams {
@@ -31,8 +33,10 @@ pub struct DownloadParams {
     pub merge_format: MergeFormat,
     pub audio_codec: AudioCodecChoice,
     pub audio_codec_pref: AudioCodecPref,
+    pub video_codec_pref: VideoCodecPref,
     pub section: Option<TimeSection>,
     pub locale: LocaleConfig,
+    pub client_matrix: Arc<ClientMatrix>,
     pub output: PathBuf,
     pub write_subs: bool,
     pub write_auto_subs: bool,
@@ -50,6 +54,7 @@ struct DispatcherUrlRefresher {
     host: Arc<NetHost>,
     po_provider: Arc<dyn PoTokenProvider>,
     locale: LocaleConfig,
+    client_matrix: Arc<ClientMatrix>,
     url: String,
 }
 
@@ -82,12 +87,13 @@ impl UrlRefresher for DispatcherUrlRefresher {
                 .into_iter()
                 .collect();
             let (extra_formats, _) =
-                mh_plugin_youtube::player::probe_secondary_formats_with_locale(
+                mh_plugin_youtube::player::probe_secondary_formats_with_matrix(
                     &fresh.item.id,
                     &tried,
                     self.host.as_ref(),
                     Some(self.po_provider.as_ref()),
                     &self.locale,
+                    &self.client_matrix,
                 )
                 .await;
             fresh.item.formats.extend(extra_formats);
@@ -152,11 +158,12 @@ pub async fn download_single_video(
         params.audio_codec_pref
     };
 
-    let selected = match select_formats_with_options(
+    let selected = match select_formats_with_prefs(
         &result.item.formats,
         params.preset.clone(),
         params.audio_lang.as_deref(),
         effective_audio_pref,
+        params.video_codec_pref,
     ) {
         Ok(sel) => sel,
         Err(first_err)
@@ -175,23 +182,25 @@ pub async fn download_single_video(
                 .into_iter()
                 .collect();
             let (extra_formats, mut probe_warnings) =
-                mh_plugin_youtube::player::probe_secondary_formats_with_locale(
+                mh_plugin_youtube::player::probe_secondary_formats_with_matrix(
                     &result.item.id,
                     &tried,
                     host.as_ref(),
                     Some(po_provider.as_ref()),
                     &params.locale,
+                    &params.client_matrix,
                 )
                 .await;
             result.warnings.append(&mut probe_warnings);
             if !extra_formats.is_empty() {
                 result.item.formats.extend(extra_formats);
                 mh_plugin_youtube::player::disambiguate_format_ids(&mut result.item.formats);
-                select_formats_with_options(
+                select_formats_with_prefs(
                     &result.item.formats,
                     params.preset.clone(),
                     params.audio_lang.as_deref(),
                     effective_audio_pref,
+                    params.video_codec_pref,
                 )?
             } else {
                 return Err(first_err);
@@ -309,6 +318,7 @@ pub async fn download_single_video(
         host: Arc::clone(host),
         po_provider: Arc::clone(po_provider),
         locale: params.locale.clone(),
+        client_matrix: Arc::clone(&params.client_matrix),
         url: result.item.url.clone(),
     });
 
@@ -367,6 +377,226 @@ fn should_probe_secondary_formats(
             preset,
             FormatPreset::Progressive | FormatPreset::FormatId(_) | FormatPreset::FormatPair { .. }
         )
+}
+
+/// Downloads a queue of URLs / bare YouTube IDs / playlist URLs read from `--batch-file`
+/// (or `-` for stdin), honoring `--limit`, `--ignore-errors`, `--download-archive`, and `--json`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_batch_file_download(
+    dispatcher: &Arc<Dispatcher>,
+    downloader: &Downloader,
+    host: &Arc<NetHost>,
+    po_provider: &Arc<dyn PoTokenProvider>,
+    batch_path: &Path,
+    extra_url: Option<&str>,
+    params: &DownloadParams,
+    playlist_items: Option<&str>,
+    limit: Option<usize>,
+    ignore_errors: bool,
+    archive_path: Option<&Path>,
+) -> PluginResult<()> {
+    let mut entries = load_batch_file(batch_path).await?;
+    if let Some(u) = extra_url.map(str::trim).filter(|s| !s.is_empty()) {
+        entries.insert(0, u.to_string());
+    }
+    if let Some(lim) = limit {
+        entries.truncate(lim);
+    }
+    if entries.is_empty() {
+        return Err(PluginError::Other(format!(
+            "batch file '{}' contains no downloadable URLs",
+            batch_path.display()
+        )));
+    }
+
+    let mut archive = match archive_path {
+        Some(p) => load_download_archive(p).await?,
+        None => HashSet::new(),
+    };
+
+    let total = entries.len();
+    let mut succeeded = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut item_outcomes: Vec<Value> = Vec::with_capacity(total);
+
+    for (pos, entry) in entries.iter().enumerate() {
+        eprintln!("[{}/{}] Processing {}", pos + 1, total, entry);
+        if is_playlist_or_channel_url(entry) {
+            match run_batch_download(
+                dispatcher,
+                downloader,
+                host,
+                po_provider,
+                entry,
+                params,
+                playlist_items,
+                None,
+                ignore_errors,
+                archive_path,
+            )
+            .await
+            {
+                Ok(()) => {
+                    succeeded += 1;
+                    // Reload archive so subsequent single-video entries see newly recorded IDs.
+                    if let Some(arch_p) = archive_path {
+                        if let Ok(updated) = load_download_archive(arch_p).await {
+                            archive = updated;
+                        }
+                    }
+                    item_outcomes.push(json!({
+                        "index": pos + 1,
+                        "input": entry,
+                        "kind": "playlist_or_channel",
+                        "status": "succeeded",
+                    }));
+                }
+                Err(err) => {
+                    failed += 1;
+                    let err_msg = err.to_string();
+                    eprintln!("error on batch line {} ({entry}): {err_msg}", pos + 1);
+                    item_outcomes.push(json!({
+                        "index": pos + 1,
+                        "input": entry,
+                        "kind": "playlist_or_channel",
+                        "status": "failed",
+                        "error": err_msg,
+                    }));
+                    if !ignore_errors || matches!(err, PluginError::DiskLimit { .. }) {
+                        emit_batch_file_json_if_needed(
+                            params.json_mode,
+                            batch_path,
+                            total,
+                            succeeded,
+                            skipped,
+                            failed,
+                            &item_outcomes,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            continue;
+        }
+
+        match download_single_video(
+            dispatcher,
+            downloader,
+            host,
+            po_provider,
+            entry,
+            params,
+            &archive,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                if outcome.status == "skipped" {
+                    skipped += 1;
+                    if !params.json_mode {
+                        println!(
+                            "[{}/{}] Skipped (archive): {} ({})",
+                            pos + 1,
+                            total,
+                            outcome.title,
+                            outcome.id
+                        );
+                    }
+                } else {
+                    succeeded += 1;
+                    if let Some(arch_p) = archive_path {
+                        let key = archive_entry_key("youtube", &outcome.id);
+                        if archive.insert(key.clone()) {
+                            append_download_archive(arch_p, &key).await?;
+                        }
+                    }
+                    if !params.json_mode {
+                        if let Some(p) = &outcome.path {
+                            println!("Saved: {}", p.display());
+                        }
+                    }
+                }
+                let mut val = outcome.to_json();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("index".to_string(), json!(pos + 1));
+                    obj.insert("input".to_string(), json!(entry));
+                }
+                item_outcomes.push(val);
+            }
+            Err(err) => {
+                failed += 1;
+                let err_msg = err.to_string();
+                eprintln!("error on batch line {} ({entry}): {err_msg}", pos + 1);
+                item_outcomes.push(json!({
+                    "index": pos + 1,
+                    "input": entry,
+                    "status": "failed",
+                    "error": err_msg,
+                }));
+                if !ignore_errors || matches!(err, PluginError::DiskLimit { .. }) {
+                    emit_batch_file_json_if_needed(
+                        params.json_mode,
+                        batch_path,
+                        total,
+                        succeeded,
+                        skipped,
+                        failed,
+                        &item_outcomes,
+                    );
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    if params.json_mode {
+        emit_batch_file_json_if_needed(
+            true,
+            batch_path,
+            total,
+            succeeded,
+            skipped,
+            failed,
+            &item_outcomes,
+        );
+    } else {
+        println!(
+            "Batch file complete: {succeeded} succeeded, {skipped} skipped, {failed} failed (of {total})"
+        );
+    }
+
+    if failed > 0 && succeeded == 0 && skipped == 0 {
+        return Err(PluginError::Other(format!(
+            "all {failed} batch-file item(s) failed to download"
+        )));
+    }
+    Ok(())
+}
+
+fn emit_batch_file_json_if_needed(
+    json_mode: bool,
+    batch_path: &Path,
+    total: usize,
+    succeeded: usize,
+    skipped: usize,
+    failed: usize,
+    items: &[Value],
+) {
+    if !json_mode {
+        return;
+    }
+    let summary = json!({
+        "batch_file": batch_path.display().to_string(),
+        "total": total,
+        "succeeded": succeeded,
+        "skipped": skipped,
+        "failed": failed,
+        "items": items,
+    });
+    if let Ok(rendered) = serde_json::to_string_pretty(&summary) {
+        println!("{rendered}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

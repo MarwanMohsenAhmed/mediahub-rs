@@ -1,5 +1,6 @@
 //! Atomic file writes, `.part`/`.part.meta` paths, container magic-byte integrity
-//! verification, and cross-platform filename sanitization.
+//! verification, and cross-platform filename sanitization hardened for Windows,
+//! Linux, Android/Termux FUSE, FAT32, and exFAT filesystems.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -9,6 +10,17 @@ use tokio::fs;
 use tokio::io::AsyncReadExt;
 
 use super::META_TMP_SEQ;
+
+/// Maximum Unicode scalar characters in a sanitized base filename.
+const MAX_FILENAME_CHARS: usize = 120;
+
+/// Maximum UTF-8 byte length for a sanitized base filename.
+///
+/// Linux, Android FUSE/Termux, ext4, F2FS, and exFAT enforce a 255-byte `NAME_MAX`.
+/// Capping the sanitized base stem at 180 UTF-8 bytes guarantees safe headroom for
+/// ` [11-char-id].video.mp4.part.meta` and `.sub-lang.auto.vtt` suffixes even for
+/// multibyte Arabic, CJK, or emoji titles.
+const MAX_FILENAME_UTF8_BYTES: usize = 180;
 
 pub(crate) async fn atomic_write_file(dest_path: &Path, bytes: &[u8]) -> PluginResult<()> {
     let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -170,29 +182,80 @@ fn is_windows_reserved_device_name(name: &str) -> bool {
     )
 }
 
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Sanitizes an arbitrary media title into a safe cross-platform filename.
+///
+/// Enforces Windows/FAT32/exFAT/Android-FUSE safety:
+/// - Replaces filesystem-forbidden punctuation (`< > : " / \ | ? *`) and control chars with `_`
+/// - Strips Unicode bidirectional override/isolate characters to prevent RTL filename spoofing
+/// - Caps output at both 120 characters and 180 UTF-8 bytes so `.part.meta` suffixes never hit
+///   the 255-byte `NAME_MAX` limit on Linux/Termux/Android/exFAT
+/// - Strips leading/trailing dots and spaces and guards Windows reserved device names (`CON`, `NUL`, etc.)
 pub fn sanitize_filename(input: &str) -> String {
     let mut out = String::new();
-    for (count, ch) in input.chars().enumerate() {
-        if count >= 120 {
+    let mut char_count = 0usize;
+    for ch in input.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
+        let mapped = if matches!(
+            ch,
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\u{007F}'
+        ) || ch.is_control()
+        {
+            '_'
+        } else {
+            ch
+        };
+        let next_len = out.len() + mapped.len_utf8();
+        if char_count >= MAX_FILENAME_CHARS || next_len > MAX_FILENAME_UTF8_BYTES {
             break;
         }
-        let forbidden = matches!(
-            ch,
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f'
-        );
-        if forbidden {
-            out.push('_');
-        } else {
-            out.push(ch);
-        }
+        out.push(mapped);
+        char_count += 1;
     }
-    let trimmed = out.trim().trim_end_matches('.');
+    let trimmed = out.trim().trim_matches('.');
+    let trimmed = trimmed.trim();
     if trimmed.is_empty() {
         "mediahub_download".to_string()
     } else if is_windows_reserved_device_name(trimmed) {
         format!("_{trimmed}")
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_enforces_utf8_byte_cap_and_strips_bidi_and_dots() {
+        // 100 4-byte emoji characters would be 400 UTF-8 bytes without byte capping.
+        let long_emoji = "\u{1F3B5}".repeat(100);
+        let sanitized = sanitize_filename(&long_emoji);
+        assert!(
+            sanitized.len() <= MAX_FILENAME_UTF8_BYTES,
+            "byte length {} exceeded cap {}",
+            sanitized.len(),
+            MAX_FILENAME_UTF8_BYTES
+        );
+        assert!(!sanitized.is_empty());
+
+        // Bidi override characters are stripped cleanly.
+        let spoofed = "track\u{202E}gpj.mp4";
+        let clean = sanitize_filename(spoofed);
+        assert!(!clean.contains('\u{202E}'));
+        assert_eq!(clean, "trackgpj.mp4");
+
+        // Leading/trailing dots and control chars are sanitized.
+        assert_eq!(sanitize_filename("...hello\x07world..."), "hello_world");
+        assert_eq!(sanitize_filename("..."), "mediahub_download");
     }
 }
