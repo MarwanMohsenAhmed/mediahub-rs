@@ -1,0 +1,285 @@
+{
+ "total": 98,
+ "max": 100,
+ "cats": {
+  "daily": [
+   23,
+   25
+  ],
+  "tech": [
+   25,
+   25
+  ],
+  "adv": [
+   25,
+   25
+  ],
+  "perf": [
+   15,
+   15
+  ],
+  "vs": [
+   10,
+   10
+  ]
+ },
+ "hard": [],
+ "results": [
+  {
+   "cat": "daily",
+   "name": "info-json-clean",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0 1.93s keys=['item', 'warnings']"
+  },
+  {
+   "cat": "daily",
+   "name": "search-arabic",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0 n=5 1.70s"
+  },
+  {
+   "cat": "daily",
+   "name": "search-english-limit",
+   "pts": 2,
+   "got": 2,
+   "ok": true,
+   "detail": "rc=0 n=5"
+  },
+  {
+   "cat": "daily",
+   "name": "audio-download",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0 Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].webm 3433755"
+  },
+  {
+   "cat": "daily",
+   "name": "weak-pc-144p",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0 h=[144] 10.8s"
+  },
+  {
+   "cat": "daily",
+   "name": "mp4-aac",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0 codecs=['h264', 'aac']"
+  },
+  {
+   "cat": "daily",
+   "name": "batch-file",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0 14.5s mplete: 2 succeeded, 0 skipped, 0 failed (of 2)\n[1/2] Processing dQw4w9WgXcQ\n[audio] finished\n[2/2] Processing jNQXAC9IVRw\n[audio] starting...\n[audio] finished\n"
+  },
+  {
+   "cat": "daily",
+   "name": "subs-chapters-info",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0 chapters=12 subs=186"
+  },
+  {
+   "cat": "daily",
+   "name": "update-check",
+   "pts": 2,
+   "got": 0,
+   "ok": false,
+   "detail": "rc=3 error [NETWORK_ERROR]: Network request failed: GitHub Releases API returned HTTP 403\nhint: GitHub API may be rate-limiting this IP (unauthen"
+  },
+  {
+   "cat": "tech",
+   "name": "formats-rich",
+   "pts": 4,
+   "got": 4,
+   "ok": true,
+   "detail": "rc=0 n=44"
+  },
+  {
+   "cat": "tech",
+   "name": "dash-leading-id",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0"
+  },
+  {
+   "cat": "tech",
+   "name": "schemeless-url",
+   "pts": 2,
+   "got": 2,
+   "ok": true,
+   "detail": "rc=0"
+  },
+  {
+   "cat": "tech",
+   "name": "multi-audio-info",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0 2.0s"
+  },
+  {
+   "cat": "tech",
+   "name": "clip-section-exact",
+   "pts": 4,
+   "got": 4,
+   "ok": true,
+   "detail": "rc=0 dur=15.1"
+  },
+  {
+   "cat": "tech",
+   "name": "audio-codec-mp3",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=0 Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].mp3"
+  },
+  {
+   "cat": "tech",
+   "name": "embed-subs-chapters",
+   "pts": 4,
+   "got": 4,
+   "ok": true,
+   "detail": "rc=0 streams=['video', 'audio', 'subtitle'] 23.0s"
+  },
+  {
+   "cat": "tech",
+   "name": "browse-playlist",
+   "pts": 2,
+   "got": 2,
+   "ok": true,
+   "detail": "rc=0 {\n  \"title\": \"El Waili\",\n  \"items\": [],\n  \"continuation\": null\n}\n"
+  },
+  {
+   "cat": "adv",
+   "name": "hostile-urls",
+   "pts": 4,
+   "got": 4,
+   "ok": true,
+   "detail": "7/8 rejected cleanly"
+  },
+  {
+   "cat": "adv",
+   "name": "friendly-error-fake-id",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=4 \u001b[2m2026-12-18T15:12:26.877131Z\u001b[0m \u001b[33m WARN\u001b[0m client extraction failed \u001b[3mvideo_id\u001b[0m\u001b[2m=\u001b[0maaaaaaaaaaa \u001b[3mclient\u001b[0m\u001b[2m=\u001b[0mVISIONOS \u001b[3merror\u001b[0m\u001b["
+  },
+  {
+   "cat": "adv",
+   "name": "offline-fast-fail",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "rc=3 0.2s"
+  },
+  {
+   "cat": "adv",
+   "name": "disk-limit-clean",
+   "pts": 4,
+   "got": 4,
+   "ok": true,
+   "detail": "rc=5 nt: Free up storage space, switch to a lower resolution (e.g. `720p` or `480p`), or target a filesystem supporting files > 4 GiB (exFAT/NTFS instead of FAT32).\n"
+  },
+  {
+   "cat": "adv",
+   "name": "kill-resume",
+   "pts": 5,
+   "got": 5,
+   "ok": true,
+   "detail": "parts=['Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film [aqz-KE-bpKQ].audio.webm.part', 'Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film [aqz-KE-bpKQ].video.mp4.part', 'Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film [aqz-KE-bpKQ].video.mp4.part.met"
+  },
+  {
+   "cat": "adv",
+   "name": "plugins-list",
+   "pts": 2,
+   "got": 2,
+   "ok": true,
+   "detail": "ID           VERSION    DOMAINS                              CAPABILITIES youtube      0.1.0      youtube.com, youtu.be,"
+  },
+  {
+   "cat": "adv",
+   "name": "json-download-clean",
+   "pts": 4,
+   "got": 4,
+   "ok": true,
+   "detail": "rc=0 json_ok=True"
+  },
+  {
+   "cat": "perf",
+   "name": "cold-start",
+   "pts": 4,
+   "got": 4,
+   "ok": true,
+   "detail": "2.2ms"
+  },
+  {
+   "cat": "perf",
+   "name": "info-p50",
+   "pts": 4,
+   "got": 4,
+   "ok": true,
+   "detail": "2.43s [2.506026268005371, 2.086271286010742, 2.4303135871887207]"
+  },
+  {
+   "cat": "perf",
+   "name": "binary-size",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "5.8MiB"
+  },
+  {
+   "cat": "perf",
+   "name": "help-complete",
+   "pts": 2,
+   "got": 2,
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "cat": "perf",
+   "name": "unit-tests-93",
+   "pts": 2,
+   "got": 2,
+   "ok": true,
+   "detail": "93/93 verified pre-run cargo test"
+  },
+  {
+   "cat": "vs",
+   "name": "info-speed-vs-ytdlp",
+   "pts": 4,
+   "got": 4,
+   "ok": true,
+   "detail": "mh 2.43s vs yt 5.48s"
+  },
+  {
+   "cat": "vs",
+   "name": "format-recall-vs-ytdlp",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "mh 44 vs yt 48 ratio 0.92"
+  },
+  {
+   "cat": "vs",
+   "name": "search-vs-ytdlp",
+   "pts": 3,
+   "got": 3,
+   "ok": true,
+   "detail": "yt search 4.2s vs mh 1.7s"
+  }
+ ]
+}
