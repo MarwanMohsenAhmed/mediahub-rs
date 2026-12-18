@@ -166,38 +166,40 @@ pub async fn download_single_video(
 
     let (tx, mut rx) = mpsc::channel::<DownloadProgress>(64);
     let progress_task = tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            match ev.phase {
-                DownloadPhase::Starting => {
-                    eprint!("\r[{}] starting...", ev.label);
-                }
-                DownloadPhase::Downloading => {
-                    let speed_mib = ev.speed_bps / (1024.0 * 1024.0);
-                    if let Some(pct) = ev.percent() {
-                        eprint!(
-                            "\r[{}] {:>5.1}% ({:.1} MiB) @ {:.2} MiB/s ",
-                            ev.label,
-                            pct,
-                            ev.downloaded_bytes as f64 / (1024.0 * 1024.0),
-                            speed_mib
-                        );
-                    } else {
-                        eprint!(
-                            "\r[{}] {:.1} MiB @ {:.2} MiB/s ",
-                            ev.label,
-                            ev.downloaded_bytes as f64 / (1024.0 * 1024.0),
-                            speed_mib
-                        );
+        use std::collections::HashMap;
+        let mut last: HashMap<String, DownloadProgress> = HashMap::new();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                ev = rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    match ev.phase {
+                        DownloadPhase::Starting => eprintln!("[{}] starting...", ev.label),
+                        DownloadPhase::Downloading => { last.insert(ev.label.clone(), ev); }
+                        DownloadPhase::Muxing => eprintln!("[mux] merging streams/metadata with ffmpeg..."),
+                        DownloadPhase::Finished => { last.remove(&ev.label); eprintln!("[{}] finished", ev.label); }
                     }
                 }
-                DownloadPhase::Muxing => {
-                    eprintln!("\n[mux] merging streams/metadata with ffmpeg...");
-                }
-                DownloadPhase::Finished => {
-                    eprintln!();
+                _ = ticker.tick() => {
+                    // One log line per second per active stream: percent, speed, ETA.
+                    for ev in last.values() {
+                        let speed_mib = ev.speed_bps / (1024.0 * 1024.0);
+                        let done_mib = ev.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        match (ev.percent(), ev.total_bytes) {
+                            (Some(pct), Some(total)) => {
+                                let eta = if ev.speed_bps > 1.0 {
+                                    let secs = ((total.saturating_sub(ev.downloaded_bytes)) as f64 / ev.speed_bps) as u64;
+                                    format!("{:02}:{:02}", secs / 60, secs % 60)
+                                } else { "--:--".to_string() };
+                                eprintln!("[{}] {:>5.1}% ({:.1}/{:.1} MiB) @ {:.2} MiB/s ETA {}", ev.label, pct, done_mib, total as f64 / (1024.0*1024.0), speed_mib, eta);
+                            }
+                            _ => eprintln!("[{}] {:.1} MiB @ {:.2} MiB/s ETA --:--", ev.label, done_mib, speed_mib),
+                        }
+                    }
+                    let _ = io::stderr().flush();
                 }
             }
-            let _ = io::stderr().flush();
         }
     });
 
