@@ -1,6 +1,6 @@
 use super::io::{make_meta_path, make_part_path};
 use super::part_meta::PartMeta;
-use super::range::{chunk_backoff, is_retryable_chunk_error};
+use super::range::{chunk_backoff, is_retryable_chunk_error, AdaptiveLimiter};
 use super::subtitles::{ensure_vtt_query, parse_retry_after_secs};
 use super::*;
 use mh_net::NetConfig;
@@ -910,5 +910,126 @@ async fn subtitle_429_retries_and_surfaces_warning_when_exhausted(
     assert_eq!(ok_hits.load(Ordering::SeqCst), 2);
 
     let _ = fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[test]
+fn adaptive_limiter_starts_conservative_and_halves_on_failure() {
+    // Small files (the 144p video/audio case) start sequential.
+    assert_eq!(AdaptiveLimiter::initial_limit_for(3 * 1024 * 1024, 4), 1);
+    assert_eq!(AdaptiveLimiter::initial_limit_for(20 * 1024 * 1024, 4), 2);
+    assert_eq!(AdaptiveLimiter::initial_limit_for(200 * 1024 * 1024, 4), 4);
+
+    let limiter = AdaptiveLimiter::new(4, 4);
+    assert_eq!(limiter.current_limit(), 4);
+    assert_eq!(limiter.on_failure(), 1);
+    assert_eq!(limiter.current_limit(), 2);
+    assert_eq!(limiter.on_failure(), 2);
+    assert_eq!(limiter.current_limit(), 1);
+    // Floor is sequential, never zero.
+    limiter.on_failure();
+    assert_eq!(limiter.current_limit(), 1);
+    assert_eq!(limiter.failures(), 3);
+}
+
+#[tokio::test]
+async fn range_chunk_resumes_remaining_subrange_after_mid_body_reset(
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Regression: googlevideo resets range streams mid-body. The retry must
+    // request only the remaining sub-range (bytes=32768-65535), not restart
+    // the chunk, and reported progress must never go backwards.
+    let payload = fake_mp4_payload(128 * 1024);
+    let total = payload.len();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let ranges = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let ranges_clone = Arc::clone(&ranges);
+    let p = payload.clone();
+    thread::spawn(move || {
+        for _ in 0..3 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let range = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                ranges_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(range.clone());
+                if range.contains("bytes=0-65535") {
+                    // Promise the full chunk, deliver half, then drop.
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-65535/{total}\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&p[0..32768]);
+                    let _ = stream.flush();
+                } else if range.contains("bytes=32768-65535") {
+                    let slice = &p[32768..65536];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 32768-65535/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(slice);
+                } else {
+                    let slice = &p[65536..131072];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 65536-131071/{total}\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(slice);
+                }
+            }
+        }
+    });
+
+    let net = NetClient::new(NetConfig::default())?;
+    let dl = Downloader::new(
+        net,
+        DownloadOptions {
+            concurrency: 1,
+            chunk_size_bytes: 64 * 1024,
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("mh-dl-subrange-{}", std::process::id()));
+    fs::create_dir_all(&dir).await?;
+    let dest = dir.join("subrange.mp4");
+    let fmt = make_test_format(format!("http://{addr}/v.mp4"), Some(total as u64));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let saved = dl
+        .download_format(&fmt, &dest, "video", Some(tx.clone()))
+        .await?;
+    drop(tx);
+    assert_eq!(saved, dest);
+    assert_eq!(fs::read(&dest).await?, payload);
+
+    let seen = ranges.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(
+        seen.iter().any(|r| r.contains("bytes=32768-65535")),
+        "retry must resume remaining sub-range, saw: {seen:?}"
+    );
+
+    let mut last = 0u64;
+    while let Ok(progress) = rx.try_recv() {
+        if progress.phase == crate::progress::DownloadPhase::Downloading {
+            assert!(
+                progress.downloaded_bytes >= last,
+                "progress went backwards: {last} -> {}",
+                progress.downloaded_bytes
+            );
+            last = progress.downloaded_bytes;
+        }
+    }
+    assert_eq!(last, total as u64);
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

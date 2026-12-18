@@ -18,6 +18,7 @@ pub use subtitles::{vtt_to_srt, SubtitleDownloadResult};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use std::time::Instant;
 
 use mh_core::SelectedStream;
@@ -27,7 +28,7 @@ use mh_types::{MediaFormat, PluginError, PluginResult};
 use part_meta::PartMeta;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, COOKIE};
 use tokio::fs;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, warn};
 
 use crate::mux::{
@@ -39,10 +40,10 @@ use io::{make_meta_path, make_part_path, validate_and_commit_part, verify_file_i
 use range::RangeRunError;
 
 /// Maximum per-chunk / per-fragment retry attempts on transient network or 5xx/429 errors.
-pub(crate) const MAX_CHUNK_RETRIES: u32 = 3;
+pub(crate) const MAX_CHUNK_RETRIES: u32 = 6;
 
 /// Base backoff duration for chunk/fragment retries.
-pub(crate) const CHUNK_RETRY_BASE_MS: u64 = 300;
+pub(crate) const CHUNK_RETRY_BASE_MS: u64 = 1_000;
 
 /// Default delay in milliseconds between consecutive subtitle track fetches (avoids HTTP 429).
 pub const DEFAULT_SUBTITLE_SLEEP_MS: u64 = 1_200;
@@ -82,12 +83,21 @@ impl Default for DownloadOptions {
 pub struct Downloader {
     pub(crate) net: NetClient,
     pub(crate) options: DownloadOptions,
+    /// Global cap on simultaneous byte-range requests across *all* formats
+    /// (adaptive video + audio download concurrently, so a per-format cap
+    /// alone would double the connection count against googlevideo).
+    pub(crate) range_gate: Arc<Semaphore>,
 }
 
 impl Downloader {
     /// Creates a new `Downloader` sharing the given [`NetClient`].
     pub fn new(net: NetClient, options: DownloadOptions) -> Self {
-        Self { net, options }
+        let range_gate = Arc::new(Semaphore::new(options.concurrency.max(1)));
+        Self {
+            net,
+            options,
+            range_gate,
+        }
     }
 
     pub(crate) fn client_for(&self, send_cookies: bool) -> &reqwest::Client {
