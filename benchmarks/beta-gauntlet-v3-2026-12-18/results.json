@@ -1,0 +1,209 @@
+{
+ "meta": {
+  "mh": "/home/hatch/workspace/mediahub-rs/target/release/mh",
+  "yt": "/home/hatch/workspace/bin/yt-dlp"
+ },
+ "checks": {
+  "live_raw": {
+   "mh_info_rc": 0,
+   "mh_is_live": true,
+   "mh_hls": 8,
+   "mh_dl_rc": 0,
+   "mh_file": "/home/hatch/workspace/mediahub-rs/benchmarks/beta-gauntlet-v3-2026-12-18/work/mh-live/lofi hip hop radio 📚 beats to relax_study to [rFZHOHl-L8A].mp4",
+   "mh_dur": 5.0,
+   "yt_live_status": "is_live",
+   "yt_hls": 8,
+   "yt_dl_rc": 0,
+   "yt_dur": 8.0196,
+   "mh_dl_err": "0.0 MiB @ 0.30 MiB/s \n[audio]  10.0% (0.0 MiB) @ 0.10 MiB/s \n[audio]  20.0% (0.0 MiB) @ 0.19 MiB/s \n[audio]  40.0% (0.0 MiB) @ 0.20 MiB/s \n[audio]  60.1% (0.0 MiB) @ 0.22 MiB/s \n[audio]  80.1% (0.1 MiB) @ 0.19 MiB/s \n[audio] 100.0% (0.1 MiB) @ 0.20 MiB/s \n[mux] merging video + audio with ffmpeg...\n\n"
+  },
+  "LiveHLS": {
+   "mh": 12,
+   "yt": 12,
+   "note": "mh live=True hls=8 rec_dur=5.0; yt live=is_live hls=8 rec_dur=8.0196"
+  },
+  "po_raw": {
+   "mh_po_flag": false,
+   "yt_po_arg": false,
+   "mh_age_cookies_rc": 1,
+   "mh_age_err": "xtraction failed \u001b[3mvideo_id\u001b[0m\u001b[2m=\u001b[0mEmn143O0H1Y \u001b[3mclient\u001b[0m\u001b[2m=\u001b[0m\"WEB\" \u001b[3merror\u001b[0m\u001b[2m=\u001b[0mage-restricted: Sign in to confirm your age\nerror: age-restricted: Sign in to confirm your age\n",
+   "yt_age_cookies_rc": 1,
+   "yt_po_dummy_rc": 0
+  },
+  "PO/Cookies": {
+   "mh": 6,
+   "yt": 8,
+   "note": "mh: no PO provider/flag; cookies scoped (unit-proven alpha2) but dummy cookies don't unlock age. yt: po_token arg + cookies unlock/attempt"
+  },
+  "gates_raw": {
+   "mh_age": 1,
+   "mh_fake": 1,
+   "yt_age": 1,
+   "yt_fake": 1
+  },
+  "Gates": {
+   "mh": 8,
+   "yt": 8,
+   "note": "age+fake typed rejection both; members/premiere/region untested (no fixture) - no points either side beyond classification"
+  },
+  "playlist_raw": {
+   "mh_browse_items": 5,
+   "mh_dl_rc": 1,
+   "mh_dl_err": "error: invalid URL: could not extract YouTube video ID from 'https://www.youtube.com/playlist?list=PLXIclLvfETS0GFbNbRpwCgh1CGwO6hLrv'\n",
+   "yt_entries": 5,
+   "yt_batch_files": 1
+  },
+  "Playlists/Batch": {
+   "mh": 3,
+   "yt": 8,
+   "note": "mh browse=5 batch_dl_rc=1; yt entries=5 batch_files=1"
+  },
+  "format_raw": {
+   "mh_formats": 200,
+   "yt_formats": 204,
+   "mh_langs": 24,
+   "yt_langs": 24,
+   "mh_audio_lang_flag": false,
+   "yt_audio_lang": true
+  },
+  "Format/AudioLang": {
+   "mh": 8,
+   "yt": 10,
+   "note": "mh 200 fmts/24 langs no --audio-lang (only -f id); yt 204/24 + selector language filters"
+  },
+  "subs_raw": {
+   "mh_sub_files": [
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].en.vtt",
+    "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster) [dQw4w9WgXcQ].en.auto.vtt"
+   ],
+   "mh_embed_flag": false,
+   "yt_embedded_sub_stream": false,
+   "yt_rc": 1,
+   "yt_err": "ERROR: Unable to download video subtitles for 'ar': HTTP Error 429: Too Many Requests\n"
+  },
+  "SubsEmbed": {
+   "mh": 5,
+   "yt": 7,
+   "note": "mh subs files=2 no embed flags; yt embedded_sub=False"
+  },
+  "search_raw": {
+   "mh_counts": [
+    10,
+    10,
+    10,
+    10
+   ],
+   "yt_counts": [
+    10,
+    10,
+    10,
+    10
+   ],
+   "overlap": [
+    7,
+    3,
+    6,
+    9
+   ],
+   "mh_dupes": 0,
+   "mh_dt": [
+    1.739,
+    2.049,
+    1.459,
+    1.848
+   ]
+  },
+  "Search": {
+   "mh": 8,
+   "yt": 7,
+   "note": "overlap avg 6.2, mh dupes 0, mh dt [1.739, 2.049, 1.459, 1.848]"
+  },
+  "conc_raw": {
+   "mh_par_rc": [
+    0,
+    0,
+    0
+   ],
+   "mh_par_t": 4.58,
+   "yt_par_rc": [
+    0,
+    0,
+    0
+   ],
+   "yt_par_t": 8.58,
+   "mh_enospc_rc": -25,
+   "yt_enospc_rc": 1,
+   "mh_enospc_err": "Selected adaptive formats: video 134 (360p mp4) + audio 251 (webm via VISIONOS)\n\n[audio] starting...\n[video] starting...",
+   "yt_enospc_err": "\n\nERROR: unable to write data: [Errno 27] File too large\n\n\nERROR: unable to write data: [Errno 27] File too large\n"
+  },
+  "Concurrency/ENOSPC": {
+   "mh": 6,
+   "yt": 8,
+   "note": "par-info mh 4.58s yt 8.58s; RLIMIT_FSIZE mh rc=-25 yt rc=1 (clean fail = points)"
+  },
+  "hostile_raw": {
+   "mh_rejected": 6,
+   "yt_rejected": 6,
+   "mh_offline": [
+    1,
+    0.209
+   ],
+   "yt_offline": [
+    1,
+    1.582
+   ]
+  },
+  "Hostile": {
+   "mh": 10,
+   "yt": 8,
+   "note": "mh rejected 6/6 fast, offline 0.209s; yt rejected 6, offline rc=1 1.582s"
+  },
+  "perf_raw": {
+   "mh_cold_ms": 2.3,
+   "yt_cold_ms": 939.7,
+   "mh_binary_mib": 5.28
+  },
+  "Perf/Cross": {
+   "mh": 7,
+   "yt": 3,
+   "note": "cold mh 2.3ms yt 939.7ms; mh binary 5.28MiB CI 3OS unsigned mac/untested Termux; yt packaged everywhere"
+  }
+ },
+ "live_calls": {
+  "mh": 20,
+  "yt": 20
+ },
+ "bot_streak": 0,
+ "deno": {
+  "path": "/home/hatch/workspace/bin/deno",
+  "exists": false
+ },
+ "scores": {
+  "mh": {
+   "LiveHLS": 12,
+   "PO/Cookies": 6,
+   "Gates": 8,
+   "Playlists/Batch": 3,
+   "Format/AudioLang": 8,
+   "SubsEmbed": 5,
+   "Search": 8,
+   "Concurrency/ENOSPC": 6,
+   "Hostile": 10,
+   "Perf/Cross": 7
+  },
+  "yt": {
+   "LiveHLS": 12,
+   "PO/Cookies": 8,
+   "Gates": 8,
+   "Playlists/Batch": 8,
+   "Format/AudioLang": 10,
+   "SubsEmbed": 7,
+   "Search": 7,
+   "Concurrency/ENOSPC": 8,
+   "Hostile": 8,
+   "Perf/Cross": 3
+  },
+  "mh_total": 73,
+  "yt_total": 79
+ }
+}
