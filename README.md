@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Async-Tokio-000000?style=for-the-badge&amp;logo=tokio&amp;logoColor=white" alt="Tokio" />
   <img src="https://img.shields.io/badge/TLS-Rustls%20(No%20OpenSSL)-22c55e?style=for-the-badge&amp;logo=letsencrypt&amp;logoColor=white" alt="Rustls" />
-  <img src="https://img.shields.io/badge/Tests-81%2F81%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="81/81 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-95%2F95%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="95/95 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="MIT License" />
 </p>
 
@@ -52,15 +52,17 @@
 
 | Cold Start (`p50`) | Info Latency (`p50`) | Release Binary | Alpha.3 Gauntlet Score | Test Suite |
 | :---: | :---: | :---: | :---: | :---: |
-| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`82 / 100`** | **`81 / 81`** |
+| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`82 / 100`** | **`95 / 95`** |
 | `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` | vs `yt-dlp` no-JS 78 | passing · zero hard fails |
 
 </div>
 
 > [!IMPORTANT]
-> **Latest release: Public Alpha (`v0.1.0-alpha.3`).** Core YouTube extraction, search, manual + auto-translated subtitles (~155 languages), `/next` + description chapters, multi-audio/DRC selection, playlist batch downloads with archive skip, subtitle/chapter embedding, `--audio-lang`, a pluggable PO-token provider, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below.
+> **Latest release: Public Beta (`v0.2.0-beta.1`).** Core YouTube extraction, search, manual + auto-translated subtitles (~155 languages), `/next` + description chapters, multi-audio/DRC selection, playlist batch downloads with archive skip, subtitle/chapter embedding, `--audio-lang`, a pluggable PO-token provider, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below.
 >
-> **Alpha.4 is a candidate on `main`, not a release yet.** It adds dash-leading video-ID handling, explicit ASR subtitle warnings instead of silent drops, a lazy progressive-format probe, per-second download progress logging with ETA, and adaptive range-download concurrency that backs off under googlevideo throttling. P0 downloader hardening on the same candidate adds `--merge-format <auto|mp4|mkv|webm>` (real MP4 with AAC verified live), `--audio-codec <copy|opus|aac|mp3|flac>`, exact `--download-sections` clip cuts, `--hl ar --gl EG` Arabic/Egypt locale, URL refresh on 403/410 mid-download with resume from byte offset, dynamic throttling-aware chunk planning (1MB→32MB), and subtitle hardening (JSON3 timedtext, `--all-subs`, `ar-orig` naming, empty-output rejection). No `v0.1.0-alpha.4` release will be cut until the ASR/info-latency gates re-verify on a non-rate-limited network (see [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md)).
+> **Alpha.4 is a candidate on `main`, not a release yet.** It adds dash-leading video-ID handling, explicit ASR subtitle warnings instead of silent drops, a lazy progressive-format probe, per-second download progress logging with ETA, and adaptive range-download concurrency that backs off under googlevideo throttling. P0 downloader hardening on the same candidate adds `--merge-format <auto|mp4|mkv|webm>` (real MP4 with AAC verified live), `--audio-codec <copy|opus|aac|mp3|flac>`, exact `--download-sections` clip cuts, `--hl ar --gl EG` Arabic/Egypt locale, URL refresh on 403/410 mid-download with resume from byte offset, dynamic throttling-aware chunk planning (1MB→32MB), and subtitle hardening (JSON3 timedtext, `--all-subs`, `ar-orig` naming, empty-output rejection). No `v0.1.0-alpha.4` release will be cut until the ASR/info-latency gates re-verify on a non-rate-limited network (see [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md) · [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md)).
+>
+> **Beta (`v0.2.0-beta.1`)** adds `--batch-file` downloads, `mh update` self-update (check + verified `--apply` with SHA256SUMS and `.old` rollback; rate-limit/cache degradation so update checks never hard-fail), human-friendly errors, `--weak-pc` low-memory mode, and a hot-updatable YouTube client matrix. **Beta Final Gauntlet: 98/100** (gate ≥88, zero hard fails; daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10) — see [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md). Not covered yet: real Termux device, live-stream recording, members/age-gated cookies, live PO-token provider, ASR 4-language download.
 
 ---
 
@@ -275,6 +277,12 @@ mh download dQw4w9WgXcQ 720p --download-sections "*00:10-00:25" -o downloads
 mh download dQw4w9WgXcQ audio --audio-codec mp3 -o downloads
 mh --hl ar --gl EG search "الوايلي" --limit 5
 
+# Beta: batch file, weak-PC mode, self-update
+mh download --batch-file urls.txt 720p --ignore-errors -o downloads
+mh download dQw4w9WgXcQ 720p --weak-pc -o downloads
+mh update --check-only
+mh update --apply
+
 # Interrupted downloads resume automatically from .part + .part.meta (disable with --no-resume)
 mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 1080p -j 4 -o downloads
 ```
@@ -286,9 +294,9 @@ mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 1080p -j 4 -o download
 > [!NOTE]
 > Measured on **18 Dec 2026 (Linux)**, same IP, no cookies, paced requests. Three different rubrics were used over the project's life — they are **not** interchangeable, so each is reported separately. Scores can dip between alphas when a rubric gets harder or search/info latency drifts; the progression table shows every published number, not just the best one.
 >
-> **Full Reports:** [`benchmarks/beta-gauntlet-v3-alpha3/REPORT.md`](benchmarks/beta-gauntlet-v3-alpha3/REPORT.md) · [`benchmarks/harsh-test-alpha3/REPORT.md`](benchmarks/harsh-test-alpha3/REPORT.md) · [`benchmarks/harsh-test-alpha3-oldprotocol/REPORT.md`](benchmarks/harsh-test-alpha3-oldprotocol/REPORT.md) · [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md)
+> **Full Reports:** [`benchmarks/beta-gauntlet-v3-alpha3/REPORT.md`](benchmarks/beta-gauntlet-v3-alpha3/REPORT.md) · [`benchmarks/harsh-test-alpha3/REPORT.md`](benchmarks/harsh-test-alpha3/REPORT.md) · [`benchmarks/harsh-test-alpha3-oldprotocol/REPORT.md`](benchmarks/harsh-test-alpha3-oldprotocol/REPORT.md) · [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md) · [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md)
 
-### Score Progression — Alpha.1 → Alpha.3 (Alpha.4 Candidate Pending)
+### Score Progression — Alpha.1 → Beta (Final Gauntlet 98/100)
 
 | Rubric | Alpha.1 | Alpha.2 | Alpha.3 | `yt-dlp` no-JS | Alpha.4 candidate |
 | :--- | ---: | ---: | ---: | ---: | :--- |

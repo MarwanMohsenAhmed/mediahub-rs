@@ -233,6 +233,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     if let Commands::Update {
         check_only,
+        apply,
         clients_only,
         sync_clients,
         matrix_url,
@@ -245,6 +246,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             clients_only,
             sync_clients,
             matrix_url.as_deref(),
+            apply,
             cli.json,
         )
         .await?;

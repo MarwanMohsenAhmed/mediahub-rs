@@ -192,6 +192,9 @@ pub enum Commands {
         /// Check for updates without writing any files to disk.
         #[arg(long)]
         check_only: bool,
+        /// Download the matching release asset, verify SHA256SUMS, and replace this binary (keeps .old backup).
+        #[arg(long, conflicts_with = "check_only")]
+        apply: bool,
         /// Only refresh the remote YouTube InnerTube client matrix into the cache directory.
         #[arg(long)]
         clients_only: bool,

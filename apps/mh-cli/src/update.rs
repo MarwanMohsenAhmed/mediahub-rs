@@ -11,8 +11,10 @@ use mh_plugin_youtube::clients::{
 };
 use mh_types::{HostServices, HttpRequest, PluginError, PluginResult};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 /// GitHub Releases API endpoint for MediaHub-RS. The list endpoint is used
 /// (not `/releases/latest`) because Alpha/Beta builds ship as prereleases,
@@ -213,8 +215,253 @@ pub fn select_release_asset<'a>(
     })
 }
 
+/// GitHub token from environment, if set. Never logged.
+fn github_token() -> Option<String> {
+    ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// True when a response is a GitHub rate-limit (403/429 with remaining 0 or rate-limit body).
+pub fn is_rate_limited(
+    status: u16,
+    headers: &std::collections::BTreeMap<String, String>,
+    body: &[u8],
+) -> bool {
+    if status == 429 {
+        return true;
+    }
+    if status != 403 {
+        return false;
+    }
+    if headers.get("x-ratelimit-remaining").map(|v| v.trim()) == Some("0") {
+        return true;
+    }
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("rate limit")
+}
+
+/// Human reset hint from x-ratelimit-reset (unix) or retry-after (seconds).
+pub fn rate_limit_reset_hint(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(reset) = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+    {
+        let secs = reset.rem_euclid(86400);
+        return Some(format!(
+            "try again after {:02}:{:02} UTC",
+            secs / 3600,
+            (secs % 3600) / 60
+        ));
+    }
+    headers
+        .get("retry-after")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| format!("try again in {} minute(s)", s.div_ceil(60).max(1)))
+}
+
+fn update_cache_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("update-check.json")
+}
+
+fn save_update_cache(cache_dir: &Path, info: &ReleaseInfo) {
+    let checked = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = json!({"tag_name": info.tag_name, "html_url": info.html_url, "checked_at_unix": checked,
+        "assets": info.assets.iter().map(|a| json!({"name": a.name, "download_url": a.download_url, "size_bytes": a.size_bytes})).collect::<Vec<_>>()});
+    if std::fs::create_dir_all(cache_dir).is_ok() {
+        let tmp = cache_dir.join("update-check.json.tmp");
+        if std::fs::write(&tmp, payload.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, update_cache_path(cache_dir));
+        }
+    }
+}
+
+fn load_update_cache(cache_dir: &Path) -> Option<(ReleaseInfo, u64)> {
+    let raw = std::fs::read(update_cache_path(cache_dir)).ok()?;
+    let root: Value = serde_json::from_slice(&raw).ok()?;
+    let checked = root
+        .get("checked_at_unix")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let assets = root
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    Some(ReleaseAsset {
+                        name: a.get("name")?.as_str()?.to_string(),
+                        download_url: a.get("download_url")?.as_str()?.to_string(),
+                        size_bytes: a.get("size_bytes").and_then(Value::as_u64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((
+        ReleaseInfo {
+            tag_name: root.get("tag_name")?.as_str()?.to_string(),
+            html_url: root
+                .get("html_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            published_at: None,
+            assets,
+        },
+        checked,
+    ))
+}
+
+/// Verify `data` against a SHA256SUMS.txt body entry for `name`.
+pub fn verify_sha256sums(data: &[u8], sums: &str, name: &str) -> bool {
+    let digest = format!("{:x}", Sha256::digest(data));
+    sums.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        matches!((parts.next(), parts.next()), (Some(h), Some(f)) if h.eq_ignore_ascii_case(&digest) && f.trim_start_matches('*') == name)
+    })
+}
+
+/// Extract the `mh`/`mh.exe` binary from a release zip.
+pub fn extract_mh_from_zip(data: &[u8]) -> PluginResult<Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
+        .map_err(|e| PluginError::Other(format!("invalid release archive: {e}")))?;
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| PluginError::Other(format!("release archive entry: {e}")))?;
+        let name = file.name().map(|n| n.to_string()).unwrap_or_default();
+        let base = name.rsplit('/').next().unwrap_or("").to_string();
+        if base == "mh" || base == "mh.exe" {
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|e| PluginError::Other(format!("reading mh from archive: {e}")))?;
+            if buf.len() > 100_000 {
+                return Ok(buf);
+            }
+        }
+    }
+    Err(PluginError::Other(
+        "release archive contains no mh binary".to_string(),
+    ))
+}
+
+/// Swap current executable with `new_bytes`, keeping `.old` rollback.
+pub fn swap_current_exe(new_bytes: &[u8]) -> PluginResult<PathBuf> {
+    let exe = std::env::current_exe()
+        .map_err(|e| PluginError::Other(format!("locating current exe: {e}")))?;
+    let new_path = exe.with_extension("new");
+    let old_path = exe.with_extension("old");
+    std::fs::write(&new_path, new_bytes)
+        .map_err(|e| PluginError::Other(format!("writing {}: {e}", new_path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755));
+    }
+    let _ = std::fs::remove_file(&old_path);
+    std::fs::rename(&exe, &old_path)
+        .map_err(|e| PluginError::Other(format!("backing up current exe: {e}")))?;
+    if let Err(e) = std::fs::rename(&new_path, &exe) {
+        let _ = std::fs::rename(&old_path, &exe);
+        return Err(PluginError::Other(format!(
+            "installing new exe (rolled back): {e}"
+        )));
+    }
+    Ok(old_path)
+}
+
+async fn apply_update(
+    host: &dyn HostServices,
+    info: &ReleaseInfo,
+    json_mode: bool,
+) -> PluginResult<Value> {
+    let target_os = if std::env::var_os("TERMUX_VERSION").is_some() {
+        "android"
+    } else {
+        std::env::consts::OS
+    };
+    let asset =
+        select_release_asset(&info.assets, target_os, std::env::consts::ARCH).ok_or_else(|| {
+            PluginError::Other(format!(
+                "no release asset for {target_os}/{}",
+                std::env::consts::ARCH
+            ))
+        })?;
+    let sums_asset = info
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .ok_or_else(|| {
+            PluginError::Other(
+                "release has no SHA256SUMS.txt; refusing unverified self-update".to_string(),
+            )
+        })?;
+    let fetch = |url: &str| {
+        let mut r = HttpRequest::get(url)
+            .with_cookies(false)
+            .with_header("user-agent", format!("mediahub-rs/{CURRENT_VERSION}"));
+        if let Some(t) = github_token() {
+            r = r.with_header("authorization", format!("Bearer {t}"));
+        }
+        r
+    };
+    let sums_resp = host.http(fetch(&sums_asset.download_url)).await?;
+    let asset_resp = host.http(fetch(&asset.download_url)).await?;
+    if !(200..300).contains(&sums_resp.status) || !(200..300).contains(&asset_resp.status) {
+        return Err(PluginError::Network {
+            message: format!(
+                "downloading update asset failed (HTTP {}/{})",
+                asset_resp.status, sums_resp.status
+            ),
+            status: Some(asset_resp.status),
+            retryable: true,
+        });
+    }
+    let sums = String::from_utf8_lossy(&sums_resp.body).to_string();
+    if !verify_sha256sums(&asset_resp.body, &sums, &asset.name) {
+        return Err(PluginError::Other(format!(
+            "SHA256 mismatch for {}; refusing to install",
+            asset.name
+        )));
+    }
+    let binary = extract_mh_from_zip(&asset_resp.body)?;
+    let backup = swap_current_exe(&binary)?;
+    if !json_mode {
+        println!(
+            "Updated to {} (previous binary kept at {}).",
+            info.tag_name,
+            backup.display()
+        );
+    }
+    Ok(
+        json!({"applied": true, "version": info.tag_name, "asset": asset.name, "backup": backup.display().to_string()}),
+    )
+}
+
+fn finish_update(release_json: Value, json_mode: bool) -> PluginResult<()> {
+    if json_mode {
+        let payload = json!({"release": release_json, "client_matrix": Value::Null});
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 /// Executes `mh update`: checks GitHub Releases for a newer binary version and/or
 /// refreshes the remote YouTube client matrix into `cache_dir`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_update(
     host: &dyn HostServices,
     cache_dir: &Path,
@@ -222,6 +469,7 @@ pub async fn run_update(
     clients_only: bool,
     sync_clients: bool,
     matrix_url: Option<&str>,
+    apply: bool,
     json_mode: bool,
 ) -> PluginResult<()> {
     let should_check_release = !clients_only;
@@ -229,11 +477,31 @@ pub async fn run_update(
 
     let mut release_json = Value::Null;
     if should_check_release {
-        let req = HttpRequest::get(GITHUB_LATEST_RELEASE_URL)
+        let mut req = HttpRequest::get(GITHUB_LATEST_RELEASE_URL)
             .with_cookies(false)
             .with_header("accept", "application/vnd.github+json")
             .with_header("user-agent", format!("mediahub-rs/{CURRENT_VERSION}"));
-        let resp = host.http(req).await?;
+        if let Some(token) = github_token() {
+            req = req.with_header("authorization", format!("Bearer {token}"));
+        }
+        let resp = match host.http(req).await {
+            Ok(r) => r,
+            Err(e) => {
+                if check_only && !apply {
+                    if let Some((cached, checked)) = load_update_cache(cache_dir) {
+                        if !json_mode {
+                            println!("Current version: v{CURRENT_VERSION}");
+                            println!("Latest release:  {} (stale cache, last checked unix {checked}; live check failed)", cached.tag_name);
+                        }
+                        release_json = json!({"current_version": CURRENT_VERSION, "latest_version": cached.tag_name,
+                            "update_available": is_newer_version(CURRENT_VERSION, &cached.tag_name), "stale": true, "checked_at_unix": checked});
+                        // fall through to output below via empty release handling
+                        return finish_update(release_json, json_mode);
+                    }
+                }
+                return Err(e);
+            }
+        };
         // The list endpoint returns an array (possibly empty); pick the
         // highest SemVer among non-draft releases, prereleases included.
         let release_root: Option<Value> = if (200..300).contains(&resp.status) {
@@ -253,10 +521,31 @@ pub async fn run_update(
         } else if resp.status == 404 {
             None
         } else {
+            let limited = is_rate_limited(resp.status, &resp.headers, &resp.body);
+            if check_only && !apply {
+                if let Some((cached, checked)) = load_update_cache(cache_dir) {
+                    let hint = rate_limit_reset_hint(&resp.headers)
+                        .unwrap_or_else(|| "try again later".to_string());
+                    if !json_mode {
+                        println!("Current version: v{CURRENT_VERSION}");
+                        println!("Latest release:  {} (stale cache, last checked unix {checked}; GitHub rate-limited, {hint})", cached.tag_name);
+                    }
+                    release_json = json!({"current_version": CURRENT_VERSION, "latest_version": cached.tag_name,
+                        "update_available": is_newer_version(CURRENT_VERSION, &cached.tag_name), "stale": true, "checked_at_unix": checked});
+                    return finish_update(release_json, json_mode);
+                }
+            }
+            let hint = if limited {
+                rate_limit_reset_hint(&resp.headers)
+                    .map(|h| format!("; rate-limited, {h}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             return Err(PluginError::Network {
-                message: format!("GitHub Releases API returned HTTP {}", resp.status),
+                message: format!("GitHub Releases API returned HTTP {}{hint}", resp.status),
                 status: Some(resp.status),
-                retryable: resp.status >= 500 || resp.status == 429,
+                retryable: resp.status >= 500 || limited,
             });
         };
         if release_root.is_none() {
@@ -272,7 +561,23 @@ pub async fn run_update(
             });
         } else if let Some(root) = release_root.as_ref() {
             let info = parse_github_release(root)?;
+            save_update_cache(cache_dir, &info);
             let update_available = is_newer_version(CURRENT_VERSION, &info.tag_name);
+            if apply {
+                if update_available {
+                    let applied = apply_update(host, &info, json_mode).await?;
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({"release": applied}))
+                                .unwrap_or_default()
+                        );
+                    }
+                    return Ok(());
+                } else if !json_mode {
+                    println!("Already up to date (v{CURRENT_VERSION}).");
+                }
+            }
             let target_os = if std::env::var_os("TERMUX_VERSION").is_some() {
                 "android"
             } else {
@@ -393,5 +698,48 @@ mod tests {
             arm.map(|a| a.name.as_str()),
             Some("mh-linux-aarch64.tar.gz")
         );
+    }
+    #[test]
+    fn rate_limit_403_remaining_zero_is_retryable_with_reset_hint() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("x-ratelimit-remaining".to_string(), "0".to_string());
+        headers.insert("x-ratelimit-reset".to_string(), "3600".to_string());
+        assert!(is_rate_limited(403, &headers, b"{}"));
+        assert!(!is_rate_limited(
+            403,
+            &std::collections::BTreeMap::new(),
+            b"forbidden"
+        ));
+        assert_eq!(
+            rate_limit_reset_hint(&headers).as_deref(),
+            Some("try again after 01:00 UTC")
+        );
+    }
+
+    #[test]
+    fn sha256sums_verification_and_cache_roundtrip() {
+        let data = b"hello mh";
+        let sums = format!("{:x}  mh-linux-x86_64.zip\n", Sha256::digest(data));
+        assert!(verify_sha256sums(data, &sums, "mh-linux-x86_64.zip"));
+        assert!(!verify_sha256sums(
+            b"tampered",
+            &sums,
+            "mh-linux-x86_64.zip"
+        ));
+        let dir = std::env::temp_dir().join(format!("mh-update-cache-test-{}", std::process::id()));
+        let info = ReleaseInfo {
+            tag_name: "v0.2.0-beta.1".into(),
+            html_url: "https://example.com".into(),
+            published_at: None,
+            assets: vec![],
+        };
+        save_update_cache(&dir, &info);
+        let loaded = load_update_cache(&dir);
+        assert!(loaded.is_some());
+        if let Some((cached, checked)) = loaded {
+            assert_eq!(cached.tag_name, "v0.2.0-beta.1");
+            assert!(checked > 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
