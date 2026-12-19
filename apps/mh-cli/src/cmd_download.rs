@@ -933,7 +933,7 @@ mod tests {
 
     #[derive(Clone)]
     enum StubExtract {
-        Ok(ExtractResult),
+        Ok(Box<ExtractResult>),
         Unavailable(&'static str),
         DiskLimit(&'static str),
     }
@@ -973,9 +973,13 @@ mod tests {
             url.contains("stub.test")
         }
 
-        async fn extract(&self, url: &str, _host: &dyn HostServices) -> PluginResult<ExtractResult> {
+        async fn extract(
+            &self,
+            url: &str,
+            _host: &dyn HostServices,
+        ) -> PluginResult<ExtractResult> {
             match self.items.get(url) {
-                Some(StubExtract::Ok(res)) => Ok(res.clone()),
+                Some(StubExtract::Ok(res)) => Ok((**res).clone()),
                 Some(StubExtract::Unavailable(reason)) => Err(PluginError::Unavailable {
                     reason: (*reason).to_string(),
                 }),
@@ -1019,26 +1023,31 @@ mod tests {
         }
     }
 
-    fn make_harness(
-        plugin: Arc<StubPlugin>,
-    ) -> PluginResult<(
+    type TestHarness = (
         Arc<Dispatcher>,
         Downloader,
         Arc<NetHost>,
         Arc<dyn PoTokenProvider>,
-    )> {
+    );
+
+    fn make_harness(plugin: Arc<StubPlugin>) -> PluginResult<TestHarness> {
         let net = NetClient::new(NetConfig::default())?;
         let host = Arc::new(NetHost::new(net.clone(), None));
         let mut registry = PluginRegistry::new();
         registry.register(plugin);
-        let dispatcher = Arc::new(Dispatcher::new(registry, Arc::clone(&host) as Arc<dyn HostServices>));
+        let dispatcher = Arc::new(Dispatcher::new(
+            registry,
+            Arc::clone(&host) as Arc<dyn HostServices>,
+        ));
         let downloader = Downloader::new(net, DownloadOptions::default());
         let po_provider: Arc<dyn PoTokenProvider> = Arc::new(EmptyPoTokenProvider);
         Ok((dispatcher, downloader, host, po_provider))
     }
 
     /// Spawns a tiny local HTTP/1.1 server serving `payload` for valid MP4 downloads.
-    async fn spawn_media_server(payload: Vec<u8>) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+    async fn spawn_media_server(
+        payload: Vec<u8>,
+    ) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let url = format!("http://{addr}/video.mp4");
@@ -1123,7 +1132,10 @@ mod tests {
 
     #[test]
     fn infer_lang_from_sub_filename_handles_common_patterns() {
-        assert_eq!(infer_lang_from_sub_filename(Path::new("video [id].en.srt")), "en");
+        assert_eq!(
+            infer_lang_from_sub_filename(Path::new("video [id].en.srt")),
+            "en"
+        );
         assert_eq!(
             infer_lang_from_sub_filename(Path::new("video [id].ar.auto.vtt")),
             "ar"
@@ -1145,10 +1157,10 @@ mod tests {
         let url = "https://stub.test/watch?v=vid1".to_string();
         items.insert(
             url.clone(),
-            StubExtract::Ok(ExtractResult {
+            StubExtract::Ok(Box::new(ExtractResult {
                 item: sample_item("vid1", "http://127.0.0.1:9/v.mp4".into()),
                 warnings: Vec::new(),
-            }),
+            })),
         );
         let plugin = Arc::new(StubPlugin::new(items, HashMap::new()));
         let (dispatcher, _downloader, host, po_provider) = make_harness(plugin)?;
@@ -1181,10 +1193,10 @@ mod tests {
         let mut items = HashMap::new();
         items.insert(
             video_url.clone(),
-            StubExtract::Ok(ExtractResult {
+            StubExtract::Ok(Box::new(ExtractResult {
                 item: sample_item("abc12345678", media_url),
                 warnings: vec!["w1".to_string()],
-            }),
+            })),
         );
         let plugin = Arc::new(StubPlugin::new(items, HashMap::new()));
         let (dispatcher, downloader, host, po_provider) = make_harness(plugin)?;
@@ -1240,17 +1252,29 @@ mod tests {
         // Empty playlist -> NotFound.
         let empty_plugin = Arc::new(StubPlugin::new(HashMap::new(), HashMap::new()));
         let (d, dl, h, po) = make_harness(empty_plugin)?;
-        let res = run_batch_download(&d, &dl, &h, &po, playlist_url, &params, None, None, false, None).await;
+        let res = run_batch_download(
+            &d,
+            &dl,
+            &h,
+            &po,
+            playlist_url,
+            &params,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await;
         assert!(matches!(res, Err(PluginError::NotFound(_))));
 
         // Multi-page playlist with non-Video card, archived card, good card, and failing card.
         let mut items = HashMap::new();
         items.insert(
             "https://stub.test/watch?v=good1".to_string(),
-            StubExtract::Ok(ExtractResult {
+            StubExtract::Ok(Box::new(ExtractResult {
                 item: sample_item("good1", media_url.clone()),
                 warnings: Vec::new(),
-            }),
+            })),
         );
         items.insert(
             "https://stub.test/watch?v=fail1".to_string(),
@@ -1332,7 +1356,19 @@ mod tests {
         );
         let disk_plugin = Arc::new(StubPlugin::new(disk_items, disk_pages));
         let (d, dl, h, po) = make_harness(disk_plugin)?;
-        let disk_err = run_batch_download(&d, &dl, &h, &po, playlist_url, &params, None, None, true, None).await;
+        let disk_err = run_batch_download(
+            &d,
+            &dl,
+            &h,
+            &po,
+            playlist_url,
+            &params,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await;
         assert!(matches!(disk_err, Err(PluginError::DiskLimit { .. })));
 
         server.abort();
@@ -1351,9 +1387,22 @@ mod tests {
         // Empty batch file -> Other error.
         let empty_file = dir.join("empty.txt");
         tokio::fs::write(&empty_file, "# only comments\n\n").await?;
-        let (d, dl, h, po) = make_harness(Arc::new(StubPlugin::new(HashMap::new(), HashMap::new())))?;
-        let empty_err =
-            run_batch_file_download(&d, &dl, &h, &po, &empty_file, None, &params, None, None, false, None).await;
+        let (d, dl, h, po) =
+            make_harness(Arc::new(StubPlugin::new(HashMap::new(), HashMap::new())))?;
+        let empty_err = run_batch_file_download(
+            &d,
+            &dl,
+            &h,
+            &po,
+            &empty_file,
+            None,
+            &params,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await;
         assert!(matches!(empty_err, Err(PluginError::Other(_))));
 
         // Mixed batch file with extra_url prepended and limit=2.
@@ -1366,10 +1415,10 @@ mod tests {
         let mut items = HashMap::new();
         items.insert(
             "https://stub.test/watch?v=extra1".to_string(),
-            StubExtract::Ok(ExtractResult {
+            StubExtract::Ok(Box::new(ExtractResult {
                 item: sample_item("extra1", media_url),
                 warnings: Vec::new(),
-            }),
+            })),
         );
         items.insert(
             "https://stub.test/watch?v=fail1".to_string(),
@@ -1399,8 +1448,20 @@ mod tests {
         // All failing with ignore_errors=true -> Other error.
         let all_fail_file = dir.join("all-fail.txt");
         tokio::fs::write(&all_fail_file, "https://stub.test/watch?v=fail1\n").await?;
-        let all_fail =
-            run_batch_file_download(&d, &dl, &h, &po, &all_fail_file, None, &params, None, None, true, None).await;
+        let all_fail = run_batch_file_download(
+            &d,
+            &dl,
+            &h,
+            &po,
+            &all_fail_file,
+            None,
+            &params,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await;
         assert!(matches!(all_fail, Err(PluginError::Other(_))));
 
         // DiskLimit aborts even with ignore_errors=true.
@@ -1412,8 +1473,10 @@ mod tests {
         let disk_file = dir.join("disk.txt");
         tokio::fs::write(&disk_file, "https://stub.test/watch?v=disk1\n").await?;
         let (d, dl, h, po) = make_harness(Arc::new(StubPlugin::new(disk_items, HashMap::new())))?;
-        let disk_err =
-            run_batch_file_download(&d, &dl, &h, &po, &disk_file, None, &params, None, None, true, None).await;
+        let disk_err = run_batch_file_download(
+            &d, &dl, &h, &po, &disk_file, None, &params, None, None, true, None,
+        )
+        .await;
         assert!(matches!(disk_err, Err(PluginError::DiskLimit { .. })));
 
         server.abort();
