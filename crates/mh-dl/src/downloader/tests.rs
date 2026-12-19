@@ -3,7 +3,7 @@ use super::part_meta::PartMeta;
 use super::range::{chunk_backoff, is_retryable_chunk_error, AdaptiveLimiter};
 use super::subtitles::{ensure_vtt_query, parse_retry_after_secs};
 use super::*;
-use mh_net::NetConfig;
+use mh_net::{CookieJar, NetConfig};
 use mh_types::FormatProvenance;
 use mh_types::SubtitleTrack;
 use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
@@ -53,6 +53,7 @@ fn make_test_format(url: String, content_length: Option<u64>) -> MediaFormat {
         is_default_audio: false,
         is_drc: false,
         send_cookies: false,
+        resume_key: None,
         headers: BTreeMap::new(),
         provenance: FormatProvenance {
             client_name: "TEST".to_string(),
@@ -728,6 +729,7 @@ async fn retries_subtitle_503_and_skips_empty_srt_output() -> Result<(), Box<dyn
             url: format!("http://{addr}/en.vtt?fmt=vtt"),
             is_auto: false,
             ext: "vtt".to_string(),
+            send_cookies: false,
         },
         SubtitleTrack {
             lang: "fr".to_string(),
@@ -735,6 +737,7 @@ async fn retries_subtitle_503_and_skips_empty_srt_output() -> Result<(), Box<dyn
             url: format!("http://{addr}/empty.vtt?fmt=vtt"),
             is_auto: false,
             ext: "vtt".to_string(),
+            send_cookies: false,
         },
     ];
 
@@ -881,6 +884,7 @@ async fn subtitle_429_retries_and_surfaces_warning_when_exhausted(
             url: format!("http://{addr}/timedtext?tlang=fr&fmt=srv3"),
             is_auto: true,
             ext: "vtt".to_string(),
+            send_cookies: false,
         },
         SubtitleTrack {
             lang: "ar".to_string(),
@@ -888,6 +892,7 @@ async fn subtitle_429_retries_and_surfaces_warning_when_exhausted(
             url: format!("http://{addr}/timedtext?tlang=ar"),
             is_auto: true,
             ext: "vtt".to_string(),
+            send_cookies: false,
         },
     ];
     let res = dl
@@ -1050,21 +1055,29 @@ async fn url_refreshes_on_403_mid_download_and_resumes_part(
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let p_clone = payload.clone();
+    let requests: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests_log = Arc::clone(&requests);
 
     std::thread::spawn(move || {
         // Serve chunk 0 on /expired, reject chunk 1 on /expired with HTTP 403,
-        // then serve chunk 1 cleanly on /fresh.
+        // then serve remaining bytes on a different path /fresh (simulating a
+        // refreshed signed URL on a rotated CDN host/path).
         for _ in 0..6 {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 2048];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let is_fresh = req.contains("GET /fresh");
+                let first_line = req.lines().next().unwrap_or("").to_string();
                 let range_line = req
                     .lines()
                     .find(|l| l.to_ascii_lowercase().starts_with("range:"))
                     .unwrap_or("")
+                    .trim()
                     .to_string();
+                if let Ok(mut log) = requests_log.lock() {
+                    log.push(format!("{first_line} | {range_line}"));
+                }
+                let is_fresh = first_line.starts_with("GET /fresh");
 
                 if !is_fresh && range_line.contains("bytes=65536-131071") {
                     let resp =
@@ -1125,7 +1138,8 @@ async fn url_refreshes_on_403_mid_download_and_resumes_part(
     let dir = std::env::temp_dir().join(format!("mh-dl-refresh403-{}", std::process::id()));
     fs::create_dir_all(&dir).await?;
     let dest = dir.join("refreshed.mp4");
-    let fmt = make_test_format(format!("http://{addr}/expired"), Some(total as u64));
+    let mut fmt = make_test_format(format!("http://{addr}/expired"), Some(total as u64));
+    fmt.resume_key = Some("yt:dQw4w9WgXcQ:itag=18:drc=false:track=-:mime=video/mp4".to_string());
 
     let saved = dl
         .download_format_with_refresher(&fmt, &dest, "video", Some(&refresher), None)
@@ -1136,6 +1150,245 @@ async fn url_refreshes_on_403_mid_download_and_resumes_part(
         refresh_calls.load(Ordering::SeqCst),
         1,
         "URL refresher should be invoked once on mid-download 403"
+    );
+    let log = requests.lock().map_err(|_| "request log poisoned")?.clone();
+    let fresh_requests: Vec<&String> = log
+        .iter()
+        .filter(|line| line.starts_with("GET /fresh"))
+        .collect();
+    assert!(
+        !fresh_requests.is_empty(),
+        "refreshed URL must be used for remaining chunks; requests: {log:?}"
+    );
+    assert!(
+        fresh_requests
+            .iter()
+            .all(|line| !line.contains("bytes=0-65535")),
+        "completed chunk 0 must not be re-requested after URL refresh; requests: {log:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumes_across_rotated_url_when_resume_key_matches(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = fake_mp4_payload(128 * 1024);
+    let total = payload.len();
+
+    // First CDN host: serves chunk 0, then rejects chunk 1 with HTTP 403 (expired URL).
+    let listener1 = TcpListener::bind("127.0.0.1:0")?;
+    let addr1 = listener1.local_addr()?;
+    let p1 = payload.clone();
+    thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut stream, _)) = listener1.accept() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.contains("bytes=0-65535") {
+                    let slice = &p1[0..65536];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-65535/{total}\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(slice);
+                } else {
+                    let resp =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        }
+    });
+
+    // Second CDN host/path: records every Range header and serves only that range.
+    let listener2 = TcpListener::bind("127.0.0.1:0")?;
+    let addr2 = listener2.local_addr()?;
+    let p2 = payload.clone();
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+    thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let range = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if let Ok(mut log) = seen_clone.lock() {
+                    log.push(range.clone());
+                }
+                let (s, e) = if range.contains("bytes=65536-131071") {
+                    (65536usize, 131071usize)
+                } else {
+                    (0usize, 65535usize)
+                };
+                let slice = &p2[s..=e];
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(slice);
+            }
+        }
+    });
+
+    let net = NetClient::new(NetConfig::default())?;
+    let dl = Downloader::new(
+        net,
+        DownloadOptions {
+            concurrency: 1,
+            chunk_size_bytes: 64 * 1024,
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("mh-dl-rotate-{}", std::process::id()));
+    fs::create_dir_all(&dir).await?;
+    let dest = dir.join("rotated.mp4");
+    let resume_key = Some("yt:dQw4w9WgXcQ:itag=18:drc=false:track=-:mime=video/mp4".to_string());
+
+    let mut first = make_test_format(
+        format!("http://{addr1}/videoplayback?expire=1"),
+        Some(total as u64),
+    );
+    first.resume_key = resume_key.clone();
+    let err = dl.download_format(&first, &dest, "video", None).await;
+    assert!(err.is_err(), "first host expires chunk 1");
+    let meta_path = make_meta_path(&make_part_path(&dest));
+    let meta = PartMeta::load(&meta_path)
+        .await
+        .ok_or("meta must be preserved after 403")?;
+    assert_eq!(meta.resume_key, resume_key);
+    assert_eq!(meta.completed, vec![true, false]);
+
+    let mut second = make_test_format(
+        format!("http://{addr2}/rotated/videoplayback?expire=2"),
+        Some(total as u64),
+    );
+    second.resume_key = resume_key;
+    let saved = dl.download_format(&second, &dest, "video", None).await?;
+    assert_eq!(saved, dest);
+    assert_eq!(fs::read(&dest).await?, payload);
+
+    let ranges = seen.lock().map_err(|_| "range log poisoned")?.clone();
+    assert!(
+        !ranges.is_empty(),
+        "rotated URL must receive the remaining chunk"
+    );
+    assert!(
+        ranges.iter().all(|r| !r.contains("bytes=0-")),
+        "already-completed chunk must not be re-fetched after URL rotation; ranges={ranges:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_stream_retries_from_byte_offset_after_mid_body_reset(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = fake_mp4_payload(64 * 1024);
+    let total = payload.len();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let p = payload.clone();
+    let ranges: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ranges_clone = Arc::clone(&ranges);
+    thread::spawn(move || {
+        for _ in 0..6 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                if first_line.starts_with("HEAD ") {
+                    // No Accept-Ranges -> caller falls back to single-stream download.
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+                let range = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .map(|l| {
+                        l.split_once(':')
+                            .map(|(_, v)| v.trim().to_string())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                if let Ok(mut log) = ranges_clone.lock() {
+                    log.push(range.clone());
+                }
+                if range.is_empty() {
+                    // First attempt: advertise the full body, send only half, then close
+                    // mid-body so the client sees a truncated stream.
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&p[..32 * 1024]);
+                    let _ = stream.flush();
+                    continue;
+                }
+                let start: usize = range
+                    .strip_prefix("bytes=")
+                    .and_then(|rest| rest.trim().trim_end_matches('-').parse().ok())
+                    .unwrap_or(0);
+                let slice = &p[start..];
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    total - 1,
+                    slice.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(slice);
+            }
+        }
+    });
+
+    let net = NetClient::new(NetConfig::default())?;
+    let dl = Downloader::new(
+        net,
+        DownloadOptions {
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("mh-dl-single-retry-{}", std::process::id()));
+    fs::create_dir_all(&dir).await?;
+    let dest = dir.join("single-retry.mp4");
+    // content_length = None forces the lazy range probe; the HEAD response lacks
+    // Accept-Ranges, so the downloader takes the single-stream path.
+    let fmt = make_test_format(format!("http://{addr}/progressive.mp4"), None);
+    let saved = dl.download_format(&fmt, &dest, "progressive", None).await?;
+    assert_eq!(saved, dest);
+    assert_eq!(fs::read(&dest).await?, payload);
+
+    let seen = ranges.lock().map_err(|_| "range log poisoned")?.clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "expected initial request + one resume retry; ranges={seen:?}"
+    );
+    assert!(
+        seen[0].is_empty(),
+        "initial request must not carry a Range header; ranges={seen:?}"
+    );
+    let retry_offset: usize = seen[1]
+        .strip_prefix("bytes=")
+        .and_then(|rest| rest.trim().trim_end_matches('-').parse().ok())
+        .unwrap_or(0);
+    assert!(
+        retry_offset > 0,
+        "retry must resume from the persisted byte offset, not restart at zero; ranges={seen:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1239,6 +1492,7 @@ async fn subtitle_falls_back_to_json3_when_vtt_returns_empty(
         url: format!("http://{addr}/timedtext?lang=ar&fmt=srv3"),
         is_auto: false,
         ext: "vtt".to_string(),
+        send_cookies: false,
     }];
 
     let res = dl
@@ -1255,6 +1509,223 @@ async fn subtitle_falls_back_to_json3_when_vtt_returns_empty(
     assert_eq!(res.saved.len(), 1);
     let content = fs::read_to_string(&res.saved[0]).await?;
     assert!(content.contains("Fallback caption"), "content: {content}");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn subtitle_requests_respect_track_cookie_policy() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let seen_cookies: Arc<std::sync::Mutex<Vec<bool>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_cookies);
+    thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let has_cookie = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("cookie:"));
+                if let Ok(mut log) = seen_clone.lock() {
+                    log.push(has_cookie);
+                }
+                let body = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let cookies = CookieJar::from_netscape_str("127.0.0.1\tFALSE\t/\tFALSE\t0\tSID\tsecret\n");
+    let net = NetClient::new(NetConfig {
+        cookies,
+        ..NetConfig::default()
+    })?;
+    let dl = Downloader::new(
+        net,
+        DownloadOptions {
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("mh-dl-subcookie-{}", std::process::id()));
+    fs::create_dir_all(&dir).await?;
+    let tracks = vec![
+        SubtitleTrack {
+            lang: "en".to_string(),
+            name: "English".to_string(),
+            url: format!("http://{addr}/en.vtt"),
+            is_auto: false,
+            ext: "vtt".to_string(),
+            send_cookies: false,
+        },
+        SubtitleTrack {
+            lang: "ar".to_string(),
+            name: "Arabic".to_string(),
+            url: format!("http://{addr}/ar.vtt"),
+            is_auto: false,
+            ext: "vtt".to_string(),
+            send_cookies: true,
+        },
+    ];
+    let res = dl
+        .download_subtitles_with_warnings(
+            &tracks,
+            &dir,
+            "clip",
+            true,
+            false,
+            &["en".to_string(), "ar".to_string()],
+            "vtt",
+        )
+        .await?;
+    assert_eq!(res.saved.len(), 2, "warnings: {:?}", res.warnings);
+    let seen = seen_cookies
+        .lock()
+        .map_err(|_| "cookie log poisoned")?
+        .clone();
+    assert_eq!(
+        seen,
+        vec![false, true],
+        "cookie-free subtitle track must not send cookies, cookie-capable track must"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn subtitle_body_size_cap_rejects_oversized_response(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n".to_string() + &"A".repeat(4096);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let net = NetClient::new(NetConfig {
+        max_response_bytes: 1024,
+        ..NetConfig::default()
+    })?;
+    let dl = Downloader::new(
+        net,
+        DownloadOptions {
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("mh-dl-subcap-{}", std::process::id()));
+    fs::create_dir_all(&dir).await?;
+    let tracks = vec![SubtitleTrack {
+        lang: "en".to_string(),
+        name: "English".to_string(),
+        url: format!("http://{addr}/big.vtt"),
+        is_auto: false,
+        ext: "vtt".to_string(),
+        send_cookies: false,
+    }];
+    let res = dl
+        .download_subtitles_with_warnings(&tracks, &dir, "clip", true, false, &[], "vtt")
+        .await?;
+    assert!(res.saved.is_empty(), "oversized subtitle must not be saved");
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.contains("too large") || w.contains("body read failed")),
+        "expected size-cap warning, got: {:?}",
+        res.warnings
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_link_local_and_metadata_initial_urls_on_all_stream_paths(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let net = NetClient::new(NetConfig::default())?;
+    let dl = Downloader::new(
+        net,
+        DownloadOptions {
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("mh-dl-ssrf-{}", std::process::id()));
+    fs::create_dir_all(&dir).await?;
+
+    // Concurrent-range path (known content length).
+    let range_fmt = make_test_format(
+        "http://169.254.169.254/latest/meta-data/".to_string(),
+        Some(1024),
+    );
+    let res = dl
+        .download_format(&range_fmt, &dir.join("range.mp4"), "video", None)
+        .await;
+    assert!(
+        matches!(res, Err(PluginError::InvalidUrl(_))),
+        "range path must reject link-local metadata URL, got: {res:?}"
+    );
+
+    // Single-stream path (no content length -> HEAD probe fails validation, then GET).
+    let single_fmt = make_test_format(
+        "http://metadata.google.internal/computeMetadata/v1/".to_string(),
+        None,
+    );
+    let res = dl
+        .download_format(&single_fmt, &dir.join("single.mp4"), "video", None)
+        .await;
+    assert!(
+        matches!(res, Err(PluginError::InvalidUrl(_))),
+        "single-stream path must reject metadata host, got: {res:?}"
+    );
+
+    // HLS playlist path.
+    let mut hls_fmt = make_test_format("http://169.254.169.254/master.m3u8".to_string(), None);
+    hls_fmt.is_hls = true;
+    hls_fmt.container = "m3u8".to_string();
+    let res = dl
+        .download_format(&hls_fmt, &dir.join("hls.ts"), "hls", None)
+        .await;
+    assert!(
+        matches!(res, Err(PluginError::InvalidUrl(_))),
+        "HLS path must reject link-local metadata URL, got: {res:?}"
+    );
+
+    // Subtitle path (surfaced as a per-track warning, nothing saved).
+    let tracks = vec![SubtitleTrack {
+        lang: "en".to_string(),
+        name: "English".to_string(),
+        url: "http://169.254.169.254/sub.vtt".to_string(),
+        is_auto: false,
+        ext: "vtt".to_string(),
+        send_cookies: false,
+    }];
+    let sub = dl
+        .download_subtitles_with_warnings(&tracks, &dir, "clip", true, false, &[], "vtt")
+        .await?;
+    assert!(sub.saved.is_empty(), "subtitle SSRF must not be fetched");
+    assert!(
+        sub.warnings.iter().any(|w| w.contains("blocked")),
+        "expected SSRF-block warning, got: {:?}",
+        sub.warnings
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

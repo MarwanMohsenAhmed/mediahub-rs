@@ -69,6 +69,32 @@ impl Default for NetConfig {
     }
 }
 
+/// Returns `raw` with query, fragment, and userinfo removed for safe log output.
+///
+/// Signed media URLs carry credentials in the query string (`expire`, `sig`, `ip`,
+/// `pot`, `tamper`, …); logging them verbatim leaks usable URLs and client IPs.
+pub fn redact_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut parsed) => {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            let _ = parsed.set_password(None);
+            let _ = parsed.set_username("");
+            parsed.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+/// `Display` wrapper rendering a URL without query/fragment/userinfo for logs.
+pub struct RedactedUrl<'a>(pub &'a str);
+
+impl std::fmt::Display for RedactedUrl<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&redact_url(self.0))
+    }
+}
+
 /// Validates that a URL uses `http` or `https` and does not target forbidden IP ranges.
 pub fn validate_request_url(url: &Url, block_private_ips: bool) -> PluginResult<()> {
     let scheme = url.scheme();
@@ -271,20 +297,74 @@ impl NetClient {
         })
     }
 
-    /// Returns a reference to the underlying cookie-enabled `reqwest::Client` for streaming downloads.
-    pub fn reqwest_client(&self) -> &reqwest::Client {
-        &self.inner
+    /// Maximum buffered response body size configured for this client.
+    pub fn max_response_bytes(&self) -> usize {
+        self.config.max_response_bytes.max(1024)
     }
 
-    /// Returns a reference to the cookieless `reqwest::Client`.
-    pub fn cookieless_client(&self) -> &reqwest::Client {
-        &self.inner_cookieless
+    /// Parses `raw_url` and applies this client's scheme/SSRF validation policy.
+    pub fn validate_url(&self, raw_url: &str) -> PluginResult<Url> {
+        let parsed = Url::parse(raw_url)
+            .map_err(|err| PluginError::InvalidUrl(format!("invalid URL {raw_url}: {err}")))?;
+        validate_request_url(&parsed, self.config.block_private_ips)?;
+        Ok(parsed)
     }
 
-    /// Computes the `Cookie` header value for a URL string using the configured Netscape jar.
-    pub fn cookie_header_for(&self, raw_url: &str) -> Option<String> {
-        let parsed = Url::parse(raw_url).ok()?;
-        self.config.cookies.header_for_url(&parsed)
+    /// Builds a validated streaming `GET` request.
+    ///
+    /// This is the single entry point for streaming downloads (ranges, single-stream,
+    /// HLS playlists/fragments, subtitles). It always validates the initial URL with
+    /// the same SSRF policy as [`Self::execute`], selects the cookie-enabled or
+    /// cookie-free client based on `send_cookies`, strips caller-supplied `Cookie`
+    /// headers when `send_cookies` is `false`, and otherwise attaches cookies from
+    /// the configured Netscape jar. Redirects remain guarded by `safe_redirect_policy`.
+    pub fn stream_get(
+        &self,
+        raw_url: &str,
+        headers: &HeaderMap,
+        send_cookies: bool,
+    ) -> PluginResult<reqwest::RequestBuilder> {
+        self.stream_request(reqwest::Method::GET, raw_url, headers, send_cookies)
+    }
+
+    /// Builds a validated streaming `HEAD` request (see [`Self::stream_get`]).
+    pub fn stream_head(
+        &self,
+        raw_url: &str,
+        headers: &HeaderMap,
+        send_cookies: bool,
+    ) -> PluginResult<reqwest::RequestBuilder> {
+        self.stream_request(reqwest::Method::HEAD, raw_url, headers, send_cookies)
+    }
+
+    fn stream_request(
+        &self,
+        method: reqwest::Method,
+        raw_url: &str,
+        headers: &HeaderMap,
+        send_cookies: bool,
+    ) -> PluginResult<reqwest::RequestBuilder> {
+        let parsed = self.validate_url(raw_url)?;
+        let mut sanitized = HeaderMap::new();
+        for (name, value) in headers {
+            if !send_cookies && name == COOKIE {
+                continue;
+            }
+            sanitized.append(name.clone(), value.clone());
+        }
+        if send_cookies && !sanitized.contains_key(COOKIE) {
+            if let Some(cookie_val) = self.config.cookies.header_for_url(&parsed) {
+                if let Ok(header_val) = HeaderValue::from_str(&cookie_val) {
+                    sanitized.insert(COOKIE, header_val);
+                }
+            }
+        }
+        let client = if send_cookies {
+            &self.inner
+        } else {
+            &self.inner_cookieless
+        };
+        Ok(client.request(method, parsed).headers(sanitized))
     }
 
     /// Executes an [`HttpRequest`] with SSRF validation, bounded body buffering,
@@ -345,13 +425,13 @@ impl NetClient {
             }
 
             debug!(
-                url = %req.url,
+                url = %RedactedUrl(&req.url),
                 attempt,
                 send_cookies = req.send_cookies,
                 "sending HTTP request"
             );
             match builder.send().await {
-                Ok(mut resp) => {
+                Ok(resp) => {
                     let status = resp.status().as_u16();
                     let final_url = resp.url().to_string();
                     let retry_after = parse_capped_retry_after(resp.headers());
@@ -362,7 +442,7 @@ impl NetClient {
                             .map(Duration::from_secs)
                             .unwrap_or_else(|| backoff_delay(self.config.base_backoff, attempt));
                         warn!(
-                            url = %req.url,
+                            url = %RedactedUrl(&req.url),
                             status,
                             attempt,
                             delay_ms = delay.as_millis() as u64,
@@ -401,29 +481,7 @@ impl NetClient {
                         }
                     }
 
-                    let prealloc = resp
-                        .content_length()
-                        .map(|n| (n as usize).min(max_bytes))
-                        .unwrap_or(0);
-                    let mut body = Vec::with_capacity(prealloc);
-                    while let Some(chunk) =
-                        resp.chunk().await.map_err(|err| PluginError::Network {
-                            message: format!("failed reading response body: {err}"),
-                            status: Some(status),
-                            retryable: can_retry,
-                        })?
-                    {
-                        if body.len().saturating_add(chunk.len()) > max_bytes {
-                            return Err(PluginError::Network {
-                                message: format!(
-                                    "response body exceeded maximum allowed size of {max_bytes} bytes"
-                                ),
-                                status: Some(status),
-                                retryable: false,
-                            });
-                        }
-                        body.extend_from_slice(&chunk);
-                    }
+                    let body = read_body_bounded(resp, max_bytes).await?;
 
                     return Ok(HttpResponse {
                         status,
@@ -449,7 +507,7 @@ impl NetClient {
                             backoff_delay(self.config.base_backoff, attempt)
                         };
                         warn!(
-                            url = %req.url,
+                            url = %RedactedUrl(&req.url),
                             attempt,
                             delay_ms = delay.as_millis() as u64,
                             error = %err,
@@ -468,6 +526,51 @@ impl NetClient {
             }
         }
     }
+}
+
+/// Reads a streaming HTTP response body into memory with a hard byte cap.
+///
+/// Used by buffered streaming callers (e.g. subtitle fetches) so they cannot
+/// exceed [`NetConfig::max_response_bytes`].
+pub async fn read_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> PluginResult<Vec<u8>> {
+    let status = resp.status().as_u16();
+    let max_bytes = max_bytes.max(1024);
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > max_bytes {
+            return Err(PluginError::Network {
+                message: format!(
+                    "response body too large ({cl} bytes exceeds limit of {max_bytes} bytes)"
+                ),
+                status: Some(status),
+                retryable: false,
+            });
+        }
+    }
+    let prealloc = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes))
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(prealloc);
+    while let Some(chunk) = resp.chunk().await.map_err(|err| PluginError::Network {
+        message: format!("failed reading response body: {err}"),
+        status: Some(status),
+        retryable: true,
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(PluginError::Network {
+                message: format!(
+                    "response body exceeded maximum allowed size of {max_bytes} bytes"
+                ),
+                status: Some(status),
+                retryable: false,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn parse_capped_retry_after(headers: &HeaderMap) -> Option<u64> {
@@ -538,6 +641,36 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
+
+    #[test]
+    fn redacts_query_fragment_and_userinfo_for_logs() {
+        let raw = "https://user:pass@rr1---sn-abc.googlevideo.com/videoplayback?id=abc&expire=999&sig=SECRETSIG&ip=45.100.225.119&pot=POTTOKEN&tamper=T1#frag";
+        let rendered = format!("{}", RedactedUrl(raw));
+        assert_eq!(
+            rendered,
+            "https://rr1---sn-abc.googlevideo.com/videoplayback"
+        );
+        for secret in [
+            "user",
+            "pass",
+            "expire",
+            "SECRETSIG",
+            "ip=",
+            "POTTOKEN",
+            "tamper",
+            "frag",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "redacted URL leaked '{secret}': {rendered}"
+            );
+        }
+        assert_eq!(format!("{}", RedactedUrl("not a url")), "<invalid-url>");
+        assert_eq!(
+            redact_url("https://example.com/a?x=1#frag"),
+            "https://example.com/a"
+        );
+    }
 
     #[test]
     fn caps_retry_after_at_30_seconds() {

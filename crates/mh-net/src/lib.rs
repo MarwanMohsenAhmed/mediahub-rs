@@ -3,5 +3,5 @@
 pub mod client;
 pub mod cookies;
 
-pub use client::{NetClient, NetConfig, NetHost};
+pub use client::{read_body_bounded, redact_url, NetClient, NetConfig, NetHost, RedactedUrl};
 pub use cookies::{CookieEntry, CookieJar};

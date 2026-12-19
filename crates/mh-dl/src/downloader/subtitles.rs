@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mh_types::{PluginResult, SubtitleTrack};
+use mh_net::read_body_bounded;
+use mh_types::{PluginError, PluginResult, SubtitleTrack};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::Value;
 use tokio::fs;
@@ -154,7 +155,10 @@ impl Downloader {
 
             if target_fmt == "json3" {
                 let json3_url = ensure_fmt_query(&track.url, "json3");
-                match self.fetch_subtitle_text(&track.lang, &json3_url).await {
+                match self
+                    .fetch_subtitle_text(&track.lang, &json3_url, track.send_cookies)
+                    .await
+                {
                     Ok(outcome) => {
                         adjust_adaptive_sleep(
                             &mut effective_sleep_ms,
@@ -197,7 +201,10 @@ impl Downloader {
             }
 
             let fetch_url = ensure_vtt_query(&track.url);
-            let mut vtt_body = match self.fetch_subtitle_text(&track.lang, &fetch_url).await {
+            let mut vtt_body = match self
+                .fetch_subtitle_text(&track.lang, &fetch_url, track.send_cookies)
+                .await
+            {
                 Ok(outcome) => {
                     adjust_adaptive_sleep(&mut effective_sleep_ms, base_sleep_ms, outcome.saw_429);
                     outcome.body
@@ -217,7 +224,10 @@ impl Downloader {
             // If VTT returned empty or non-WebVTT content (e.g. XML/JSON quirk), fall back to `fmt=json3`.
             if vtt_body.trim().is_empty() || !looks_like_webvtt(&vtt_body) {
                 let json3_url = ensure_fmt_query(&track.url, "json3");
-                if let Ok(json3_outcome) = self.fetch_subtitle_text(&track.lang, &json3_url).await {
+                if let Ok(json3_outcome) = self
+                    .fetch_subtitle_text(&track.lang, &json3_url, track.send_cookies)
+                    .await
+                {
                     adjust_adaptive_sleep(
                         &mut effective_sleep_ms,
                         base_sleep_ms,
@@ -275,28 +285,38 @@ impl Downloader {
         &self,
         lang: &str,
         url: &str,
+        send_cookies: bool,
     ) -> Result<FetchOutcome, (String, bool)> {
-        let client = self.net.reqwest_client();
-        let cookie_header = self.net.cookie_header_for(url);
         let mut saw_429 = false;
+        let headers = HeaderMap::new();
         for attempt in 0..=MAX_SUBTITLE_RETRIES {
-            let mut req = client.get(url);
-            if let Some(ref c) = cookie_header {
-                req = req.header(reqwest::header::COOKIE, c.as_str());
-            }
-            match req.send().await {
+            // Central streaming policy: validates the URL (SSRF) and applies the
+            // caller-selected cookie policy (cookie-free client profiles never leak
+            // browser cookies to timedtext endpoints).
+            let builder = match self.net.stream_get(url, &headers, send_cookies) {
+                Ok(builder) => builder,
+                Err(err) => return Err((err.to_string(), saw_429)),
+            };
+            match builder.send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if resp.status().is_success() {
-                        match resp.text().await {
-                            Ok(text) => {
+                        match read_body_bounded(resp, self.net.max_response_bytes()).await {
+                            Ok(bytes) => {
                                 return Ok(FetchOutcome {
-                                    body: text,
+                                    body: String::from_utf8_lossy(&bytes).into_owned(),
                                     saw_429,
-                                })
+                                });
                             }
                             Err(err) => {
-                                if attempt < MAX_SUBTITLE_RETRIES {
+                                let retryable = matches!(
+                                    err,
+                                    PluginError::Network {
+                                        retryable: true,
+                                        ..
+                                    }
+                                );
+                                if retryable && attempt < MAX_SUBTITLE_RETRIES {
                                     let delay = subtitle_backoff(attempt, false, None);
                                     warn!(
                                         lang,

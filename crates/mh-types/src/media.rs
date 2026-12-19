@@ -24,6 +24,12 @@ pub struct SubtitleTrack {
     pub is_auto: bool,
     /// Default file extension/format (e.g. `"vtt"`).
     pub ext: String,
+    /// Whether `mh-dl` may send cookies when fetching this caption track.
+    ///
+    /// Set from the extracting client profile's `supports_cookies` flag so cookie-free
+    /// clients never leak browser cookies to timedtext endpoints either.
+    #[serde(default)]
+    pub send_cookies: bool,
 }
 
 /// A timed chapter marker within a media item.
@@ -109,6 +115,13 @@ pub struct MediaFormat {
     /// set this to `false` to preserve client-scoped cookie isolation during download.
     #[serde(default)]
     pub send_cookies: bool,
+    /// Stable, URL-independent content identity used to validate `.part` resume state.
+    ///
+    /// Plugins derive this from upstream content fields (e.g. YouTube video ID +
+    /// itag + audio track + MIME/codecs) so it survives signed-URL refreshes and
+    /// CDN host rotation. `None` falls back to byte-length-only resume validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_key: Option<String>,
     /// Required HTTP headers to send when downloading this format.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,

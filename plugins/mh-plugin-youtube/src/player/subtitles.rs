@@ -215,6 +215,7 @@ pub fn parse_subtitles(root: &Value) -> Vec<SubtitleTrack> {
             url,
             is_auto,
             ext: "vtt".to_string(),
+            send_cookies: false,
         });
     }
 
@@ -258,6 +259,7 @@ pub fn parse_subtitles(root: &Value) -> Vec<SubtitleTrack> {
                     url: append_query_param(&source_url, "tlang", &code),
                     is_auto: true,
                     ext: "vtt".to_string(),
+                    send_cookies: false,
                 });
             }
         }

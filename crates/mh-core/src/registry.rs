@@ -51,6 +51,19 @@ impl PluginRegistry {
     }
 }
 
+/// Strips query, fragment, and userinfo before logging a URL.
+fn redact_url_for_log(raw: &str) -> String {
+    url::Url::parse(raw)
+        .map(|mut parsed| {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            let _ = parsed.set_password(None);
+            let _ = parsed.set_username("");
+            parsed.to_string()
+        })
+        .unwrap_or_else(|_| "<invalid-url>".to_string())
+}
+
 /// Top-level facade combining a [`PluginRegistry`] with [`HostServices`].
 pub struct Dispatcher {
     registry: PluginRegistry,
@@ -72,7 +85,7 @@ impl Dispatcher {
     pub async fn extract(&self, url: &str) -> PluginResult<ExtractResult> {
         let normalized = normalize_input_url(url)?;
         let plugin = self.registry.resolve_url(&normalized)?;
-        debug!(plugin_id = %plugin.manifest().id, url = %normalized, "dispatching extract");
+        debug!(plugin_id = %plugin.manifest().id, url = %redact_url_for_log(&normalized), "dispatching extract");
         plugin.extract(&normalized, self.host.as_ref()).await
     }
 
@@ -100,7 +113,7 @@ impl Dispatcher {
     pub async fn browse(&self, url: &str, continuation: Option<&str>) -> PluginResult<FeedPage> {
         let normalized = normalize_browse_url(url)?;
         let plugin = self.registry.resolve_url(&normalized)?;
-        debug!(plugin_id = %plugin.manifest().id, url = %normalized, "dispatching browse");
+        debug!(plugin_id = %plugin.manifest().id, url = %redact_url_for_log(&normalized), "dispatching browse");
         plugin
             .browse(&normalized, continuation, self.host.as_ref())
             .await

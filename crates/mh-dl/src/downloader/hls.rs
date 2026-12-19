@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use futures_util::StreamExt;
 use mh_core::{parse_m3u8, HlsPlaylist, HlsVariant, MediaPlaylist};
+use mh_net::RedactedUrl;
 use mh_types::{MediaFormat, PluginError, PluginResult};
 use reqwest::header::HeaderMap;
 use tokio::fs;
@@ -55,18 +56,17 @@ impl Downloader {
     ) -> PluginResult<PathBuf> {
         emit_phase(&progress_tx, label, DownloadPhase::Starting, 0, None);
         let send_cookies = format.send_cookies;
-        let headers = self.build_headers(&format.url, &format.headers, send_cookies)?;
-        let client = self.client_for(send_cookies).clone();
+        let headers = Self::build_headers(&format.headers)?;
+        let net = self.net.clone();
 
         let fetch_playlist = |playlist_url: String, hdrs: HeaderMap| {
-            let client = client.clone();
+            let net = net.clone();
             async move {
                 let mut attempt: u32 = 0;
                 loop {
                     let res: PluginResult<HlsPlaylist> = async {
-                        let resp = client
-                            .get(&playlist_url)
-                            .headers(hdrs.clone())
+                        let resp = net
+                            .stream_get(&playlist_url, &hdrs, send_cookies)?
                             .send()
                             .await
                             .map_err(|err| PluginError::Network {
@@ -83,11 +83,9 @@ impl Downloader {
                             });
                         }
                         let final_url = resp.url().to_string();
-                        let text = resp.text().await.map_err(|err| PluginError::Network {
-                            message: format!("HLS playlist body read failed: {err}"),
-                            status: None,
-                            retryable: true,
-                        })?;
+                        let body =
+                            mh_net::read_body_bounded(resp, net.max_response_bytes()).await?;
+                        let text = String::from_utf8_lossy(&body).into_owned();
                         parse_m3u8(&text, &final_url)
                     }
                     .await;
@@ -98,7 +96,7 @@ impl Downloader {
                         {
                             let delay = chunk_backoff(attempt);
                             warn!(
-                                url = %playlist_url,
+                                url = %RedactedUrl(&playlist_url),
                                 attempt,
                                 delay_ms = delay.as_millis() as u64,
                                 error = %err,
@@ -350,6 +348,8 @@ impl Downloader {
         let downloaded_total = Arc::new(AtomicU64::new(0));
         let started_at = Instant::now();
         let mut join_set = JoinSet::new();
+        let request_headers = Self::build_headers(extra_headers)?;
+        let net = self.net.clone();
 
         for (idx, url) in fragment_urls.iter().enumerate() {
             let permit = semaphore
@@ -357,8 +357,8 @@ impl Downloader {
                 .acquire_owned()
                 .await
                 .map_err(|err| PluginError::Other(format!("semaphore closed: {err}")))?;
-            let client = self.client_for(send_cookies).clone();
-            let headers = self.build_headers(url, extra_headers, send_cookies)?;
+            let net = net.clone();
+            let headers = request_headers.clone();
             let url = url.clone();
             let frag_path = frag_paths[idx].clone();
             let counter = Arc::clone(&downloaded_total);
@@ -368,9 +368,8 @@ impl Downloader {
                 loop {
                     let mut written = 0u64;
                     let attempt_res: PluginResult<()> = async {
-                        let resp = client
-                            .get(&url)
-                            .headers(headers.clone())
+                        let resp = net
+                            .stream_get(&url, &headers, send_cookies)?
                             .send()
                             .await
                             .map_err(|err| PluginError::Network {

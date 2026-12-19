@@ -37,6 +37,7 @@ pub(crate) async fn expand_hls_manifest(
     client: &InnerTubeClient,
     extracted_at: u64,
     host: &dyn HostServices,
+    video_id: &str,
 ) -> PluginResult<Vec<MediaFormat>> {
     let req = HttpRequest::get(hls_url)
         .with_cookies(client.supports_cookies)
@@ -108,6 +109,11 @@ pub(crate) async fn expand_hls_manifest(
             is_default_audio: track.is_default,
             is_drc,
             send_cookies: client.supports_cookies,
+            resume_key: Some(format!(
+                "yt-hls:{video_id}:audio:{base_id}:group={}:lang={}:drc={is_drc}",
+                track.group_id,
+                track.language.as_deref().unwrap_or("-"),
+            )),
             headers: headers.clone(),
             provenance: FormatProvenance {
                 client_name: client.name.to_string(),
@@ -125,6 +131,13 @@ pub(crate) async fn expand_hls_manifest(
         let (video_codec, audio_codec) = split_hls_codecs(variant.codecs.as_deref());
         let has_audio = variant.audio_group.is_none() && audio_codec.is_some();
         let has_video = video_codec.is_some() || variant.height.is_some() || !has_audio;
+        let resume_key = format!(
+            "yt-hls:{video_id}:video:{format_id}:group={}:codecs={}:height={}:bw={}",
+            variant.audio_group.as_deref().unwrap_or("-"),
+            variant.codecs.as_deref().unwrap_or("-"),
+            variant.height.unwrap_or(0),
+            variant.bandwidth,
+        );
         out.push(MediaFormat {
             format_id,
             url: variant.url.clone(),
@@ -147,6 +160,7 @@ pub(crate) async fn expand_hls_manifest(
             is_default_audio: false,
             is_drc: false,
             send_cookies: client.supports_cookies,
+            resume_key: Some(resume_key),
             headers: headers.clone(),
             provenance: FormatProvenance {
                 client_name: client.name.to_string(),
@@ -211,6 +225,7 @@ pub(crate) fn parse_formats(
     root: &Value,
     client: &InnerTubeClient,
     extracted_at: u64,
+    video_id: &str,
 ) -> PluginResult<(Vec<MediaFormat>, Vec<String>, Option<String>)> {
     let mut formats = Vec::new();
     let mut warnings = Vec::new();
@@ -229,7 +244,9 @@ pub(crate) fn parse_formats(
         if let Some(entries) = walk_array(streaming, &[array_key]) {
             for entry in entries {
                 if let Some(url) = walk_str(entry, &["url"]) {
-                    if let Some(fmt) = build_format(entry, url, client, extracted_at, Some(note)) {
+                    if let Some(fmt) =
+                        build_format(entry, url, client, extracted_at, video_id, Some(note))
+                    {
                         formats.push(fmt);
                     }
                 } else if walk_str(entry, &["signatureCipher"]).is_some()
@@ -266,6 +283,7 @@ pub(crate) fn parse_formats(
             is_default_audio: false,
             is_drc: false,
             send_cookies: client.supports_cookies,
+            resume_key: None,
             headers,
             provenance: FormatProvenance {
                 client_name: client.name.to_string(),
@@ -307,6 +325,7 @@ fn build_format(
     url: &str,
     client: &InnerTubeClient,
     extracted_at: u64,
+    video_id: &str,
     note: Option<&str>,
 ) -> Option<MediaFormat> {
     let itag = walk_u64(entry, &["itag"])?;
@@ -342,6 +361,13 @@ fn build_format(
         || audio_sample_rate.is_some();
     let mut headers = BTreeMap::new();
     headers.insert("user-agent".to_string(), client.user_agent.to_string());
+    let resume_key = build_resume_key(
+        video_id,
+        itag,
+        is_drc,
+        audio_track_id.as_deref(),
+        mime_raw.as_deref(),
+    );
     Some(MediaFormat {
         format_id,
         url: url.to_string(),
@@ -364,6 +390,7 @@ fn build_format(
         is_default_audio,
         is_drc,
         send_cookies: client.supports_cookies,
+        resume_key: Some(resume_key),
         headers,
         provenance: FormatProvenance {
             client_name: client.name.to_string(),
@@ -373,6 +400,28 @@ fn build_format(
             note: note.map(str::to_string),
         },
     })
+}
+
+/// Builds a URL-independent resume identity for a YouTube format from stable
+/// upstream content fields (video ID, itag, DRC flag, audio track, MIME/codecs).
+fn build_resume_key(
+    video_id: &str,
+    itag: u64,
+    is_drc: bool,
+    audio_track_id: Option<&str>,
+    mime: Option<&str>,
+) -> String {
+    fn clean(s: &str) -> String {
+        s.replace(['\r', '\n'], " ")
+    }
+    format!(
+        "yt:{}:itag={}:drc={}:track={}:mime={}",
+        clean(video_id),
+        itag,
+        is_drc,
+        clean(audio_track_id.unwrap_or("-")),
+        clean(mime.unwrap_or("-")),
+    )
 }
 
 /// Parses a YouTube MIME string such as `video/mp4; codecs="avc1.640028, mp4a.40.2"`.

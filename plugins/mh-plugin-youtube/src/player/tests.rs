@@ -35,7 +35,7 @@ fn classifies_sabr_and_decipher_errors() {
             ]
         }
     });
-    let err = parse_formats(&cipher_only, &ANDROID_VR, 1_700_000_000);
+    let err = parse_formats(&cipher_only, &ANDROID_VR, 1_700_000_000, "dQw4w9WgXcQ");
     assert!(matches!(err, Err(PluginError::DecipherRequired { .. })));
 
     let sabr_only = json!({
@@ -44,7 +44,7 @@ fn classifies_sabr_and_decipher_errors() {
             "serverAbrStreamingUrl": "https://rr1.googlevideo.com/videoplayback"
         }
     });
-    let err2 = parse_formats(&sabr_only, &ANDROID_VR, 1_700_000_000);
+    let err2 = parse_formats(&sabr_only, &ANDROID_VR, 1_700_000_000, "dQw4w9WgXcQ");
     assert!(matches!(err2, Err(PluginError::SabrRequired { .. })));
 }
 
@@ -241,7 +241,7 @@ fn disambiguates_multi_audio_and_drc_format_ids() -> Result<(), Box<dyn std::err
             ]
         }
     });
-    let (mut formats, _, _) = parse_formats(&payload, &VISIONOS, 1_700_000_000)?;
+    let (mut formats, _, _) = parse_formats(&payload, &VISIONOS, 1_700_000_000, "dQw4w9WgXcQ")?;
     disambiguate_format_ids(&mut formats);
     assert_eq!(formats.len(), 3);
     assert_eq!(formats[0].format_id, "251-0");
@@ -253,6 +253,75 @@ fn disambiguates_multi_audio_and_drc_format_ids() -> Result<(), Box<dyn std::err
     assert!(!formats[1].is_default_audio);
     assert_eq!(formats[2].format_id, "251-drc");
     assert!(formats[2].is_drc);
+    Ok(())
+}
+
+#[test]
+fn resume_keys_are_stable_across_url_rotation_and_unique_per_track(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let make_payload = |base: &str| {
+        json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "url": format!("{base}/videoplayback?expire=1&sig=aaa"),
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "audioTrack": { "id": "en.4", "audioIsDefault": true }
+                    },
+                    {
+                        "itag": 251,
+                        "url": format!("{base}/videoplayback?expire=2&sig=bbb"),
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "audioTrack": { "id": "es-US.4", "audioIsDefault": false }
+                    },
+                    {
+                        "itag": 251,
+                        "url": format!("{base}/videoplayback?expire=3&sig=ccc"),
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "isDrc": true,
+                        "audioTrack": { "id": "en.4", "audioIsDefault": true }
+                    }
+                ]
+            }
+        })
+    };
+    let (first, _, _) = parse_formats(
+        &make_payload("https://rr1---sn-a.googlevideo.com"),
+        &VISIONOS,
+        1,
+        "dQw4w9WgXcQ",
+    )?;
+    let (second, _, _) = parse_formats(
+        &make_payload("https://rr2---sn-b.googlevideo.com"),
+        &VISIONOS,
+        2,
+        "dQw4w9WgXcQ",
+    )?;
+    assert_eq!(first.len(), 3);
+    assert_eq!(second.len(), 3);
+    for (left, right) in first.iter().zip(second.iter()) {
+        let (Some(lk), Some(rk)) = (left.resume_key.as_deref(), right.resume_key.as_deref()) else {
+            return Err("resume key must be populated".into());
+        };
+        assert_eq!(
+            lk, rk,
+            "resume key must be independent of URL host/path/query"
+        );
+    }
+    let unique: std::collections::HashSet<&str> = first
+        .iter()
+        .filter_map(|f| f.resume_key.as_deref())
+        .collect();
+    assert_eq!(
+        unique.len(),
+        3,
+        "dub and DRC formats must receive distinct resume keys"
+    );
     Ok(())
 }
 

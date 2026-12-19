@@ -587,6 +587,7 @@ mod tests {
             is_default_audio: false,
             is_drc: false,
             send_cookies: false,
+            resume_key: None,
             headers: BTreeMap::new(),
             provenance: FormatProvenance {
                 client_name: "TEST".to_string(),

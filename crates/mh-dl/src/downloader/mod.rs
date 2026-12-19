@@ -24,11 +24,11 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use mh_core::SelectedStream;
-use mh_net::NetClient;
+use mh_net::{NetClient, RedactedUrl};
 use mh_types::classify_io_error;
 use mh_types::{MediaFormat, PluginError, PluginResult};
 use part_meta::PartMeta;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, COOKIE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tokio::fs;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, warn};
@@ -119,14 +119,6 @@ impl Downloader {
             net,
             options,
             range_gate,
-        }
-    }
-
-    pub(crate) fn client_for(&self, send_cookies: bool) -> &reqwest::Client {
-        if send_cookies {
-            self.net.reqwest_client()
-        } else {
-            self.net.cookieless_client()
         }
     }
 
@@ -480,8 +472,7 @@ impl Downloader {
                 );
             }
 
-            let headers =
-                self.build_headers(&current_url, &current_extra_headers, current_send_cookies)?;
+            let headers = Self::build_headers(&current_extra_headers)?;
 
             // Use concurrent positioned byte-ranges whenever total_len > 0 is known
             // AND either we are starting fresh or resuming an existing `.part.meta` session.
@@ -496,7 +487,7 @@ impl Downloader {
                 };
                 if let Some(total_len) = probed.filter(|&n| n > 0) {
                     debug!(
-                        url = %current_url,
+                        url = %RedactedUrl(&current_url),
                         total_len,
                         concurrency = self.options.concurrency,
                         resuming = existing_meta.is_some(),
@@ -513,6 +504,7 @@ impl Downloader {
                             &meta_path,
                             total_len,
                             existing_meta,
+                            format.resume_key.as_deref(),
                             label,
                             progress_tx.clone(),
                         )
@@ -557,7 +549,7 @@ impl Downloader {
                         }
                         Err(RangeRunError::ServerIgnoredRange) => {
                             warn!(
-                                url = %current_url,
+                                url = %RedactedUrl(&current_url),
                                 "server ignored Range requests (HTTP 200); falling back to single stream"
                             );
                             let _ = fs::remove_file(&meta_path).await;
@@ -625,31 +617,21 @@ impl Downloader {
         }
     }
 
-    pub(crate) fn build_headers(
-        &self,
-        url: &str,
-        extra: &BTreeMap<String, String>,
-        send_cookies: bool,
-    ) -> PluginResult<HeaderMap> {
+    /// Converts caller-supplied extra headers into a `HeaderMap`.
+    ///
+    /// Cookie policy (jar injection and `Cookie` stripping for cookie-free clients)
+    /// is applied centrally by [`mh_net::NetClient::stream_get`] / `stream_head`, so
+    /// this helper only validates and copies the per-format headers.
+    pub(crate) fn build_headers(extra: &BTreeMap<String, String>) -> PluginResult<HeaderMap> {
         let mut map = HeaderMap::new();
         for (name, value) in extra {
             let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
                 PluginError::Other(format!("invalid download header '{name}': {err}"))
             })?;
-            if !send_cookies && hname == COOKIE {
-                continue;
-            }
             let hval = HeaderValue::from_str(value).map_err(|err| {
                 PluginError::Other(format!("invalid download header value for '{name}': {err}"))
             })?;
             map.insert(hname, hval);
-        }
-        if send_cookies && !map.contains_key(COOKIE) {
-            if let Some(cookie) = self.net.cookie_header_for(url) {
-                if let Ok(val) = HeaderValue::from_str(&cookie) {
-                    map.insert(COOKIE, val);
-                }
-            }
         }
         Ok(map)
     }

@@ -353,7 +353,8 @@ async fn fetch_player_formats_only(
     }
     classify_playability(&root, client)?;
     let extracted_at = current_unix_secs();
-    let (mut formats, warnings, _hls_manifest_url) = parse_formats(&root, client, extracted_at)?;
+    let (mut formats, warnings, _hls_manifest_url) =
+        parse_formats(&root, client, extracted_at, video_id)?;
     if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
         for fmt in &mut formats {
             if !fmt.is_hls {
@@ -480,7 +481,8 @@ async fn fetch_with_client(
 
     classify_playability(&root, client)?;
     let extracted_at = current_unix_secs();
-    let (mut formats, mut warnings, hls_manifest_url) = parse_formats(&root, client, extracted_at)?;
+    let (mut formats, mut warnings, hls_manifest_url) =
+        parse_formats(&root, client, extracted_at, video_id)?;
     if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
         for fmt in &mut formats {
             if !fmt.is_hls {
@@ -512,10 +514,15 @@ async fn fetch_with_client(
     let thumbnails = walk(&root, &["videoDetails", "thumbnail"])
         .map(extract_thumbnails)
         .unwrap_or_default();
-    let subtitles = parse_subtitles(&root);
+    let mut subtitles = parse_subtitles(&root);
+    for sub in &mut subtitles {
+        // Caption tracks inherit the extracting client's cookie policy so cookie-free
+        // native client profiles never send browser cookies to timedtext either.
+        sub.send_cookies = client.supports_cookies;
+    }
 
     if let Some(hls_url) = hls_manifest_url.as_deref() {
-        match expand_hls_manifest(hls_url, client, extracted_at, host).await {
+        match expand_hls_manifest(hls_url, client, extracted_at, host, video_id).await {
             Ok(expanded) if !expanded.is_empty() => {
                 formats.retain(|f| !(f.is_hls && f.format_id == "hls"));
                 let mut existing_keys: HashSet<(String, Option<String>, Option<String>, bool)> =

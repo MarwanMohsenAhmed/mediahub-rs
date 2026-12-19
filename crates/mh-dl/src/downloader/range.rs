@@ -269,9 +269,9 @@ impl Downloader {
         send_cookies: bool,
     ) -> Option<u64> {
         let resp = self
-            .client_for(send_cookies)
-            .head(url)
-            .headers(headers.clone())
+            .net
+            .stream_head(url, headers, send_cookies)
+            .ok()?
             .send()
             .await
             .ok()?;
@@ -299,6 +299,7 @@ impl Downloader {
         meta_path: &Path,
         total_len: u64,
         existing_meta: Option<PartMeta>,
+        resume_key: Option<&str>,
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> Result<(), RangeRunError> {
@@ -310,15 +311,18 @@ impl Downloader {
 
         let dynamic_chunk = choose_dynamic_chunk_size(total_len, self.options.chunk_size_bytes);
 
-        let fp = canonical_resource_fingerprint(url);
+        // Resume identity comes from the format's content key, never from the (signed,
+        // rotating) URL, so a 403 refresh to a different CDN host preserves the bitmap.
         let meta = match existing_meta {
             Some(m)
-                if m.matches_resume(total_len, fp.as_deref())
+                if m.matches_resume(total_len, resume_key)
                     && fs::metadata(part_path).await.is_ok() =>
             {
                 m
             }
-            _ => PartMeta::with_fingerprint(total_len, dynamic_chunk, fp),
+            _ => {
+                PartMeta::with_resume_key(total_len, dynamic_chunk, resume_key.map(str::to_string))
+            }
         };
         let chunk_size = meta.chunk_size;
 
@@ -399,7 +403,7 @@ impl Downloader {
         let mut join_set = JoinSet::new();
 
         for _ in 0..worker_count {
-            let client = self.client_for(send_cookies).clone();
+            let net = self.net.clone();
             let base_headers = headers.clone();
             let url = url.to_string();
             let shared_file = Arc::clone(&shared_part_file);
@@ -437,6 +441,12 @@ impl Downloader {
                     let mut attempt: u32 = 0;
                     loop {
                         if written == expected_job_len {
+                            // Flush the just-written bytes to stable storage before the
+                            // bitmap can mark this chunk complete: meta must never claim
+                            // progress that a power loss could roll back.
+                            sync_data_async(Arc::clone(&shared_file))
+                                .await
+                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
                             let prev_rem = remaining_ref[idx]
                                 .fetch_sub(expected_job_len, Ordering::AcqRel);
                             if prev_rem <= expected_job_len {
@@ -473,9 +483,9 @@ impl Downloader {
                                         )))
                                     })?,
                             );
-                            let resp = client
-                                .get(&url)
-                                .headers(req_headers)
+                            let resp = net
+                                .stream_get(&url, &req_headers, send_cookies)
+                                .map_err(RangeRunError::Fatal)?
                                 .send()
                                 .await
                                 .map_err(|err| {
@@ -693,6 +703,62 @@ impl Downloader {
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<Option<u64>> {
+        let mut attempt: u32 = 0;
+        loop {
+            // Resume from whatever is already on disk: on the first attempt this is the
+            // caller-provided length; on retries it includes bytes persisted before a
+            // transient mid-stream failure, so completed bytes are never re-fetched.
+            let current_len = if attempt == 0 {
+                existing_len
+            } else {
+                fs::metadata(part_path).await.map(|m| m.len()).unwrap_or(0)
+            };
+            match self
+                .try_single_stream_once(
+                    url,
+                    headers,
+                    send_cookies,
+                    part_path,
+                    current_len,
+                    total_hint,
+                    label,
+                    progress_tx.clone(),
+                )
+                .await
+            {
+                Ok(total) => return Ok(total),
+                Err(err) => {
+                    if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES {
+                        let delay = chunk_backoff(attempt);
+                        debug!(
+                            label,
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "single-stream download failed transiently; retrying from current byte offset"
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_single_stream_once(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        send_cookies: bool,
+        part_path: &Path,
+        existing_len: u64,
+        total_hint: Option<u64>,
+        label: &str,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<Option<u64>> {
         let mut req_headers = headers.clone();
         if existing_len > 0 {
             req_headers.insert(
@@ -702,9 +768,8 @@ impl Downloader {
             );
         }
         let resp = self
-            .client_for(send_cookies)
-            .get(url)
-            .headers(req_headers)
+            .net
+            .stream_get(url, &req_headers, send_cookies)?
             .send()
             .await
             .map_err(|err| PluginError::Network {
@@ -803,7 +868,7 @@ impl Downloader {
             if downloaded != exp {
                 return Err(PluginError::CorruptDownload {
                     reason: format!(
-                        "incomplete download: received {downloaded} bytes, expected {exp} bytes"
+                        "truncated download: received {downloaded} bytes, expected {exp} bytes"
                     ),
                 });
             }
@@ -914,10 +979,10 @@ fn parse_content_range_total(headers: &HeaderMap) -> Option<u64> {
     total_str.trim().parse::<u64>().ok()
 }
 
-fn canonical_resource_fingerprint(raw_url: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw_url).ok()?;
-    let host = parsed.host_str()?;
-    Some(format!("{}:{}", host.to_ascii_lowercase(), parsed.path()))
+async fn sync_data_async(file: Arc<std::fs::File>) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || file.sync_data())
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))?
 }
 
 async fn write_all_at_async(
