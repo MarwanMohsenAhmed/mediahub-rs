@@ -606,3 +606,68 @@ async fn hls_audio_container_matches_codec() -> Result<(), Box<dyn std::error::E
     assert_eq!(aac.container, "m4a");
     Ok(())
 }
+
+#[test]
+fn solver_deciphers_cipher_only_formats() -> Result<(), Box<dyn std::error::Error>> {
+    let js = r#"
+var P = {
+  sig: function(a) {
+    a = a.split("");
+    a.reverse();
+    return a.join("");
+  }
+};
+"#;
+    let solver = super::decipher::DecipherSolver::from_player_js(js)?;
+    let payload = json!({
+        "playabilityStatus": { "status": "OK" },
+        "streamingData": {
+            "formats": [],
+            "adaptiveFormats": [
+                {
+                    "itag": 137,
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "signatureCipher": "s=abcd&sp=sig&url=https%3A%2F%2Fexample.com%2Fvideoplayback%3Fitag%3D137"
+                }
+            ]
+        }
+    });
+    assert!(super::formats::has_cipher_formats(&payload));
+    let (formats, _, _) = super::formats::parse_formats_with_solver(
+        &payload,
+        &VISIONOS,
+        1_700_000_000,
+        "dQw4w9WgXcQ",
+        Some(&solver),
+    )?;
+    assert_eq!(formats.len(), 1);
+    assert!(
+        formats[0].url.contains("sig=dcba"),
+        "url: {}",
+        formats[0].url
+    );
+    assert!(
+        formats[0].url.contains("itag=137"),
+        "url: {}",
+        formats[0].url
+    );
+    Ok(())
+}
+
+#[test]
+fn resolves_player_js_url_from_assets() {
+    let root = json!({
+        "assets": { "js": "/s/player/abc123/player_ias.vflset/en_US/base.js" }
+    });
+    assert_eq!(
+        super::formats::player_js_url_from_response(&root).as_deref(),
+        Some("https://www.youtube.com/s/player/abc123/player_ias.vflset/en_US/base.js")
+    );
+    let absolute = json!({
+        "assets": { "js": "https://www.youtube.com/s/player/x/base.js" }
+    });
+    assert_eq!(
+        super::formats::player_js_url_from_response(&absolute).as_deref(),
+        Some("https://www.youtube.com/s/player/x/base.js")
+    );
+}

@@ -11,6 +11,7 @@ rust-version.workspace = true
 async-trait.workspace = true
 mh-core.workspace = true
 mh-types.workspace = true
+rquickjs = "0.9"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

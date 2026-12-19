@@ -5,6 +5,7 @@
 //! 2026 client-matrix fallback.
 
 pub mod chapters;
+pub mod decipher;
 pub mod formats;
 pub mod playability;
 pub mod subtitles;
@@ -20,7 +21,8 @@ pub use playability::classify_playability;
 pub use subtitles::parse_subtitles;
 
 use mh_types::{
-    Chapter, ExtractResult, HostServices, MediaFormat, MediaItem, PluginError, PluginResult,
+    Chapter, ExtractResult, HostServices, HttpRequest, MediaFormat, MediaItem, PluginError,
+    PluginResult,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -36,7 +38,7 @@ use crate::json_walk::{extract_thumbnails, walk, walk_bool, walk_str, walk_u64};
 use crate::po_token::{append_pot_param, PoTokenProvider};
 
 use chapters::fetch_next_chapters;
-use formats::{expand_hls_manifest, parse_formats};
+use formats::{expand_hls_manifest, parse_formats_with_solver};
 use playability::{error_precedence, pick_higher_precedence_error};
 
 /// Cache key storing the anonymous YouTube `visitorData` session token.
@@ -353,8 +355,9 @@ async fn fetch_player_formats_only(
     }
     classify_playability(&root, client)?;
     let extracted_at = current_unix_secs();
+    let solver = maybe_load_decipher_solver(&root, client, host).await;
     let (mut formats, warnings, _hls_manifest_url) =
-        parse_formats(&root, client, extracted_at, video_id)?;
+        parse_formats_with_solver(&root, client, extracted_at, video_id, solver.as_ref())?;
     if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
         for fmt in &mut formats {
             if !fmt.is_hls {
@@ -443,6 +446,47 @@ fn build_player_payload_with_locale(
     payload
 }
 
+/// Loads the player JS and builds an embedded JS decipher solver when the response
+/// contains cipher-only formats. Failures are logged and degrade to typed errors.
+async fn maybe_load_decipher_solver(
+    root: &Value,
+    client: &InnerTubeClient,
+    host: &dyn HostServices,
+) -> Option<decipher::DecipherSolver> {
+    if !formats::has_cipher_formats(root) {
+        return None;
+    }
+    let js_url = formats::player_js_url_from_response(root)?;
+    let req = HttpRequest::get(js_url)
+        .with_cookies(client.supports_cookies)
+        .with_header("user-agent", client.user_agent.as_ref());
+    let resp = match host.http(req).await {
+        Ok(resp) if (200..300).contains(&resp.status) => resp,
+        Ok(resp) => {
+            warn!(client = %client.name, status = resp.status, "player JS fetch failed");
+            return None;
+        }
+        Err(err) => {
+            warn!(client = %client.name, error = %err, "player JS fetch failed");
+            return None;
+        }
+    };
+    let js = match resp.text() {
+        Ok(text) => text,
+        Err(err) => {
+            warn!(client = %client.name, error = %err, "player JS body read failed");
+            return None;
+        }
+    };
+    match decipher::DecipherSolver::from_player_js(&js) {
+        Ok(solver) => Some(solver),
+        Err(err) => {
+            warn!(client = %client.name, error = %err, "embedded JS decipher solver unavailable");
+            None
+        }
+    }
+}
+
 async fn fetch_with_client(
     video_id: &str,
     client: &InnerTubeClient,
@@ -481,8 +525,9 @@ async fn fetch_with_client(
 
     classify_playability(&root, client)?;
     let extracted_at = current_unix_secs();
+    let solver = maybe_load_decipher_solver(&root, client, host).await;
     let (mut formats, mut warnings, hls_manifest_url) =
-        parse_formats(&root, client, extracted_at, video_id)?;
+        parse_formats_with_solver(&root, client, extracted_at, video_id, solver.as_ref())?;
     if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
         for fmt in &mut formats {
             if !fmt.is_hls {

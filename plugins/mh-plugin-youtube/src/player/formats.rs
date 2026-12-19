@@ -236,11 +236,64 @@ fn split_hls_codecs(codecs: Option<&str>) -> (Option<String>, Option<String>) {
     (video, audio)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_formats(
     root: &Value,
     client: &InnerTubeClient,
     extracted_at: u64,
     video_id: &str,
+) -> PluginResult<(Vec<MediaFormat>, Vec<String>, Option<String>)> {
+    parse_formats_inner(root, client, extracted_at, video_id, None)
+}
+
+pub(crate) fn parse_formats_with_solver(
+    root: &Value,
+    client: &InnerTubeClient,
+    extracted_at: u64,
+    video_id: &str,
+    solver: Option<&super::decipher::DecipherSolver>,
+) -> PluginResult<(Vec<MediaFormat>, Vec<String>, Option<String>)> {
+    parse_formats_inner(root, client, extracted_at, video_id, solver)
+}
+
+/// Returns `true` when any streaming format is cipher-only (no direct URL).
+pub(crate) fn has_cipher_formats(root: &Value) -> bool {
+    let Some(streaming) = walk(root, &["streamingData"]) else {
+        return false;
+    };
+    for array_key in ["formats", "adaptiveFormats"] {
+        if let Some(entries) = walk_array(streaming, &[array_key]) {
+            for entry in entries {
+                let direct = walk_str(entry, &["url"]).is_some();
+                let cipher = walk_str(entry, &["signatureCipher"]).is_some()
+                    || walk_str(entry, &["cipher"]).is_some();
+                if !direct && cipher {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves the player JS URL from the InnerTube player response (`assets.js`).
+pub(crate) fn player_js_url_from_response(root: &Value) -> Option<String> {
+    let js = walk_str(root, &["assets", "js"])?.trim();
+    if js.starts_with("https://") || js.starts_with("http://") {
+        Some(js.to_string())
+    } else if js.starts_with('/') {
+        Some(format!("https://www.youtube.com{js}"))
+    } else {
+        None
+    }
+}
+
+fn parse_formats_inner(
+    root: &Value,
+    client: &InnerTubeClient,
+    extracted_at: u64,
+    video_id: &str,
+    solver: Option<&super::decipher::DecipherSolver>,
 ) -> PluginResult<(Vec<MediaFormat>, Vec<String>, Option<String>)> {
     let mut formats = Vec::new();
     let mut warnings = Vec::new();
@@ -268,10 +321,31 @@ pub(crate) fn parse_formats(
                             formats.push(fmt);
                         }
                     }
-                } else if walk_str(entry, &["signatureCipher"]).is_some()
-                    || walk_str(entry, &["cipher"]).is_some()
+                } else if let Some(cipher_raw) =
+                    walk_str(entry, &["signatureCipher"]).or_else(|| walk_str(entry, &["cipher"]))
                 {
-                    saw_cipher = true;
+                    let solved = solver.and_then(|s| {
+                        super::decipher::SignatureCipher::parse(cipher_raw)
+                            .ok()
+                            .and_then(|cipher| s.decipher_url(&cipher).ok())
+                    });
+                    if let Some(solved_url) = solved {
+                        if let Some(fmt) = build_format(
+                            entry,
+                            &solved_url,
+                            client,
+                            extracted_at,
+                            video_id,
+                            Some(note),
+                        ) {
+                            let key = (fmt.format_id.clone(), fmt.audio_track_id.clone());
+                            if seen_keys.insert(key) {
+                                formats.push(fmt);
+                            }
+                        }
+                    } else {
+                        saw_cipher = true;
+                    }
                 }
             }
         }
