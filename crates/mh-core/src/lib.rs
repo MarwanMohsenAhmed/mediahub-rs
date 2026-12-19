@@ -1,11 +1,16 @@
 //! Core plugin registry, O(1) domain router, URL normalizer, format selector,
 //! and RFC 8216 HLS M3U8 parser for MediaHub.
 
+pub mod format_select;
 pub mod hls;
 pub mod registry;
 pub mod router;
 pub mod selector;
 
+pub use format_select::{
+    default_selector, select_with_expression, FormatSelection, SelectorError, SortKey, SortKeySpec,
+    SortSpec, DEFAULT_SELECTOR,
+};
 pub use hls::{
     parse_m3u8, HlsMediaTrack, HlsPlaylist, HlsSegment, HlsVariant, MasterPlaylist, MediaPlaylist,
 };
