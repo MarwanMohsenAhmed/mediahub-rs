@@ -252,6 +252,9 @@ pub enum Commands {
         /// Seconds to sleep before each download (pacing; decimals allowed, e.g. "2.5"; default 0).
         #[arg(long, default_value_t = 0.0, value_name = "SECS")]
         sleep_interval: f64,
+        /// Maximum seconds to record a live HLS stream before finalizing (default: record until stream ends or Ctrl-C).
+        #[arg(long, value_name = "SECS")]
+        live_duration: Option<u64>,
     },
     /// Check GitHub Releases for newer MediaHub versions and/or sync the remote YouTube client matrix.
     #[command(

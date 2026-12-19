@@ -448,6 +448,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             write_description,
             limit_rate,
             sleep_interval,
+            live_duration,
         } => {
             // Support both `mh download -a urls.txt 720p` and `mh download <url> 720p`.
             let (effective_url, effective_preset_str) =
@@ -503,6 +504,8 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     resume: !no_resume,
                     subtitle_sleep_ms: sleep_subtitles,
                     rate_limit_bps,
+                    live_poll_interval_ms: None,
+                    live_max_duration_secs: live_duration,
                 },
             );
             let output_is_template = output.to_string_lossy().contains("%(");

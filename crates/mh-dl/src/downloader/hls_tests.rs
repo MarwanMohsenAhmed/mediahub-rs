@@ -118,6 +118,115 @@ async fn make_downloader() -> Result<Downloader, Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
+async fn records_live_playlist_until_endlist_without_duplicate_segments(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind live mock");
+    let addr = listener.local_addr().expect("local_addr");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let playlist_polls = Arc::new(std::sync::Mutex::new(0usize));
+    let seen_clone = Arc::clone(&seen);
+    let polls_clone = Arc::clone(&playlist_polls);
+
+    let seg_bytes = |id: u8| vec![0x47u8, 0x11, 0x22, id];
+    std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("");
+            let path = first
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .split('?')
+                .next()
+                .unwrap_or("/")
+                .to_string();
+            if let Ok(mut log) = seen_clone.lock() {
+                log.push(path.clone());
+            }
+            let body: Vec<u8> = match path.as_str() {
+                "/live.m3u8" => {
+                    let poll = {
+                        let mut polls = polls_clone.lock().unwrap();
+                        let current = *polls;
+                        *polls += 1;
+                        current
+                    };
+                    let playlist = match poll {
+                        0 => "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:5.0,\n/seg10.ts\n#EXTINF:5.0,\n/seg11.ts\n",
+                        1 => "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:5.0,\n/seg10.ts\n#EXTINF:5.0,\n/seg11.ts\n#EXTINF:5.0,\n/seg12.ts\n",
+                        _ => "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:5.0,\n/seg10.ts\n#EXTINF:5.0,\n/seg11.ts\n#EXTINF:5.0,\n/seg12.ts\n#EXTINF:5.0,\n/seg13.ts\n#EXT-X-ENDLIST\n",
+                    };
+                    playlist.as_bytes().to_vec()
+                }
+                "/seg10.ts" => seg_bytes(10),
+                "/seg11.ts" => seg_bytes(11),
+                "/seg12.ts" => seg_bytes(12),
+                "/seg13.ts" => seg_bytes(13),
+                _ => Vec::new(),
+            };
+            let status = if path.starts_with("/seg") || path == "/live.m3u8" {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    let dir = temp_dir("live");
+    let dest = dir.join("live.ts");
+    let net = NetClient::new(NetConfig::default())?;
+    let downloader = Downloader::new(
+        net,
+        DownloadOptions {
+            concurrency: 2,
+            subtitle_sleep_ms: 0,
+            live_poll_interval_ms: Some(10),
+            ..DownloadOptions::default()
+        },
+    );
+    let fmt = hls_format(format!("http://{addr}/live.m3u8"), "ts");
+    let out = downloader
+        .download_hls_format(&fmt, &dest, "live", None)
+        .await?;
+    assert_eq!(out, dest);
+
+    let written = std::fs::read(&dest)?;
+    let mut expected = Vec::new();
+    for id in [10u8, 11, 12, 13] {
+        expected.extend_from_slice(&[0x47, 0x11, 0x22, id]);
+    }
+    assert_eq!(written, expected, "segments must be recorded in order");
+
+    let log = seen.lock().unwrap().clone();
+    let playlist_hits = log.iter().filter(|p| p.as_str() == "/live.m3u8").count();
+    assert_eq!(
+        playlist_hits, 3,
+        "expected three playlist polls, got {log:?}"
+    );
+    for seg in ["/seg10.ts", "/seg11.ts", "/seg12.ts", "/seg13.ts"] {
+        let hits = log.iter().filter(|p| p.as_str() == seg).count();
+        assert_eq!(
+            hits, 1,
+            "segment {seg} should be fetched exactly once: {log:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
 async fn decrypts_aes128_fmp4_with_media_sequence_iv() -> Result<(), Box<dyn std::error::Error>> {
     use hls_crypto::encrypt_aes128_cbc;
 

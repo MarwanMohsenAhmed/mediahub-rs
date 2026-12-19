@@ -4,9 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use mh_core::{parse_m3u8, HlsKey, HlsPlaylist, HlsVariant, MediaPlaylist};
@@ -98,6 +98,57 @@ impl Drop for FragFilesGuard {
 }
 
 impl Downloader {
+    async fn fetch_hls_playlist(
+        &self,
+        playlist_url: &str,
+        hdrs: &HeaderMap,
+        send_cookies: bool,
+    ) -> PluginResult<HlsPlaylist> {
+        let net = self.net.clone();
+        let mut attempt: u32 = 0;
+        loop {
+            let res: PluginResult<HlsPlaylist> = async {
+                let resp = net
+                    .stream_get(playlist_url, hdrs, send_cookies)?
+                    .send()
+                    .await
+                    .map_err(|err| PluginError::Network {
+                        message: format!("HLS playlist request failed: {err}"),
+                        status: err.status().map(|s| s.as_u16()),
+                        retryable: true,
+                    })?;
+                if !resp.status().is_success() {
+                    return Err(PluginError::Network {
+                        message: format!("HLS playlist returned HTTP {}", resp.status()),
+                        status: Some(resp.status().as_u16()),
+                        retryable: resp.status().as_u16() >= 500 || resp.status().as_u16() == 429,
+                    });
+                }
+                let final_url = resp.url().to_string();
+                let body = mh_net::read_body_bounded(resp, net.max_response_bytes()).await?;
+                let text = String::from_utf8_lossy(&body).into_owned();
+                parse_m3u8(&text, &final_url)
+            }
+            .await;
+            match res {
+                Ok(pl) => return Ok(pl),
+                Err(err) if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES => {
+                    let delay = chunk_backoff(attempt);
+                    warn!(
+                        url = %RedactedUrl(playlist_url),
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "HLS playlist fetch failed transiently; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     pub(crate) async fn download_hls_format(
         &self,
         format: &MediaFormat,
@@ -108,125 +159,93 @@ impl Downloader {
         emit_phase(&progress_tx, label, DownloadPhase::Starting, 0, None);
         let send_cookies = format.send_cookies;
         let headers = Self::build_headers(&format.headers)?;
-        let net = self.net.clone();
 
-        let fetch_playlist = |playlist_url: String, hdrs: HeaderMap| {
-            let net = net.clone();
-            async move {
-                let mut attempt: u32 = 0;
-                loop {
-                    let res: PluginResult<HlsPlaylist> = async {
-                        let resp = net
-                            .stream_get(&playlist_url, &hdrs, send_cookies)?
-                            .send()
-                            .await
-                            .map_err(|err| PluginError::Network {
-                                message: format!("HLS playlist request failed: {err}"),
-                                status: err.status().map(|s| s.as_u16()),
-                                retryable: true,
-                            })?;
-                        if !resp.status().is_success() {
-                            return Err(PluginError::Network {
-                                message: format!("HLS playlist returned HTTP {}", resp.status()),
-                                status: Some(resp.status().as_u16()),
-                                retryable: resp.status().as_u16() >= 500
-                                    || resp.status().as_u16() == 429,
+        let (media, media_playlist_url, demuxed_audio_playlist, _audio_playlist_url): (
+            MediaPlaylist,
+            String,
+            Option<MediaPlaylist>,
+            Option<String>,
+        ) = match self
+            .fetch_hls_playlist(&format.url, &headers, send_cookies)
+            .await?
+        {
+            HlsPlaylist::Media(m) => (m, format.url.clone(), None, None),
+            HlsPlaylist::Master(master) => {
+                let best = select_master_variant(&master.variants, format).ok_or_else(|| {
+                    PluginError::Unavailable {
+                        reason: "HLS master playlist contained no selectable variants".to_string(),
+                    }
+                })?;
+                let video_url = best.url.clone();
+
+                let video_media = match self
+                    .fetch_hls_playlist(&video_url, &headers, send_cookies)
+                    .await?
+                {
+                    HlsPlaylist::Media(m) => m,
+                    HlsPlaylist::Master(_) => {
+                        return Err(PluginError::Parse {
+                            context: "resolve HLS variant".to_string(),
+                            message: "nested master playlist is not supported".to_string(),
+                        });
+                    }
+                };
+
+                // Resolve demuxed #EXT-X-MEDIA:TYPE=AUDIO track if referenced by variant.
+                let audio = if let Some(ref group_id) = best.audio_group {
+                    let audio_track = master
+                        .media_tracks
+                        .iter()
+                        .filter(|t| {
+                            t.media_type.eq_ignore_ascii_case("AUDIO")
+                                && t.group_id == *group_id
+                                && t.url.is_some()
+                        })
+                        .max_by_key(|t| (t.is_default, t.channels.unwrap_or(0)));
+                    let Some(track) = audio_track else {
+                        return Err(PluginError::Unavailable {
+                            reason: format!(
+                                "HLS variant references audio group '{group_id}' but no downloadable AUDIO rendition was found"
+                            ),
+                        });
+                    };
+                    let audio_url = track.url.clone().ok_or_else(|| PluginError::Unavailable {
+                        reason: format!("HLS audio group '{group_id}' missing URI"),
+                    })?;
+                    let audio_media = match self
+                        .fetch_hls_playlist(&audio_url, &headers, send_cookies)
+                        .await?
+                    {
+                        HlsPlaylist::Media(m) => m,
+                        HlsPlaylist::Master(_) => {
+                            return Err(PluginError::Parse {
+                                context: "resolve HLS audio rendition".to_string(),
+                                message:
+                                    "nested master playlist in audio rendition is not supported"
+                                        .to_string(),
                             });
                         }
-                        let final_url = resp.url().to_string();
-                        let body =
-                            mh_net::read_body_bounded(resp, net.max_response_bytes()).await?;
-                        let text = String::from_utf8_lossy(&body).into_owned();
-                        parse_m3u8(&text, &final_url)
-                    }
-                    .await;
-                    match res {
-                        Ok(pl) => return Ok(pl),
-                        Err(err)
-                            if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES =>
-                        {
-                            let delay = chunk_backoff(attempt);
-                            warn!(
-                                url = %RedactedUrl(&playlist_url),
-                                attempt,
-                                delay_ms = delay.as_millis() as u64,
-                                error = %err,
-                                "HLS playlist fetch failed transiently; retrying"
-                            );
-                            tokio::time::sleep(delay).await;
-                            attempt += 1;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
+                    };
+                    Some((audio_media, audio_url))
+                } else {
+                    None
+                };
+                let (audio_media, audio_url) = match audio {
+                    Some((m, u)) => (Some(m), Some(u)),
+                    None => (None, None),
+                };
+
+                (video_media, video_url, audio_media, audio_url)
             }
         };
 
-        let (media, demuxed_audio_playlist): (MediaPlaylist, Option<MediaPlaylist>) =
-            match fetch_playlist(format.url.clone(), headers.clone()).await? {
-                HlsPlaylist::Media(m) => (m, None),
-                HlsPlaylist::Master(master) => {
-                    let best =
-                        select_master_variant(&master.variants, format).ok_or_else(|| {
-                            PluginError::Unavailable {
-                                reason: "HLS master playlist contained no selectable variants"
-                                    .to_string(),
-                            }
-                        })?;
-
-                    let video_media =
-                        match fetch_playlist(best.url.clone(), headers.clone()).await? {
-                            HlsPlaylist::Media(m) => m,
-                            HlsPlaylist::Master(_) => {
-                                return Err(PluginError::Parse {
-                                    context: "resolve HLS variant".to_string(),
-                                    message: "nested master playlist is not supported".to_string(),
-                                });
-                            }
-                        };
-
-                    // Resolve demuxed #EXT-X-MEDIA:TYPE=AUDIO track if referenced by variant.
-                    let audio_media = if let Some(ref group_id) = best.audio_group {
-                        let audio_track = master
-                            .media_tracks
-                            .iter()
-                            .filter(|t| {
-                                t.media_type.eq_ignore_ascii_case("AUDIO")
-                                    && t.group_id == *group_id
-                                    && t.url.is_some()
-                            })
-                            .max_by_key(|t| (t.is_default, t.channels.unwrap_or(0)));
-                        let Some(track) = audio_track else {
-                            return Err(PluginError::Unavailable {
-                                reason: format!(
-                                    "HLS variant references audio group '{group_id}' but no downloadable AUDIO rendition was found"
-                                ),
-                            });
-                        };
-                        let audio_url =
-                            track.url.clone().ok_or_else(|| PluginError::Unavailable {
-                                reason: format!("HLS audio group '{group_id}' missing URI"),
-                            })?;
-                        match fetch_playlist(audio_url, headers).await? {
-                            HlsPlaylist::Media(m) => Some(m),
-                            HlsPlaylist::Master(_) => {
-                                return Err(PluginError::Parse {
-                                    context: "resolve HLS audio rendition".to_string(),
-                                    message:
-                                        "nested master playlist in audio rendition is not supported"
-                                            .to_string(),
-                                });
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
-                    (video_media, audio_media)
-                }
-            };
-
         if let Some(audio_pl) = demuxed_audio_playlist {
+            if !media.is_endlist || !audio_pl.is_endlist {
+                return Err(PluginError::Unavailable {
+                    reason: "live HLS streams with demuxed audio playlists are not supported yet"
+                        .to_string(),
+                });
+            }
             let pid = std::process::id();
             let video_tmp = PathBuf::from(format!("{}.hlsvid.{pid}.mp4", dest_path.display()));
             let audio_tmp = PathBuf::from(format!("{}.hlsaud.{pid}.m4a", dest_path.display()));
@@ -264,6 +283,20 @@ impl Downloader {
             return Ok(dest_path.to_path_buf());
         }
 
+        if !media.is_endlist {
+            return self
+                .download_live_media_playlist(
+                    media_playlist_url,
+                    media,
+                    &format.headers,
+                    send_cookies,
+                    dest_path,
+                    label,
+                    progress_tx,
+                )
+                .await;
+        }
+
         self.download_media_playlist(
             media,
             &format.headers,
@@ -273,6 +306,276 @@ impl Downloader {
             progress_tx,
         )
         .await
+    }
+
+    /// Records a live HLS media playlist by polling it for newly published segments,
+    /// appending each new (and decrypted, when AES-128) fragment in sequence order to
+    /// `.part`, and finalizing when `#EXT-X-ENDLIST` appears, Ctrl-C is received, or
+    /// `live_max_duration_secs` elapses.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_live_media_playlist(
+        &self,
+        playlist_url: String,
+        initial_media: MediaPlaylist,
+        extra_headers: &BTreeMap<String, String>,
+        send_cookies: bool,
+        dest_path: &Path,
+        label: &str,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<PathBuf> {
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).await?;
+            }
+        }
+        let part_path = make_part_path(dest_path);
+        let meta_path = make_meta_path(&part_path);
+        let _ = fs::remove_file(&part_path).await;
+        let mut out = fs::File::create(&part_path).await?;
+        let request_headers = Self::build_headers(extra_headers)?;
+        let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
+        let rate_limiter: Option<Arc<RateLimiter>> = self
+            .options
+            .rate_limit_bps
+            .map(|bps| Arc::new(RateLimiter::new(bps)));
+        let started_at = Instant::now();
+        let mut total_written: u64 = 0;
+        let mut last_sequence: Option<u64> = None;
+        let mut init_written = false;
+        let mut media = initial_media;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_task = {
+            let cancel = Arc::clone(&cancel);
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+
+        let result: PluginResult<()> = async {
+            loop {
+                if !init_written {
+                    if let Some(init_url) = media.init_segment_url.clone() {
+                        let crypto = match media.init_segment_key.as_ref() {
+                            Some(key) if key.method.eq_ignore_ascii_case("AES-128") => {
+                                let key_bytes = self
+                                    .fetch_hls_key(
+                                        key,
+                                        &request_headers,
+                                        send_cookies,
+                                        &mut key_cache,
+                                    )
+                                    .await?;
+                                let iv = key
+                                    .iv
+                                    .unwrap_or_else(|| hls_crypto::media_sequence_iv(media.media_sequence));
+                                Some(hls_crypto::FragmentCrypto { key: key_bytes, iv })
+                            }
+                            Some(key) => {
+                                return Err(PluginError::Unavailable {
+                                    reason: format!(
+                                        "encrypted live HLS init section (#EXT-X-KEY:METHOD={}) is not supported (only AES-128 is supported)",
+                                        key.method
+                                    ),
+                                });
+                            }
+                            None => None,
+                        };
+                        let bytes = self
+                            .fetch_live_fragment(
+                                &init_url,
+                                crypto,
+                                &request_headers,
+                                send_cookies,
+                                rate_limiter.as_deref(),
+                                label,
+                            )
+                            .await?;
+                        out.write_all(&bytes).await?;
+                        total_written += bytes.len() as u64;
+                        out.flush().await?;
+                    }
+                    init_written = true;
+                }
+
+                for seg in media.segments.clone() {
+                    if last_sequence.is_some_and(|last| seg.sequence <= last) {
+                        continue;
+                    }
+                    let crypto = match seg.key.as_ref() {
+                        Some(key) if key.method.eq_ignore_ascii_case("AES-128") => {
+                            let key_bytes = self
+                                .fetch_hls_key(
+                                    key,
+                                    &request_headers,
+                                    send_cookies,
+                                    &mut key_cache,
+                                )
+                                .await?;
+                            let iv = key
+                                .iv
+                                .unwrap_or_else(|| hls_crypto::media_sequence_iv(seg.sequence));
+                            Some(hls_crypto::FragmentCrypto {
+                                key: key_bytes,
+                                iv,
+                            })
+                        }
+                        Some(key) => {
+                            return Err(PluginError::Unavailable {
+                                reason: format!(
+                                    "encrypted live HLS stream (#EXT-X-KEY:METHOD={}) is not supported (only AES-128 is supported)",
+                                    key.method
+                                ),
+                            });
+                        }
+                        None => None,
+                    };
+                    let bytes = self
+                        .fetch_live_fragment(
+                            &seg.url,
+                            crypto,
+                            &request_headers,
+                            send_cookies,
+                            rate_limiter.as_deref(),
+                            label,
+                        )
+                        .await?;
+                    out.write_all(&bytes).await?;
+                    total_written += bytes.len() as u64;
+                    last_sequence = Some(seg.sequence);
+                    emit_progress(&progress_tx, label, total_written, None, started_at);
+                }
+                out.flush().await?;
+
+                if media.is_endlist
+                    || cancel.load(Ordering::Relaxed)
+                    || self.options.live_max_duration_secs.is_some_and(|secs| {
+                        started_at.elapsed() >= Duration::from_secs(secs)
+                    })
+                {
+                    break;
+                }
+
+                let poll = self.options.live_poll_interval_ms.map(Duration::from_millis).unwrap_or_else(|| {
+                    Duration::from_secs_f64(media.target_duration.unwrap_or(6.0).clamp(1.0, 15.0))
+                });
+                tokio::time::sleep(poll).await;
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                match self
+                    .fetch_hls_playlist(&playlist_url, &request_headers, send_cookies)
+                    .await
+                {
+                    Ok(HlsPlaylist::Media(next)) => {
+                        media = next;
+                    }
+                    Ok(HlsPlaylist::Master(_)) => {
+                        return Err(PluginError::Parse {
+                            context: "live HLS playlist refresh".to_string(),
+                            message: "live playlist became a master playlist".to_string(),
+                        });
+                    }
+                    Err(err) if is_retryable_chunk_error(&err) => {
+                        warn!(
+                            url = %RedactedUrl(&playlist_url),
+                            error = %err,
+                            "Live HLS playlist refresh failed transiently; continuing to poll"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        cancel_task.abort();
+        result?;
+        out.flush().await?;
+        drop(out);
+
+        let container = if media.init_segment_url.is_some() {
+            "mp4"
+        } else {
+            "hls"
+        };
+        validate_and_commit_part(
+            &part_path,
+            &meta_path,
+            dest_path,
+            Some(total_written),
+            container,
+        )
+        .await?;
+        Ok(dest_path.to_path_buf())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_live_fragment(
+        &self,
+        url: &str,
+        crypto: Option<hls_crypto::FragmentCrypto>,
+        headers: &HeaderMap,
+        send_cookies: bool,
+        rate_limiter: Option<&RateLimiter>,
+        label: &str,
+    ) -> PluginResult<Vec<u8>> {
+        let mut attempt: u32 = 0;
+        loop {
+            let res: PluginResult<Vec<u8>> = async {
+                let resp = self
+                    .net
+                    .stream_get(url, headers, send_cookies)?
+                    .send()
+                    .await
+                    .map_err(|err| PluginError::Network {
+                        message: format!("live HLS fragment request failed: {err}"),
+                        status: err.status().map(|s| s.as_u16()),
+                        retryable: true,
+                    })?;
+                let status = resp.status().as_u16();
+                if !resp.status().is_success() {
+                    return Err(PluginError::Network {
+                        message: format!("live HLS fragment returned HTTP {status}"),
+                        status: Some(status),
+                        retryable: status >= 500 || status == 429,
+                    });
+                }
+                let bytes = mh_net::read_body_bounded(resp, MAX_ENCRYPTED_FRAGMENT_BYTES).await?;
+                match crypto.as_ref() {
+                    Some(crypto) => hls_crypto::decrypt_aes128_cbc(&bytes, &crypto.key, &crypto.iv)
+                        .map_err(|reason| PluginError::CorruptDownload {
+                            reason: format!(
+                                "live HLS fragment decryption failed ({label}): {reason}"
+                            ),
+                        }),
+                    None => Ok(bytes),
+                }
+            }
+            .await;
+            match res {
+                Ok(bytes) => {
+                    if let Some(limiter) = rate_limiter {
+                        limiter.consume(bytes.len() as u64).await;
+                    }
+                    return Ok(bytes);
+                }
+                Err(err) if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES => {
+                    let delay = chunk_backoff(attempt);
+                    warn!(
+                        url = %RedactedUrl(url),
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "Live HLS fragment fetch failed transiently; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     async fn fetch_hls_key(

@@ -88,6 +88,12 @@ pub struct DownloadOptions {
     pub subtitle_sleep_ms: u64,
     /// Optional global download bandwidth cap in bytes per second.
     pub rate_limit_bps: Option<u64>,
+    /// Polling interval override for live HLS playlists in milliseconds
+    /// (`None` derives it from `#EXT-X-TARGETDURATION`, clamped to 1–15 s).
+    pub live_poll_interval_ms: Option<u64>,
+    /// Optional maximum live recording duration in seconds (`None` records until
+    /// `#EXT-X-ENDLIST` or Ctrl-C).
+    pub live_max_duration_secs: Option<u64>,
 }
 
 impl Default for DownloadOptions {
@@ -99,6 +105,8 @@ impl Default for DownloadOptions {
             resume: true,
             subtitle_sleep_ms: DEFAULT_SUBTITLE_SLEEP_MS,
             rate_limit_bps: None,
+            live_poll_interval_ms: None,
+            live_max_duration_secs: None,
         }
     }
 }
