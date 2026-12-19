@@ -421,19 +421,19 @@ mod tests {
         let dir = temp_cache_dir("ttl");
         let cache = DiskCache::new(&dir)?;
         cache
-            .set_with_ttl("short-lived", b"ephemeral", Duration::from_millis(60))
+            .set_with_ttl("short-lived", b"ephemeral", Duration::from_millis(500))
             .await?;
         cache
             .set_with_ttl("long-lived", b"persistent", Duration::from_secs(60))
             .await?;
         assert_eq!(cache.get("short-lived").await?, Some(b"ephemeral".to_vec()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(cache.get("short-lived").await?, None);
         assert_eq!(cache.get("long-lived").await?, Some(b"persistent".to_vec()));
         cache
-            .set_with_ttl("to-purge", b"bye", Duration::from_millis(20))
+            .set_with_ttl("to-purge", b"bye", Duration::from_millis(100))
             .await?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         let removed = cache.purge_expired().await?;
         assert_eq!(removed, 1);
         let _ = std::fs::remove_dir_all(&dir);
