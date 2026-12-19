@@ -30,6 +30,18 @@ pub struct Cli {
     )]
     pub cookies_from_browser: Option<String>,
 
+    /// HTTP/HTTPS proxy URL for all network requests (e.g. "http://127.0.0.1:8080").
+    #[arg(long, global = true, value_name = "URL")]
+    pub proxy: Option<String>,
+
+    /// Socket read/connect timeout in seconds (default: 30 read / 10 connect).
+    #[arg(long, global = true, value_name = "SECS")]
+    pub socket_timeout: Option<u64>,
+
+    /// Number of retries for transient HTTP/network failures (default: 3).
+    #[arg(long, global = true, value_name = "N")]
+    pub retries: Option<u32>,
+
     /// Directory for disk TTL cache (defaults to OS/Termux-safe user cache directory).
     #[arg(long, global = true, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
@@ -228,6 +240,12 @@ pub enum Commands {
         /// Truncate output filename base to N characters (preserving the extension).
         #[arg(long, value_name = "N")]
         trim_filenames: Option<usize>,
+        /// Download the best available thumbnail alongside the media.
+        #[arg(long)]
+        write_thumbnail: bool,
+        /// Write the video description to a "<output>.description" sidecar file.
+        #[arg(long)]
+        write_description: bool,
     },
     /// Check GitHub Releases for newer MediaHub versions and/or sync the remote YouTube client matrix.
     #[command(

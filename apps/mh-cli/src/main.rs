@@ -227,10 +227,20 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     let cache_dir = cli.cache_dir.unwrap_or_else(resolve_default_cache_dir);
     let cache = Arc::new(DiskCache::new(cache_dir.clone())?);
-    let net_client = NetClient::new(NetConfig {
+    let mut net_config = NetConfig {
         cookies,
+        proxy: cli.proxy.clone(),
         ..NetConfig::default()
-    })?;
+    };
+    if let Some(secs) = cli.socket_timeout {
+        let dur = std::time::Duration::from_secs(secs.max(1));
+        net_config.read_timeout = dur;
+        net_config.connect_timeout = dur.min(net_config.connect_timeout);
+    }
+    if let Some(retries) = cli.retries {
+        net_config.max_retries = retries;
+    }
+    let net_client = NetClient::new(net_config)?;
     let host = Arc::new(NetHost::new(net_client.clone(), Some(cache)));
 
     if let Commands::Update {
@@ -432,6 +442,8 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             restrict_filenames,
             windows_filenames,
             trim_filenames,
+            write_thumbnail,
+            write_description,
         } => {
             // Support both `mh download -a urls.txt 720p` and `mh download <url> 720p`.
             let (effective_url, effective_preset_str) =
@@ -516,6 +528,8 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 print_template: print,
                 simulate,
                 write_info_json,
+                write_thumbnail,
+                write_description,
                 write_subs,
                 write_auto_subs,
                 sub_langs: parsed_sub_langs,
@@ -604,6 +618,16 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(info) = &outcome.info_json {
                         if !cli.json {
                             println!("Saved metadata: {}", info.display());
+                        }
+                    }
+                    if let Some(thumb) = &outcome.thumbnail {
+                        if !cli.json {
+                            println!("Saved thumbnail: {}", thumb.display());
+                        }
+                    }
+                    if let Some(desc) = &outcome.description {
+                        if !cli.json {
+                            println!("Saved description: {}", desc.display());
                         }
                     }
                 }

@@ -29,6 +29,48 @@ use super::{emit_phase, emit_progress, Downloader, MAX_CHUNK_RETRIES};
 /// Upper bound for buffering an encrypted fragment in memory before AES-128 decryption.
 const MAX_ENCRYPTED_FRAGMENT_BYTES: usize = 128 * 1024 * 1024;
 
+/// Persisted metadata for resumable HLS fragment staging.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+struct HlsFragMeta {
+    fingerprint: String,
+    total: usize,
+    completed: Vec<usize>,
+}
+
+fn hls_staging_dir(part_path: &Path) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(".hls_frags");
+    PathBuf::from(os)
+}
+
+/// Deterministic fingerprint of a playlist's fragment URLs (path only, ignoring signed queries).
+fn hls_playlist_fingerprint(urls: &[String]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for raw in urls {
+        let key = url::Url::parse(raw)
+            .ok()
+            .map(|parsed| parsed.path().to_string())
+            .unwrap_or_else(|| raw.clone());
+        for b in key.bytes().chain(std::iter::once(b'|')) {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}:{}", urls.len())
+}
+
+async fn save_hls_frag_meta(meta_path: &Path, meta: &HlsFragMeta) -> PluginResult<()> {
+    let bytes = serde_json::to_vec(meta).map_err(|err| {
+        PluginError::Other(format!("failed to serialize HLS fragment meta: {err}"))
+    })?;
+    let mut os = meta_path.as_os_str().to_os_string();
+    os.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(os);
+    fs::write(&tmp, &bytes).await?;
+    fs::rename(&tmp, meta_path).await?;
+    Ok(())
+}
+
 #[path = "hls_crypto.rs"]
 mod hls_crypto;
 #[cfg(test)]
@@ -343,6 +385,11 @@ impl Downloader {
 
         let container_check = if is_fmp4 { "mp4" } else { "hls" };
         let has_any_decrypt = decrypt_plan.iter().any(Option::is_some);
+        let resume_fingerprint = if self.options.resume {
+            Some(hls_playlist_fingerprint(&fragment_urls))
+        } else {
+            None
+        };
         self.download_fragments_with_options(
             &fragment_urls,
             extra_headers,
@@ -353,6 +400,7 @@ impl Downloader {
             } else {
                 None
             },
+            resume_fingerprint.as_deref(),
             dest_path,
             label,
             progress_tx,
@@ -377,6 +425,7 @@ impl Downloader {
             false,
             None,
             None,
+            None,
             dest_path,
             label,
             progress_tx,
@@ -392,6 +441,7 @@ impl Downloader {
         send_cookies: bool,
         container_override: Option<&str>,
         decrypt_plan: Option<&[Option<hls_crypto::FragmentCrypto>]>,
+        resume_fingerprint: Option<&str>,
         dest_path: &Path,
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
@@ -407,12 +457,21 @@ impl Downloader {
         let part_path = make_part_path(dest_path);
         let meta_path = make_meta_path(&part_path);
         let pid = std::process::id();
-        let frag_paths: Vec<PathBuf> = (0..fragment_urls.len())
-            .map(|idx| PathBuf::from(format!("{}.frag.{pid}.{idx}", part_path.display())))
-            .collect();
+        let staging_dir = resume_fingerprint.map(|_| hls_staging_dir(&part_path));
+        let frag_paths: Vec<PathBuf> = match &staging_dir {
+            Some(dir) => (0..fragment_urls.len())
+                .map(|idx| dir.join(format!("frag_{idx}.bin")))
+                .collect(),
+            None => (0..fragment_urls.len())
+                .map(|idx| PathBuf::from(format!("{}.frag.{pid}.{idx}", part_path.display())))
+                .collect(),
+        };
 
-        // RAII guard ensures `.frag.*` cleanup runs even on future drop/cancellation.
-        let _frag_guard = FragFilesGuard::new(frag_paths.clone());
+        // RAII guard removes `.frag.*` scratch files on failure/cancellation for non-resumable
+        // downloads; resumable staging intentionally survives failures until commit succeeds.
+        let _frag_guard = staging_dir
+            .is_none()
+            .then(|| FragFilesGuard::new(frag_paths.clone()));
 
         self.run_fragments_inner(
             fragment_urls,
@@ -421,6 +480,8 @@ impl Downloader {
             send_cookies,
             container_override,
             decrypt_plan,
+            staging_dir.as_deref(),
+            resume_fingerprint,
             &part_path,
             &meta_path,
             dest_path,
@@ -439,6 +500,8 @@ impl Downloader {
         send_cookies: bool,
         container_override: Option<&str>,
         decrypt_plan: Option<&[Option<hls_crypto::FragmentCrypto>]>,
+        staging_dir: Option<&Path>,
+        resume_fingerprint: Option<&str>,
         part_path: &Path,
         meta_path: &Path,
         dest_path: &Path,
@@ -454,7 +517,64 @@ impl Downloader {
         let request_headers = Self::build_headers(extra_headers)?;
         let net = self.net.clone();
 
+        // Resume state: load or initialize staging metadata, verify previously completed
+        // fragment files still exist and are non-empty, and pre-count their bytes.
+        let mut resumed: Vec<bool> = vec![false; fragment_urls.len()];
+        let mut resume_meta: Option<(PathBuf, Arc<tokio::sync::Mutex<HlsFragMeta>>)> = None;
+        if let (Some(dir), Some(fingerprint)) = (staging_dir, resume_fingerprint) {
+            fs::create_dir_all(dir).await?;
+            let frag_meta_path = dir.join("meta.json");
+            let existing = fs::read_to_string(&frag_meta_path)
+                .await
+                .ok()
+                .and_then(|raw| serde_json::from_str::<HlsFragMeta>(&raw).ok());
+            let mut meta = match existing {
+                Some(meta)
+                    if meta.fingerprint == fingerprint && meta.total == fragment_urls.len() =>
+                {
+                    meta
+                }
+                _ => {
+                    let _ = fs::remove_dir_all(dir).await;
+                    fs::create_dir_all(dir).await?;
+                    HlsFragMeta {
+                        fingerprint: fingerprint.to_string(),
+                        total: fragment_urls.len(),
+                        completed: Vec::new(),
+                    }
+                }
+            };
+            let mut verified = Vec::new();
+            let mut preloaded_bytes = 0u64;
+            for idx in meta.completed {
+                if idx >= frag_paths.len() {
+                    continue;
+                }
+                if let Ok(md) = fs::metadata(&frag_paths[idx]).await {
+                    if md.is_file() && md.len() > 0 {
+                        preloaded_bytes = preloaded_bytes.saturating_add(md.len());
+                        verified.push(idx);
+                    }
+                }
+            }
+            verified.sort_unstable();
+            verified.dedup();
+            meta.completed = verified;
+            for idx in &meta.completed {
+                resumed[*idx] = true;
+            }
+            downloaded_total.store(preloaded_bytes, Ordering::Relaxed);
+            save_hls_frag_meta(&frag_meta_path, &meta).await?;
+            let meta_arc = Arc::new(tokio::sync::Mutex::new(meta));
+            resume_meta = Some((frag_meta_path, meta_arc));
+        }
+        let mut parts: Vec<(usize, PathBuf)> = Vec::with_capacity(fragment_urls.len());
+
         for (idx, url) in fragment_urls.iter().enumerate() {
+            if resumed[idx] {
+                parts.push((idx, frag_paths[idx].clone()));
+                continue;
+            }
             let permit = semaphore
                 .clone()
                 .acquire_owned()
@@ -589,11 +709,19 @@ impl Downloader {
             });
         }
 
-        let mut parts: Vec<(usize, PathBuf)> = Vec::with_capacity(fragment_urls.len());
         while let Some(joined) = join_set.join_next().await {
             let item = joined
                 .map_err(|err| PluginError::Other(format!("fragment task panicked: {err}")))?;
-            parts.push(item?);
+            let (got_idx, got_path) = item?;
+            if let Some((frag_meta_path, meta_arc)) = &resume_meta {
+                let mut meta = meta_arc.lock().await;
+                if !meta.completed.contains(&got_idx) {
+                    meta.completed.push(got_idx);
+                    meta.completed.sort_unstable();
+                    save_hls_frag_meta(frag_meta_path, &meta).await?;
+                }
+            }
+            parts.push((got_idx, got_path));
             emit_progress(
                 &progress_tx,
                 label,
@@ -631,6 +759,9 @@ impl Downloader {
             container,
         )
         .await?;
+        if let Some(dir) = staging_dir {
+            let _ = fs::remove_dir_all(dir).await;
+        }
         Ok(dest_path.to_path_buf())
     }
 }

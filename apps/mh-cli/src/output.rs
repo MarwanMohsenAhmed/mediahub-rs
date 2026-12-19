@@ -325,6 +325,8 @@ pub struct SingleDownloadOutcome {
     pub warnings: Vec<String>,
     pub error: Option<String>,
     pub info_json: Option<PathBuf>,
+    pub thumbnail: Option<PathBuf>,
+    pub description: Option<PathBuf>,
 }
 
 impl SingleDownloadOutcome {
@@ -342,6 +344,8 @@ impl SingleDownloadOutcome {
             "warnings": self.warnings,
             "error": self.error,
             "info_json": self.info_json.as_ref().map(|p| p.display().to_string()),
+            "thumbnail": self.thumbnail.as_ref().map(|p| p.display().to_string()),
+            "description": self.description.as_ref().map(|p| p.display().to_string()),
         })
     }
 }

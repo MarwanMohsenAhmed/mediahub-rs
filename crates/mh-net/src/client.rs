@@ -44,6 +44,8 @@ pub struct NetConfig {
     pub user_agent: String,
     /// Optional Netscape cookie jar.
     pub cookies: CookieJar,
+    /// Optional HTTP/HTTPS proxy URL (e.g. `http://127.0.0.1:8080`).
+    pub proxy: Option<String>,
     /// Maximum response body size in bytes buffered by [`NetClient::execute`].
     pub max_response_bytes: usize,
     /// When `true`, blocks requests directly targeting private/loopback/link-local IPs.
@@ -63,6 +65,7 @@ impl Default for NetConfig {
             base_backoff: Duration::from_millis(400),
             user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
             cookies: CookieJar::empty(),
+            proxy: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             block_private_ips: false,
         }
@@ -273,6 +276,19 @@ impl NetClient {
                         }
                     }
                 }
+            }
+            if let Some(proxy_url) = config
+                .proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                let proxy = reqwest::Proxy::all(proxy_url).map_err(|err| {
+                    PluginError::InvalidUrl(format!(
+                        "invalid proxy URL '{proxy_url}': {err} (HTTP/HTTPS proxies are supported)"
+                    ))
+                })?;
+                builder = builder.proxy(proxy);
             }
             builder
                 .cookie_store(false)

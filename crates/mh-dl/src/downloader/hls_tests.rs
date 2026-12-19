@@ -60,9 +60,18 @@ fn hls_format(url: String, container: &str) -> MediaFormat {
 }
 
 fn spawn_routes(routes: HashMap<String, Vec<u8>>, max_requests: usize) -> SocketAddr {
+    spawn_routes_tracked(routes, max_requests).0
+}
+
+fn spawn_routes_tracked(
+    routes: HashMap<String, Vec<u8>>,
+    max_requests: usize,
+) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HLS server");
     let addr = listener.local_addr().expect("local_addr");
     let routes = Arc::new(routes);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
     std::thread::spawn(move || {
         for _ in 0..max_requests {
             let Ok((mut stream, _)) = listener.accept() else {
@@ -74,6 +83,9 @@ fn spawn_routes(routes: HashMap<String, Vec<u8>>, max_requests: usize) -> Socket
             let first = req.lines().next().unwrap_or("");
             let raw_path = first.split_whitespace().nth(1).unwrap_or("/");
             let path = raw_path.split('?').next().unwrap_or("/").to_string();
+            if let Ok(mut log) = seen_clone.lock() {
+                log.push(path.clone());
+            }
             let (status, body) = match routes.get(&path) {
                 Some(body) => ("200 OK", body.clone()),
                 None => ("404 Not Found", Vec::new()),
@@ -86,7 +98,7 @@ fn spawn_routes(routes: HashMap<String, Vec<u8>>, max_requests: usize) -> Socket
             let _ = stream.write_all(&body);
         }
     });
-    addr
+    (addr, seen)
 }
 
 fn fmp4_init() -> Vec<u8> {
@@ -208,6 +220,118 @@ async fn rejects_sample_aes_with_typed_unavailable() -> Result<(), Box<dyn std::
         }
         other => panic!("expected Unavailable, got {other:?}"),
     }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumes_hls_fragments_across_runs() -> Result<(), Box<dyn std::error::Error>> {
+    let init = fmp4_init();
+    let seg0 = b"SEG0-PLAINTEXT".to_vec();
+    let seg1 = b"SEG1-PLAINTEXT".to_vec();
+    let seg2 = b"SEG2-PLAINTEXT".to_vec();
+    let playlist = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-TARGETDURATION:5\n\
+#EXT-X-MAP:URI=\"/init.mp4\"\n\
+#EXTINF:5.0,\n/seg0.m4s\n\
+#EXTINF:5.0,\n/seg1.m4s\n\
+#EXTINF:5.0,\n/seg2.m4s\n\
+#EXT-X-ENDLIST\n";
+    // First run: last fragment missing (404, non-retryable). Earlier fragments complete
+    // sequentially (concurrency=1) and must be persisted for resume.
+    let mut routes1 = HashMap::new();
+    routes1.insert("/index.m3u8".to_string(), playlist.as_bytes().to_vec());
+    routes1.insert("/init.mp4".to_string(), init.clone());
+    routes1.insert("/seg0.m4s".to_string(), seg0.clone());
+    routes1.insert("/seg1.m4s".to_string(), seg1.clone());
+    let addr1 = spawn_routes(routes1, 8);
+
+    let net = NetClient::new(NetConfig::default())?;
+    let dl = Downloader::new(
+        net,
+        DownloadOptions {
+            concurrency: 1,
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    );
+    let dir = temp_dir("resume");
+    let dest = dir.join("out.mp4");
+    let fmt1 = hls_format(format!("http://{addr1}/index.m3u8"), "mp4");
+    let err = dl.download_format(&fmt1, &dest, "hls", None).await;
+    assert!(err.is_err(), "first run must fail on missing last fragment");
+    assert!(!dest.exists());
+
+    // Second run: all fragments available; completed ones must not be fetched again.
+    let mut routes2 = HashMap::new();
+    routes2.insert("/index.m3u8".to_string(), playlist.as_bytes().to_vec());
+    routes2.insert("/init.mp4".to_string(), init.clone());
+    routes2.insert("/seg0.m4s".to_string(), seg0.clone());
+    routes2.insert("/seg1.m4s".to_string(), seg1.clone());
+    routes2.insert("/seg2.m4s".to_string(), seg2.clone());
+    let (addr2, requests) = spawn_routes_tracked(routes2, 8);
+    let fmt2 = hls_format(format!("http://{addr2}/index.m3u8"), "mp4");
+    let saved = dl.download_format(&fmt2, &dest, "hls", None).await?;
+    let mut expected = init;
+    expected.extend_from_slice(&seg0);
+    expected.extend_from_slice(&seg1);
+    expected.extend_from_slice(&seg2);
+    assert_eq!(fs::read(&saved).await?, expected);
+    let seen = requests.lock().expect("request log").clone();
+    assert!(seen.iter().any(|p| p == "/index.m3u8"));
+    assert!(seen.iter().any(|p| p == "/seg2.m4s"));
+    assert!(
+        !seen
+            .iter()
+            .any(|p| p == "/init.mp4" || p == "/seg0.m4s" || p == "/seg1.m4s"),
+        "completed fragments must be reused, requests: {seen:?}"
+    );
+    let staging = dir.join("out.mp4.part.hls_frags");
+    assert!(
+        !staging.exists(),
+        "staging dir should be removed after success"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fingerprint_mismatch_restarts_hls_fragment_staging(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let init = fmp4_init();
+    let seg0 = b"SEG0-NEW-DATA".to_vec();
+    let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:5\n\
+#EXT-X-MAP:URI=\"/init.mp4\"\n#EXTINF:5.0,\n/seg0.m4s\n#EXT-X-ENDLIST\n";
+    let mut routes = HashMap::new();
+    routes.insert("/index.m3u8".to_string(), playlist.as_bytes().to_vec());
+    routes.insert("/init.mp4".to_string(), init.clone());
+    routes.insert("/seg0.m4s".to_string(), seg0.clone());
+    let (addr, requests) = spawn_routes_tracked(routes, 6);
+
+    let dir = temp_dir("stale-meta");
+    let staging = dir.join("out.mp4.part.hls_frags");
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(
+        staging.join("meta.json"),
+        r#"{"fingerprint":"deadbeef:999","total":1,"completed":[0]}"#,
+    )
+    .expect("stale meta");
+    std::fs::write(staging.join("frag_0.bin"), b"STALE-DATA").expect("stale frag");
+
+    let dl = make_downloader().await?;
+    let dest = dir.join("out.mp4");
+    let fmt = hls_format(format!("http://{addr}/index.m3u8"), "mp4");
+    let saved = dl.download_format(&fmt, &dest, "hls", None).await?;
+    let mut expected = init;
+    expected.extend_from_slice(&seg0);
+    assert_eq!(fs::read(&saved).await?, expected);
+    let seen = requests.lock().expect("request log").clone();
+    assert!(
+        seen.iter().any(|p| p == "/init.mp4") && seen.iter().any(|p| p == "/seg0.m4s"),
+        "stale staging must be discarded and fragments re-fetched: {seen:?}"
+    );
+    assert!(!staging.exists());
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

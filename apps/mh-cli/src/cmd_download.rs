@@ -56,6 +56,10 @@ pub struct DownloadParams {
     pub simulate: bool,
     /// `--write-info-json`: write `<output>.info.json` sidecar.
     pub write_info_json: bool,
+    /// `--write-thumbnail`: download the best thumbnail alongside the media.
+    pub write_thumbnail: bool,
+    /// `--write-description`: write `<output>.description` sidecar.
+    pub write_description: bool,
     pub write_subs: bool,
     pub write_auto_subs: bool,
     pub sub_langs: Vec<String>,
@@ -185,6 +189,8 @@ pub async fn download_single_video(
             warnings: result.warnings,
             error: None,
             info_json: None,
+            thumbnail: None,
+            description: None,
         });
     }
 
@@ -323,6 +329,8 @@ pub async fn download_single_video(
             warnings: result.warnings,
             error: None,
             info_json: None,
+            thumbnail: None,
+            description: None,
         });
     }
 
@@ -464,6 +472,41 @@ pub async fn download_single_video(
     } else {
         None
     };
+    let description = if params.write_description {
+        if let Some(desc) = result.item.description.as_deref() {
+            let path = final_path.with_extension("description");
+            write_text_sidecar(&path, desc.as_bytes()).await?;
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let thumbnail = if params.write_thumbnail {
+        let best_thumb = result
+            .item
+            .thumbnails
+            .iter()
+            .max_by_key(|t| u64::from(t.width.unwrap_or(0)) * u64::from(t.height.unwrap_or(0)));
+        if let Some(thumb) = best_thumb {
+            let ext = thumbnail_ext_from_url(&thumb.url);
+            let dest = final_path.with_extension(format!("thumb.{ext}"));
+            match downloader.download_sidecar(&thumb.url, &dest).await {
+                Ok(()) => Some(dest),
+                Err(err) => {
+                    result
+                        .warnings
+                        .push(format!("thumbnail download failed: {err}"));
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     Ok(SingleDownloadOutcome {
         id: result.item.id,
@@ -478,7 +521,33 @@ pub async fn download_single_video(
         warnings: result.warnings,
         error: None,
         info_json,
+        thumbnail,
+        description,
     })
+}
+
+fn thumbnail_ext_from_url(url: &str) -> &'static str {
+    let lower = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if lower.ends_with(".webp") {
+        "webp"
+    } else if lower.ends_with(".png") {
+        "png"
+    } else {
+        "jpg"
+    }
+}
+
+/// Atomically writes a small text sidecar via a temp file + rename.
+async fn write_text_sidecar(path: &Path, bytes: &[u8]) -> PluginResult<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(os);
+    tokio::fs::write(&tmp, bytes).await?;
+    tokio::fs::rename(&tmp, path).await?;
+    Ok(())
 }
 
 /// Returns `(extension_hint, format_id_label)` for the selected stream plan.
@@ -995,6 +1064,8 @@ mod tests {
             print_template: None,
             simulate: false,
             write_info_json: false,
+            write_thumbnail: false,
+            write_description: false,
             audio_lang: None,
             merge_format: MergeFormat::Auto,
             audio_codec: AudioCodecChoice::Copy,
@@ -1406,7 +1477,16 @@ mod tests {
         items.insert(
             video_url.clone(),
             StubExtract::Ok(Box::new(ExtractResult {
-                item: sample_item("abc12345678", media_url),
+                item: {
+                    let mut item = sample_item("abc12345678", media_url.clone());
+                    item.description = Some("Test description".to_string());
+                    item.thumbnails = vec![mh_types::Thumbnail {
+                        url: media_url,
+                        width: Some(1280),
+                        height: Some(720),
+                    }];
+                    item
+                },
                 warnings: Vec::new(),
             })),
         );
@@ -1441,6 +1521,8 @@ mod tests {
         params.output = outdir.clone();
         params.output_template = Some("sub/%(title)s [%(id)s].%(ext)s".to_string());
         params.write_info_json = true;
+        params.write_description = true;
+        params.write_thumbnail = true;
         let outcome = download_single_video(
             &dispatcher,
             &downloader,
@@ -1466,6 +1548,14 @@ mod tests {
         assert!(info.exists());
         let parsed: serde_json::Value = serde_json::from_slice(&tokio::fs::read(&info).await?)?;
         assert_eq!(parsed["item"]["id"], "abc12345678");
+        let desc = outcome.description.ok_or("missing description sidecar")?;
+        assert_eq!(tokio::fs::read_to_string(&desc).await?, "Test description");
+        let thumb = outcome.thumbnail.ok_or("missing thumbnail sidecar")?;
+        assert!(thumb.exists(), "thumbnail sidecar missing: {thumb:?}");
+        assert_eq!(
+            tokio::fs::metadata(&thumb).await?.len(),
+            payload.len() as u64
+        );
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&dir).await;

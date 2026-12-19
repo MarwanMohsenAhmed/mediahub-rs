@@ -617,6 +617,40 @@ impl Downloader {
         }
     }
 
+    /// Downloads a small auxiliary file (e.g. a thumbnail) through the validated
+    /// `NetClient` streaming policy and writes it atomically to `dest`.
+    pub async fn download_sidecar(&self, url: &str, dest: &Path) -> PluginResult<()> {
+        let headers = HeaderMap::new();
+        let resp = self
+            .net
+            .stream_get(url, &headers, false)?
+            .send()
+            .await
+            .map_err(|err| PluginError::Network {
+                message: format!("sidecar download failed: {err}"),
+                status: err.status().map(|s| s.as_u16()),
+                retryable: true,
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            return Err(PluginError::Network {
+                message: format!("sidecar download returned HTTP {status}"),
+                status: Some(status),
+                retryable: status >= 500 || status == 429,
+            });
+        }
+        let body = mh_net::read_body_bounded(resp, 16 * 1024 * 1024).await?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        let mut os = dest.as_os_str().to_os_string();
+        os.push(format!(".tmp.{}", std::process::id()));
+        let tmp = PathBuf::from(os);
+        fs::write(&tmp, &body).await?;
+        fs::rename(&tmp, dest).await?;
+        Ok(())
+    }
+
     /// Converts caller-supplied extra headers into a `HeaderMap`.
     ///
     /// Cookie policy (jar injection and `Cookie` stripping for cookie-free clients)
