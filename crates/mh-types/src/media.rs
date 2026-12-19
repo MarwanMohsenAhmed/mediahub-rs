@@ -91,6 +91,12 @@ pub struct MediaFormat {
     pub audio_channels: Option<u8>,
     /// Exact byte length if known ahead of time.
     pub content_length: Option<u64>,
+    /// Dynamic range label reported by upstream (e.g. `"HDR10+"`, `"HDR"`), or `None` for SDR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_range: Option<String>,
+    /// Upstream quality label (e.g. `"1080p60"`, `"240p"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_label: Option<String>,
     /// Whether this stream contains a video track.
     pub has_video: bool,
     /// Whether this stream contains an audio track.

@@ -45,6 +45,8 @@ fn make_test_format(url: String, content_length: Option<u64>) -> MediaFormat {
         audio_sample_rate: Some(44_100),
         audio_channels: Some(2),
         content_length,
+        dynamic_range: None,
+        quality_label: None,
         has_video: true,
         has_audio: true,
         is_hls: false,

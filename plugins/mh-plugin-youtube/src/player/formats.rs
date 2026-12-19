@@ -6,7 +6,7 @@ use mh_types::{
     FormatProvenance, HostServices, HttpRequest, MediaFormat, PluginError, PluginResult,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use url::Url;
 
 use crate::clients::InnerTubeClient;
@@ -78,6 +78,7 @@ pub(crate) async fn expand_hls_manifest(
             base_id.clone()
         };
         let audio_codec = infer_hls_audio_codec(&base_id);
+        let container = hls_audio_container(&audio_codec).to_string();
         let note = if track.name.is_empty() {
             "hls_audio".to_string()
         } else {
@@ -86,7 +87,7 @@ pub(crate) async fn expand_hls_manifest(
         out.push(MediaFormat {
             format_id,
             url: track_url.clone(),
-            container: "m4a".to_string(),
+            container,
             mime_type: Some("application/x-mpegURL".to_string()),
             video_codec: None,
             audio_codec: Some(audio_codec),
@@ -97,6 +98,8 @@ pub(crate) async fn expand_hls_manifest(
             audio_sample_rate: Some(44_100),
             audio_channels: track.channels.or(Some(2)),
             content_length: None,
+            dynamic_range: None,
+            quality_label: None,
             has_video: false,
             has_audio: true,
             is_hls: true,
@@ -152,6 +155,8 @@ pub(crate) async fn expand_hls_manifest(
             audio_sample_rate: None,
             audio_channels: None,
             content_length: None,
+            dynamic_range: None,
+            quality_label: None,
             has_video,
             has_audio,
             is_hls: true,
@@ -200,6 +205,16 @@ fn infer_hls_audio_codec(format_id: &str) -> String {
     }
 }
 
+/// Maps an inferred HLS audio codec onto the container that actually carries it.
+fn hls_audio_container(audio_codec: &str) -> &'static str {
+    // Opus is carried in WebM; AAC/MP4 audio (and unknown codecs) keep the MP4 audio container.
+    if audio_codec.to_ascii_lowercase().starts_with("opus") {
+        "webm"
+    } else {
+        "m4a"
+    }
+}
+
 fn split_hls_codecs(codecs: Option<&str>) -> (Option<String>, Option<String>) {
     let Some(raw) = codecs else {
         return (None, None);
@@ -240,6 +255,7 @@ pub(crate) fn parse_formats(
         }
     };
     let has_sabr = walk_str(streaming, &["serverAbrStreamingUrl"]).is_some();
+    let mut seen_keys: HashSet<(String, Option<String>)> = HashSet::new();
     for (array_key, note) in [("formats", "progressive"), ("adaptiveFormats", "adaptive")] {
         if let Some(entries) = walk_array(streaming, &[array_key]) {
             for entry in entries {
@@ -247,7 +263,10 @@ pub(crate) fn parse_formats(
                     if let Some(fmt) =
                         build_format(entry, url, client, extracted_at, video_id, Some(note))
                     {
-                        formats.push(fmt);
+                        let key = (fmt.format_id.clone(), fmt.audio_track_id.clone());
+                        if seen_keys.insert(key) {
+                            formats.push(fmt);
+                        }
                     }
                 } else if walk_str(entry, &["signatureCipher"]).is_some()
                     || walk_str(entry, &["cipher"]).is_some()
@@ -275,6 +294,8 @@ pub(crate) fn parse_formats(
             audio_sample_rate: None,
             audio_channels: None,
             content_length: None,
+            dynamic_range: None,
+            quality_label: None,
             has_video: true,
             has_audio: true,
             is_hls: true,
@@ -354,6 +375,18 @@ fn build_format(
     let audio_sample_rate = walk_u64(entry, &["audioSampleRate"]).map(|v| v as u32);
     let audio_channels = walk_u64(entry, &["audioChannels"]).map(|v| v as u8);
     let content_length = walk_u64(entry, &["contentLength"]);
+    let quality_label = walk_str(entry, &["qualityLabel"])
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let dynamic_range = walk_str(entry, &["hdrType"])
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            quality_label
+                .as_deref()
+                .filter(|q| q.to_ascii_uppercase().contains("HDR"))
+                .map(|_| "HDR".to_string())
+        });
     let has_video = !is_audio_mime && (video_codec.is_some() || height.is_some());
     let has_audio = is_audio_mime
         || audio_codec.is_some()
@@ -382,6 +415,8 @@ fn build_format(
         audio_sample_rate,
         audio_channels,
         content_length,
+        dynamic_range,
+        quality_label,
         has_video,
         has_audio,
         is_hls: false,

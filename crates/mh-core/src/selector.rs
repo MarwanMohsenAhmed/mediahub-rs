@@ -579,6 +579,8 @@ mod tests {
             audio_sample_rate: acodec.map(|_| 48_000),
             audio_channels: acodec.map(|_| 2),
             content_length: Some(1_000_000),
+            dynamic_range: None,
+            quality_label: None,
             has_video: vcodec.is_some(),
             has_audio: acodec.is_some(),
             is_hls: false,

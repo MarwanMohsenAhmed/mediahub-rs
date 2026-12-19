@@ -445,3 +445,164 @@ fn locale_config_sets_arabic_hl_optional_gl_and_accept_language(
     assert!(default_ctx["client"].get("gl").is_none());
     Ok(())
 }
+
+#[test]
+fn parses_format_metadata_fields() -> Result<(), Box<dyn std::error::Error>> {
+    let payload = json!({
+        "playabilityStatus": { "status": "OK" },
+        "streamingData": {
+            "formats": [
+                {
+                    "itag": 18,
+                    "url": "https://example.com/videoplayback?itag=18",
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    "qualityLabel": "360p",
+                    "width": 640,
+                    "height": 360,
+                    "fps": 30,
+                    "bitrate": 500000,
+                    "contentLength": "12345"
+                }
+            ],
+            "adaptiveFormats": [
+                {
+                    "itag": 137,
+                    "url": "https://example.com/videoplayback?itag=137",
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "qualityLabel": "1080p60",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 60,
+                    "hdrType": "HDR10+",
+                    "bitrate": 4000000,
+                    "contentLength": "99999"
+                },
+                {
+                    "itag": 140,
+                    "url": "https://example.com/videoplayback?itag=140",
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "audioSampleRate": "48000",
+                    "audioChannels": 2,
+                    "bitrate": 128000,
+                    "contentLength": "5555"
+                }
+            ]
+        }
+    });
+    let (formats, _, _) = parse_formats(&payload, &VISIONOS, 1_700_000_000, "dQw4w9WgXcQ")?;
+    let video = formats
+        .iter()
+        .find(|f| f.format_id == "137")
+        .ok_or("missing format 137")?;
+    assert_eq!(video.quality_label.as_deref(), Some("1080p60"));
+    assert_eq!(video.dynamic_range.as_deref(), Some("HDR10+"));
+    assert_eq!(video.fps, Some(60.0));
+    assert_eq!(video.width, Some(1920));
+    assert_eq!(video.height, Some(1080));
+    assert_eq!(video.content_length, Some(99_999));
+
+    let progressive = formats
+        .iter()
+        .find(|f| f.format_id == "18")
+        .ok_or("missing format 18")?;
+    assert_eq!(progressive.quality_label.as_deref(), Some("360p"));
+    assert_eq!(progressive.dynamic_range, None);
+    assert_eq!(progressive.content_length, Some(12_345));
+
+    let audio = formats
+        .iter()
+        .find(|f| f.format_id == "140")
+        .ok_or("missing format 140")?;
+    assert_eq!(audio.audio_sample_rate, Some(48_000));
+    assert_eq!(audio.audio_channels, Some(2));
+    Ok(())
+}
+
+#[test]
+fn deduplicates_formats_across_progressive_and_adaptive() -> Result<(), Box<dyn std::error::Error>>
+{
+    let payload = json!({
+        "playabilityStatus": { "status": "OK" },
+        "streamingData": {
+            "formats": [
+                { "itag": 18, "url": "https://example.com/prog18", "mimeType": "video/mp4" }
+            ],
+            "adaptiveFormats": [
+                { "itag": 18, "url": "https://example.com/adapt18", "mimeType": "video/mp4" },
+                { "itag": 137, "url": "https://example.com/137", "mimeType": "video/mp4" },
+                { "itag": 137, "signatureCipher": "s=abc&url=https%3A%2F%2Fexample.com%2Fcipher137" }
+            ]
+        }
+    });
+    let (formats, _, _) = parse_formats(&payload, &VISIONOS, 1_700_000_000, "dQw4w9WgXcQ")?;
+    assert_eq!(
+        formats.iter().filter(|f| f.format_id == "18").count(),
+        1,
+        "duplicate itag 18 must be emitted once"
+    );
+    assert_eq!(
+        formats.iter().filter(|f| f.format_id == "137").count(),
+        1,
+        "direct and cipher entries for itag 137 must yield one format"
+    );
+    assert_eq!(formats.len(), 2);
+    Ok(())
+}
+
+struct PlaylistHost {
+    url: String,
+    body: String,
+}
+
+#[async_trait::async_trait]
+impl mh_types::HostServices for PlaylistHost {
+    async fn http(
+        &self,
+        _req: mh_types::HttpRequest,
+    ) -> mh_types::PluginResult<mh_types::HttpResponse> {
+        Ok(mh_types::HttpResponse {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            multi_headers: std::collections::BTreeMap::new(),
+            body: self.body.clone().into_bytes(),
+            final_url: self.url.clone(),
+        })
+    }
+
+    async fn cache_get(&self, _key: &str) -> mh_types::PluginResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    async fn cache_set(&self, _key: &str, _value: &[u8], _ttl: u64) -> mh_types::PluginResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn hls_audio_container_matches_codec() -> Result<(), Box<dyn std::error::Error>> {
+    let master = "#EXTM3U\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"251\",NAME=\"Opus\",LANGUAGE=\"en\",DEFAULT=YES,CHANNELS=\"2\",URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/251/index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"140\",NAME=\"AAC\",LANGUAGE=\"en\",CHANNELS=\"2\",URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/140/index.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f\",AUDIO=\"251\"\n\
+/api/manifest/hls_playlist/itag/136/index.m3u8\n";
+    let url = "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8";
+    let host = PlaylistHost {
+        url: url.to_string(),
+        body: master.to_string(),
+    };
+    let formats =
+        super::formats::expand_hls_manifest(url, &VISIONOS, 1_700_000_000, &host, "dQw4w9WgXcQ")
+            .await?;
+    let opus = formats
+        .iter()
+        .find(|f| f.format_id == "251")
+        .ok_or("missing hls audio format 251")?;
+    assert_eq!(opus.container, "webm");
+    assert_eq!(opus.audio_codec.as_deref(), Some("opus"));
+    let aac = formats
+        .iter()
+        .find(|f| f.format_id == "140")
+        .ok_or("missing hls audio format 140")?;
+    assert_eq!(aac.container, "m4a");
+    Ok(())
+}
