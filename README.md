@@ -16,7 +16,7 @@
     <img src="https://img.shields.io/github/actions/workflow/status/MarwanMohsenAhmed/mediahub-rs/ci.yml?style=for-the-badge&amp;logo=githubactions&amp;logoColor=white&amp;label=CI%20Win%20%2B%20Linux" alt="CI Status" />
   </a>
   <img src="https://img.shields.io/badge/Release-v0.2.0--beta.2-f59e0b?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="v0.2.0-beta.2" />
-  <img src="https://img.shields.io/badge/Alpha.3%20Gauntlet-82%2F100%20vs%20yt--dlp%2078-22c55e?style=for-the-badge&amp;logo=speedtest&amp;logoColor=white" alt="Alpha.3 Beta-Gauntlet Score" />
+  <img src="https://img.shields.io/badge/Beta%20Gauntlet-98%2F100%20zero%20hard%20fails-22c55e?style=for-the-badge&amp;logo=speedtest&amp;logoColor=white" alt="Beta Final Gauntlet Score" />
   <img src="https://img.shields.io/badge/Cold%20Start-3.5ms%20p50-22c55e?style=for-the-badge&amp;logo=lightning&amp;logoColor=white" alt="Cold Start 3.5ms p50" />
   <img src="https://img.shields.io/badge/Binary-5.2%20MiB%20Single%20File-0ea5e9?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="5.2 MiB Binary" />
 </p>
@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Async-Tokio-000000?style=for-the-badge&amp;logo=tokio&amp;logoColor=white" alt="Tokio" />
   <img src="https://img.shields.io/badge/TLS-Rustls%20(No%20OpenSSL)-22c55e?style=for-the-badge&amp;logo=letsencrypt&amp;logoColor=white" alt="Rustls" />
-  <img src="https://img.shields.io/badge/Tests-116%2F116%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="116/116 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-127%2F127%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="127/127 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="MIT License" />
 </p>
 
@@ -50,17 +50,19 @@
 
 <div align="center">
 
-| Cold Start (`p50`) | Info Latency (`p50`) | Release Binary | Alpha.3 Gauntlet Score | Test Suite |
+| Cold Start (`p50`, Linux) | Info Latency (`p50`) | Release Binary | Beta Gauntlet Score | Test Suite |
 | :---: | :---: | :---: | :---: | :---: |
-| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`82 / 100`** | **`116 / 116`** |
-| `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` | vs `yt-dlp` no-JS 78 | passing · zero hard fails |
+| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`98 / 100`** | **`127 / 127`** |
+| `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` | zero hard fails | passing · zero hard fails |
+
+Cold start, binary size, and info latency numbers were measured on Linux x86_64. Windows release builds are larger (~6.9 MiB) and process startup is slower (~30 ms) because of PE loading and Defender scanning.
 
 </div>
 
 > [!IMPORTANT]
 > **Latest release: Public Beta (`v0.2.0-beta.2`).** Core YouTube extraction, search, manual + auto-translated subtitles (~155 languages), `/next` + description chapters, multi-audio/DRC selection, playlist batch downloads with archive skip, subtitle/chapter embedding, `--audio-lang`, a pluggable PO-token provider, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below.
 >
-> **Alpha.4 is a candidate on `main`, not a release yet.** It adds dash-leading video-ID handling, explicit ASR subtitle warnings instead of silent drops, a lazy progressive-format probe, per-second download progress logging with ETA, and adaptive range-download concurrency that backs off under googlevideo throttling. P0 downloader hardening on the same candidate adds `--merge-format <auto|mp4|mkv|webm>` (real MP4 with AAC verified live), `--audio-codec <copy|opus|aac|mp3|flac>`, exact `--download-sections` clip cuts, `--hl ar --gl EG` Arabic/Egypt locale, URL refresh on 403/410 mid-download with resume from byte offset, dynamic throttling-aware chunk planning (1MB→32MB), and subtitle hardening (JSON3 timedtext, `--all-subs`, `ar-orig` naming, empty-output rejection). No `v0.1.0-alpha.4` release will be cut until the ASR/info-latency gates re-verify on a non-rate-limited network (see [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md) · [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md)).
+> **Alpha.4 hardening (shipped in Beta).** Dash-leading video-ID handling, explicit ASR subtitle warnings instead of silent drops, a lazy progressive-format probe, per-second download progress logging with ETA, adaptive range-download concurrency that backs off under googlevideo throttling, and P0 downloader hardening: `--merge-format <auto|mp4|mkv|webm>` (real MP4 with AAC verified live), `--audio-codec <copy|opus|aac|mp3|flac>`, exact `--download-sections` clip cuts, `--hl ar --gl EG` Arabic/Egypt locale, URL refresh on 403/410 mid-download with byte-offset resume, dynamic throttling-aware chunk planning (1MB→32MB), and subtitle hardening (JSON3 timedtext, `--all-subs`, `ar-orig` naming, empty-output rejection). See [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md) · [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md).
 >
 > **Beta (`v0.2.0-beta.2`)** builds on `v0.2.0-beta.1` (`--batch-file` downloads, `mh update` self-update with SHA256SUMS + `.old` rollback and rate-limit/cache degradation, human-friendly errors, `--weak-pc` low-memory mode, and a hot-updatable YouTube client matrix) as the Neon audit hardening release. **Beta Final Gauntlet: 98/100** (gate ≥88, zero hard fails; daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10) — see [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md). Not covered yet: real Termux device, live-stream recording, members/age-gated cookies, live PO-token provider, ASR 4-language download.
 
@@ -73,7 +75,7 @@
     <td width="50%" valign="top">
       <h3>⚡ Native Rust CLI (<code>mh</code>)</h3>
       <ul>
-        <li><code>3.5 ms</code> p50 cold start (<code>2 ms</code> min) and a <code>5.19 MiB</code> single release binary.</li>
+        <li><code>3.5 ms</code> p50 cold start (<code>2 ms</code> min) and a <code>5.19 MiB</code> single release binary (Linux x86_64).</li>
         <li>Zero Python runtime and zero OpenSSL dependency (<code>rustls</code>, with <code>SSL_CERT_FILE</code> support).</li>
         <li>Clean <code>--json</code> output on <code>stdout</code> for <code>info</code>, <code>formats</code>, <code>search</code>, <code>browse</code>, and <code>download</code> with all logs and progress routed strictly to <code>stderr</code>.</li>
         <li>Accepts full URLs, schemeless URLs (<code>youtube.com/watch?v=...</code>), and bare 11-character YouTube video IDs—including IDs that start with a dash (Alpha.4 candidate).</li>
@@ -340,7 +342,7 @@ Alpha.2 improved this rubric to **89** and Alpha.3 scored **88** (search overlap
     <td width="50%" valign="top">
       <h4>✅ Verified Highlights (Alpha.1–Alpha.3)</h4>
       <ul>
-        <li><strong>Speed &amp; footprint:</strong> Cold start <strong><code>3.5 ms</code> p50</strong> (<code>2 ms</code> min) vs <code>954 ms</code>; info latency <strong><code>1.58 s</code> p50</strong> (alpha) / <strong><code>1.83 s</code> p50</strong> (old protocol) vs <code>yt-dlp</code> <code>4.86 s</code>; offline fast-fail <strong><code>0.21 s</code></strong>; release binary <strong><code>5.19 MiB</code></strong>.</li>
+        <li><strong>Speed &amp; footprint:</strong> Cold start <strong><code>3.5 ms</code> p50</strong> (<code>2 ms</code> min) vs <code>954 ms</code>; info latency <strong><code>1.58 s</code> p50</strong> (alpha) / <strong><code>1.83 s</code> p50</strong> (old protocol) vs <code>yt-dlp</code> <code>4.86 s</code>; offline fast-fail <strong><code>0.21 s</code></strong>; release binary <strong><code>5.19 MiB</code></strong> (Linux x86_64; see platform note above).</li>
         <li><strong>Downloads:</strong> 360p + subtitles valid <code>11.8 MB</code> MKV + <code>en.vtt</code>; byte-gated resume kill → exact <code>84,319,649 B</code> valid 1080p (<code>h264+opus</code>).</li>
       </ul>
     </td>
