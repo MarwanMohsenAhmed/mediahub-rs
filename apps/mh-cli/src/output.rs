@@ -324,6 +324,7 @@ pub struct SingleDownloadOutcome {
     pub embedded_chapters: usize,
     pub warnings: Vec<String>,
     pub error: Option<String>,
+    pub info_json: Option<PathBuf>,
 }
 
 impl SingleDownloadOutcome {
@@ -340,6 +341,7 @@ impl SingleDownloadOutcome {
             "embedded_chapters": self.embedded_chapters,
             "warnings": self.warnings,
             "error": self.error,
+            "info_json": self.info_json.as_ref().map(|p| p.display().to_string()),
         })
     }
 }

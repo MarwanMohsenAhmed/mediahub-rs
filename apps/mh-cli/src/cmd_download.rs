@@ -27,6 +27,9 @@ use crate::playlist::{
     append_download_archive, archive_entry_key, compute_max_browse_items,
     is_playlist_or_channel_url, load_batch_file, load_download_archive, parse_playlist_items,
 };
+use crate::template::{
+    render_template, resolve_output_template, sanitize_base_name, SanitizeOptions, TemplateContext,
+};
 
 pub struct DownloadParams {
     pub preset: FormatPreset,
@@ -43,6 +46,16 @@ pub struct DownloadParams {
     pub locale: LocaleConfig,
     pub client_matrix: Arc<ClientMatrix>,
     pub output: PathBuf,
+    /// Optional yt-dlp-style output filename template (when `--output` contains `%(`).
+    pub output_template: Option<String>,
+    /// Filename sanitization options (`--restrict-filenames`, `--windows-filenames`, `--trim-filenames`).
+    pub sanitize: SanitizeOptions,
+    /// Optional `--print` template rendered after extraction/selection.
+    pub print_template: Option<String>,
+    /// `--simulate` / `--skip-download`: extract and select formats without downloading.
+    pub simulate: bool,
+    /// `--write-info-json`: write `<output>.info.json` sidecar.
+    pub write_info_json: bool,
     pub write_subs: bool,
     pub write_auto_subs: bool,
     pub sub_langs: Vec<String>,
@@ -171,6 +184,7 @@ pub async fn download_single_video(
             embedded_chapters: 0,
             warnings: result.warnings,
             error: None,
+            info_json: None,
         });
     }
 
@@ -253,7 +267,64 @@ pub async fn download_single_video(
         println!("{selected_summary}");
     }
 
-    let base_name = format!("{} [{}]", result.item.title, result.item.id);
+    let (ext_hint, format_id_hint) = selected_format_hint(&selected, params.merge_format);
+    let mut template_ctx = TemplateContext::from_result(&result);
+    template_ctx.ext = ext_hint.clone();
+    template_ctx.format_id = format_id_hint;
+    match &selected {
+        SelectedStream::Progressive(fmt) | SelectedStream::AudioOnly(fmt) => {
+            template_ctx.width = fmt.width;
+            template_ctx.height = fmt.height;
+            template_ctx.fps = fmt.fps;
+        }
+        SelectedStream::VideoAndAudio { video, .. } => {
+            template_ctx.width = video.width;
+            template_ctx.height = video.height;
+            template_ctx.fps = video.fps;
+        }
+    }
+
+    let (effective_output_dir, base_name) = if let Some(template) =
+        params.output_template.as_deref()
+    {
+        let (parent, stem) =
+            resolve_output_template(template, &template_ctx, &params.sanitize, &ext_hint).map_err(
+                |reason| PluginError::Other(format!("invalid output template: {reason}")),
+            )?;
+        (params.output.join(parent), stem)
+    } else {
+        let raw = format!("{} [{}]", result.item.title, result.item.id);
+        (
+            params.output.clone(),
+            sanitize_base_name(&raw, &params.sanitize),
+        )
+    };
+
+    if let Some(print_tpl) = params.print_template.as_deref() {
+        let rendered = render_template(print_tpl, &template_ctx);
+        if params.json_mode {
+            eprintln!("{rendered}");
+        } else {
+            println!("{rendered}");
+        }
+    }
+
+    if params.simulate {
+        return Ok(SingleDownloadOutcome {
+            id: result.item.id,
+            title: result.item.title,
+            status: "simulated",
+            path: None,
+            bytes: 0,
+            format_ids: selected_ids,
+            subtitles: Vec::new(),
+            embedded_subs: 0,
+            embedded_chapters: 0,
+            warnings: result.warnings,
+            error: None,
+            info_json: None,
+        });
+    }
 
     // Download subtitles first if requested (or when `--embed-subs` is active) so they can
     // be embedded in a single atomic ffmpeg mux pass.
@@ -270,7 +341,7 @@ pub async fn download_single_video(
         let mut sub_res = downloader
             .download_subtitles_with_warnings(
                 &result.item.subtitles,
-                &params.output,
+                &effective_output_dir,
                 &base_name,
                 effective_write_subs,
                 params.write_auto_subs,
@@ -362,7 +433,7 @@ pub async fn download_single_video(
     let final_path = downloader
         .download_selected_with_refresher(
             &selected,
-            &params.output,
+            &effective_output_dir,
             &base_name,
             &extras,
             result.item.duration_secs,
@@ -388,6 +459,12 @@ pub async fn download_single_video(
         .map(|m| m.len())
         .unwrap_or(0);
 
+    let info_json = if params.write_info_json {
+        Some(write_info_json_sidecar(&final_path, &result).await?)
+    } else {
+        None
+    };
+
     Ok(SingleDownloadOutcome {
         id: result.item.id,
         title: result.item.title,
@@ -400,7 +477,38 @@ pub async fn download_single_video(
         embedded_chapters,
         warnings: result.warnings,
         error: None,
+        info_json,
     })
+}
+
+/// Returns `(extension_hint, format_id_label)` for the selected stream plan.
+fn selected_format_hint(selected: &SelectedStream, merge_format: MergeFormat) -> (String, String) {
+    match selected {
+        SelectedStream::Progressive(fmt) | SelectedStream::AudioOnly(fmt) => {
+            (fmt.container.clone(), fmt.format_id.clone())
+        }
+        SelectedStream::VideoAndAudio { video, audio } => {
+            let ext = merge_format.extension().unwrap_or("mkv").to_string();
+            (ext, format!("{}+{}", video.format_id, audio.format_id))
+        }
+    }
+}
+
+/// Writes pretty-printed extraction metadata next to the downloaded media file.
+async fn write_info_json_sidecar(
+    media_path: &Path,
+    result: &mh_types::ExtractResult,
+) -> PluginResult<PathBuf> {
+    let sidecar = media_path.with_extension("info.json");
+    let json = serde_json::to_vec_pretty(result)
+        .map_err(|err| PluginError::Other(format!("failed to serialize info JSON: {err}")))?;
+    if let Some(parent) = sidecar.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let tmp = sidecar.with_extension(format!("info.json.tmp.{}", std::process::id()));
+    tokio::fs::write(&tmp, &json).await?;
+    tokio::fs::rename(&tmp, &sidecar).await?;
+    Ok(sidecar)
 }
 
 fn should_probe_secondary_formats(
@@ -882,6 +990,11 @@ mod tests {
             preset: FormatPreset::Progressive,
             format_selector: None,
             format_sort: None,
+            output_template: None,
+            sanitize: SanitizeOptions::default(),
+            print_template: None,
+            simulate: false,
+            write_info_json: false,
             audio_lang: None,
             merge_format: MergeFormat::Auto,
             audio_codec: AudioCodecChoice::Copy,
@@ -1276,6 +1389,83 @@ mod tests {
         assert_eq!(ok.bytes, payload.len() as u64);
         assert_eq!(ok.format_ids, vec!["18"]);
         assert!(ok.path.as_ref().is_some_and(|p| p.exists()));
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn simulate_template_and_info_json_workflow() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("sim-tpl");
+        tokio::fs::create_dir_all(&dir).await?;
+        let payload = fake_mp4_bytes();
+        let (media_url, server) = spawn_media_server(payload.clone()).await?;
+        let video_url = "https://stub.test/watch?v=abc12345678".to_string();
+        let mut items = HashMap::new();
+        items.insert(
+            video_url.clone(),
+            StubExtract::Ok(Box::new(ExtractResult {
+                item: sample_item("abc12345678", media_url),
+                warnings: Vec::new(),
+            })),
+        );
+        let plugin = Arc::new(StubPlugin::new(items, HashMap::new()));
+        let (dispatcher, downloader, host, po_provider) = make_harness(plugin)?;
+
+        // --simulate / --print: no files written.
+        let mut sim = test_params(dir.clone());
+        sim.simulate = true;
+        sim.print_template = Some("%(id)s".to_string());
+        let outcome = download_single_video(
+            &dispatcher,
+            &downloader,
+            &host,
+            &po_provider,
+            &video_url,
+            &sim,
+            &HashSet::new(),
+        )
+        .await?;
+        assert_eq!(outcome.status, "simulated");
+        assert!(outcome.path.is_none());
+        assert!(tokio::fs::read_dir(&dir)
+            .await?
+            .next_entry()
+            .await?
+            .is_none());
+
+        // -o template + --write-info-json.
+        let mut params = test_params(dir.clone());
+        let outdir = dir.join("outdir");
+        params.output = outdir.clone();
+        params.output_template = Some("sub/%(title)s [%(id)s].%(ext)s".to_string());
+        params.write_info_json = true;
+        let outcome = download_single_video(
+            &dispatcher,
+            &downloader,
+            &host,
+            &po_provider,
+            &video_url,
+            &params,
+            &HashSet::new(),
+        )
+        .await?;
+        assert_eq!(outcome.status, "succeeded");
+        let path = outcome.path.ok_or("missing path")?;
+        assert!(path.exists(), "path missing: {path:?}");
+        assert!(
+            path.starts_with(outdir.join("sub")),
+            "unexpected path: {path:?}"
+        );
+        assert_eq!(
+            path.file_stem().and_then(|s| s.to_str()),
+            Some("Video abc12345678 [abc12345678]")
+        );
+        let info = outcome.info_json.ok_or("missing info_json path")?;
+        assert!(info.exists());
+        let parsed: serde_json::Value = serde_json::from_slice(&tokio::fs::read(&info).await?)?;
+        assert_eq!(parsed["item"]["id"], "abc12345678");
 
         server.abort();
         let _ = tokio::fs::remove_dir_all(&dir).await;

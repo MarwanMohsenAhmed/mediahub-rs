@@ -210,6 +210,24 @@ pub enum Commands {
         /// Record and skip already-downloaded video IDs in this archive file.
         #[arg(long, value_name = "FILE")]
         download_archive: Option<PathBuf>,
+        /// Print a rendered template (yt-dlp syntax, e.g. "%(title)s %(id)s") after extraction.
+        #[arg(long, value_name = "TEMPLATE")]
+        print: Option<String>,
+        /// Extract and select formats without downloading (alias: --skip-download).
+        #[arg(long, alias = "skip-download")]
+        simulate: bool,
+        /// Write extracted metadata JSON to "<output>.info.json" alongside the media.
+        #[arg(long)]
+        write_info_json: bool,
+        /// Restrict output filenames to ASCII [A-Za-z0-9._-] and replace spaces with '_'.
+        #[arg(long)]
+        restrict_filenames: bool,
+        /// Force Windows-safe filenames on every platform.
+        #[arg(long)]
+        windows_filenames: bool,
+        /// Truncate output filename base to N characters (preserving the extension).
+        #[arg(long, value_name = "N")]
+        trim_filenames: Option<usize>,
     },
     /// Check GitHub Releases for newer MediaHub versions and/or sync the remote YouTube client matrix.
     #[command(

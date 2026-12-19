@@ -13,6 +13,7 @@ mod args;
 mod cmd_download;
 mod output;
 mod playlist;
+mod template;
 mod update;
 
 use args::{normalize_cli_args, Cli, Commands, PluginCommands};
@@ -425,6 +426,12 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             limit,
             ignore_errors,
             download_archive,
+            print,
+            simulate,
+            write_info_json,
+            restrict_filenames,
+            windows_filenames,
+            trim_filenames,
         } => {
             // Support both `mh download -a urls.txt 720p` and `mh download <url> 720p`.
             let (effective_url, effective_preset_str) =
@@ -477,6 +484,20 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     subtitle_sleep_ms: sleep_subtitles,
                 },
             );
+            let output_is_template = output.to_string_lossy().contains("%(");
+            let (output_dir, output_template) = if output_is_template {
+                (
+                    PathBuf::from("."),
+                    Some(output.to_string_lossy().into_owned()),
+                )
+            } else {
+                (output, None)
+            };
+            let sanitize = template::SanitizeOptions {
+                restrict_filenames,
+                windows_filenames,
+                trim_filenames,
+            };
             let params = DownloadParams {
                 preset: parsed_preset,
                 format_selector: effective_format_selector,
@@ -489,7 +510,12 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 section: parsed_section,
                 locale,
                 client_matrix,
-                output,
+                output: output_dir,
+                output_template,
+                sanitize,
+                print_template: print,
+                simulate,
+                write_info_json,
                 write_subs,
                 write_auto_subs,
                 sub_langs: parsed_sub_langs,
@@ -560,12 +586,24 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         println!("{}", serde_json::to_string_pretty(&outcome.to_json())?);
                     } else if outcome.status == "skipped" {
                         println!("Skipped (already in archive): {}", outcome.id);
+                    } else if outcome.status == "simulated" {
+                        println!(
+                            "Simulated: {} [{}] ({})",
+                            outcome.title,
+                            outcome.id,
+                            outcome.format_ids.join("+")
+                        );
                     } else {
                         if let Some(p) = &outcome.path {
                             println!("Saved: {}", p.display());
                         }
                         for s in &outcome.subtitles {
                             println!("Saved subtitle: {}", s.display());
+                        }
+                    }
+                    if let Some(info) = &outcome.info_json {
+                        if !cli.json {
+                            println!("Saved metadata: {}", info.display());
                         }
                     }
                 }
