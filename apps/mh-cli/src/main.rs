@@ -444,6 +444,8 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             trim_filenames,
             write_thumbnail,
             write_description,
+            limit_rate,
+            sleep_interval,
         } => {
             // Support both `mh download -a urls.txt 720p` and `mh download <url> 720p`.
             let (effective_url, effective_preset_str) =
@@ -486,6 +488,10 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )
             };
 
+            let rate_limit_bps = match limit_rate.as_deref() {
+                Some(raw) => Some(parse_rate_bps(raw)?),
+                None => None,
+            };
             let downloader = Downloader::new(
                 net_client,
                 DownloadOptions {
@@ -494,6 +500,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     ffmpeg_bin: ffmpeg,
                     resume: !no_resume,
                     subtitle_sleep_ms: sleep_subtitles,
+                    rate_limit_bps,
                 },
             );
             let output_is_template = output.to_string_lossy().contains("%(");
@@ -530,6 +537,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 write_info_json,
                 write_thumbnail,
                 write_description,
+                sleep_interval_secs: sleep_interval,
                 write_subs,
                 write_auto_subs,
                 sub_langs: parsed_sub_langs,
@@ -636,6 +644,41 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Update { .. } | Commands::Plugins { .. } => {}
     }
     Ok(())
+}
+
+/// Parses a bandwidth limit such as `500K`, `2M`, `1.5G`, or a bare bytes-per-second value.
+fn parse_rate_bps(raw: &str) -> Result<u64, PluginError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PluginError::Other(
+            "invalid --limit-rate: empty value".to_string(),
+        ));
+    }
+    let (digits, multiplier) = match trimmed.as_bytes().last().copied() {
+        Some(b'k' | b'K') if trimmed.len() > 1 => (&trimmed[..trimmed.len() - 1], 1024f64),
+        Some(b'm' | b'M') if trimmed.len() > 1 => (&trimmed[..trimmed.len() - 1], 1024f64 * 1024.0),
+        Some(b'g' | b'G') if trimmed.len() > 1 => {
+            (&trimmed[..trimmed.len() - 1], 1024f64 * 1024.0 * 1024.0)
+        }
+        _ => (trimmed, 1f64),
+    };
+    let value: f64 = digits.trim().parse().map_err(|_| {
+        PluginError::Other(format!(
+            "invalid --limit-rate '{raw}' (expected e.g. 500K, 2M, or bytes/sec)"
+        ))
+    })?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(PluginError::Other(format!(
+            "--limit-rate must be a positive rate: '{raw}'"
+        )));
+    }
+    let bps = (value * multiplier).round();
+    if !bps.is_finite() || bps < 1.0 {
+        return Err(PluginError::Other(format!(
+            "--limit-rate is too small: '{raw}'"
+        )));
+    }
+    Ok(bps as u64)
 }
 
 /// Resolves the CLI format selector into `(preset, optional yt-dlp expression, optional sort)`.
@@ -825,6 +868,19 @@ mod tests {
 
         assert!(resolve_format_selection("not_a_preset", false, None).is_err());
         assert!(resolve_format_selection("best[", true, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_rate_limits() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(parse_rate_bps("1024")?, 1024);
+        assert_eq!(parse_rate_bps("500K")?, 500 * 1024);
+        assert_eq!(parse_rate_bps("2M")?, 2 * 1024 * 1024);
+        assert_eq!(parse_rate_bps("1.5M")?, 1024 * 1024 + 512 * 1024);
+        assert!(parse_rate_bps("0").is_err());
+        assert!(parse_rate_bps("-5K").is_err());
+        assert!(parse_rate_bps("").is_err());
+        assert!(parse_rate_bps("abc").is_err());
         Ok(())
     }
 }

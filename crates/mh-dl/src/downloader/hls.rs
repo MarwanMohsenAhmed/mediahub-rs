@@ -24,7 +24,7 @@ use crate::progress::{DownloadPhase, DownloadProgress};
 
 use super::io::{make_meta_path, make_part_path, validate_and_commit_part};
 use super::range::{chunk_backoff, is_retryable_chunk_error};
-use super::{emit_phase, emit_progress, Downloader, MAX_CHUNK_RETRIES};
+use super::{emit_phase, emit_progress, Downloader, RateLimiter, MAX_CHUNK_RETRIES};
 
 /// Upper bound for buffering an encrypted fragment in memory before AES-128 decryption.
 const MAX_ENCRYPTED_FRAGMENT_BYTES: usize = 128 * 1024 * 1024;
@@ -569,6 +569,10 @@ impl Downloader {
             resume_meta = Some((frag_meta_path, meta_arc));
         }
         let mut parts: Vec<(usize, PathBuf)> = Vec::with_capacity(fragment_urls.len());
+        let rate_limiter: Option<Arc<RateLimiter>> = self
+            .options
+            .rate_limit_bps
+            .map(|bps| Arc::new(RateLimiter::new(bps)));
 
         for (idx, url) in fragment_urls.iter().enumerate() {
             if resumed[idx] {
@@ -585,6 +589,7 @@ impl Downloader {
             let url = url.clone();
             let frag_path = frag_paths[idx].clone();
             let counter = Arc::clone(&downloaded_total);
+            let rate_limiter = rate_limiter.clone();
             let decrypt = decrypt_plan
                 .as_ref()
                 .and_then(|plan| plan.get(idx).copied())
@@ -634,6 +639,9 @@ impl Downloader {
                                     });
                                 }
                                 ciphertext.extend_from_slice(&chunk);
+                                if let Some(rate) = &rate_limiter {
+                                    rate.consume(chunk.len() as u64).await;
+                                }
                             }
                             if ciphertext.is_empty() {
                                 return Err(PluginError::CorruptDownload {
@@ -669,6 +677,9 @@ impl Downloader {
                                 }
                                 file.write_all(&chunk).await?;
                                 let n = chunk.len() as u64;
+                                if let Some(rate) = &rate_limiter {
+                                    rate.consume(n).await;
+                                }
                                 written += n;
                                 counter.fetch_add(n, Ordering::Relaxed);
                             }

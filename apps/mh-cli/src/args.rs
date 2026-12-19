@@ -246,6 +246,12 @@ pub enum Commands {
         /// Write the video description to a "<output>.description" sidecar file.
         #[arg(long)]
         write_description: bool,
+        /// Limit download bandwidth in bytes per second (suffixes K/M/G = KiB/MiB/GiB per second, e.g. "500K").
+        #[arg(long, value_name = "RATE")]
+        limit_rate: Option<String>,
+        /// Seconds to sleep before each download (pacing; decimals allowed, e.g. "2.5"; default 0).
+        #[arg(long, default_value_t = 0.0, value_name = "SECS")]
+        sleep_interval: f64,
     },
     /// Check GitHub Releases for newer MediaHub versions and/or sync the remote YouTube client matrix.
     #[command(

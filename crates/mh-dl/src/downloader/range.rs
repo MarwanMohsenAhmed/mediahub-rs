@@ -399,6 +399,10 @@ impl Downloader {
             AdaptiveLimiter::initial_limit_for(total_len, worker_count),
             worker_count,
         ));
+        let rate_limiter: Option<Arc<super::RateLimiter>> = self
+            .options
+            .rate_limit_bps
+            .map(|bps| Arc::new(super::RateLimiter::new(bps)));
         let started_at = Instant::now();
         let mut join_set = JoinSet::new();
 
@@ -413,6 +417,7 @@ impl Downloader {
             let counter = Arc::clone(&downloaded_total);
             let meta_arc = Arc::clone(&meta_state);
             let limiter_arc = Arc::clone(&limiter);
+            let rate_limiter = rate_limiter.clone();
             let gate_arc = Arc::clone(&self.range_gate);
             let tx_clone = progress_tx.clone();
             let label_owned = label.to_string();
@@ -551,6 +556,9 @@ impl Downloader {
                                 write_all_at_async(Arc::clone(&shared_file), write_offset, buf)
                                     .await
                                     .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+                                if let Some(rate) = &rate_limiter {
+                                    rate.consume(n).await;
+                                }
                                 attempt_written += n;
                                 written += n;
                                 let total_so_far = counter.fetch_add(n, Ordering::Relaxed) + n;
@@ -830,6 +838,7 @@ impl Downloader {
             fs::File::create(part_path).await?
         };
         let mut downloaded = if append { existing_len } else { 0 };
+        let rate_limiter = self.options.rate_limit_bps.map(super::RateLimiter::new);
         let started_at = Instant::now();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -847,6 +856,9 @@ impl Downloader {
                     let _ = fs::remove_file(part_path).await;
                 }
                 return Err(classified);
+            }
+            if let Some(rate) = &rate_limiter {
+                rate.consume(chunk.len() as u64).await;
             }
             downloaded += chunk.len() as u64;
             emit_progress(&progress_tx, label, downloaded, expected_total, started_at);

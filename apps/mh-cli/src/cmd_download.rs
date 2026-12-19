@@ -60,6 +60,8 @@ pub struct DownloadParams {
     pub write_thumbnail: bool,
     /// `--write-description`: write `<output>.description` sidecar.
     pub write_description: bool,
+    /// Seconds to sleep before downloading this item (`--sleep-interval`).
+    pub sleep_interval_secs: f64,
     pub write_subs: bool,
     pub write_auto_subs: bool,
     pub sub_langs: Vec<String>,
@@ -332,6 +334,13 @@ pub async fn download_single_video(
             thumbnail: None,
             description: None,
         });
+    }
+
+    if params.sleep_interval_secs > 0.0 {
+        tokio::time::sleep(std::time::Duration::from_secs_f64(
+            params.sleep_interval_secs,
+        ))
+        .await;
     }
 
     // Download subtitles first if requested (or when `--embed-subs` is active) so they can
@@ -1066,6 +1075,7 @@ mod tests {
             write_info_json: false,
             write_thumbnail: false,
             write_description: false,
+            sleep_interval_secs: 0.0,
             audio_lang: None,
             merge_format: MergeFormat::Auto,
             audio_codec: AudioCodecChoice::Copy,

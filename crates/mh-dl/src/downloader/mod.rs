@@ -86,6 +86,8 @@ pub struct DownloadOptions {
     pub resume: bool,
     /// Inter-track pacing delay in milliseconds for subtitle downloads (default: `1200` ms).
     pub subtitle_sleep_ms: u64,
+    /// Optional global download bandwidth cap in bytes per second.
+    pub rate_limit_bps: Option<u64>,
 }
 
 impl Default for DownloadOptions {
@@ -96,6 +98,45 @@ impl Default for DownloadOptions {
             ffmpeg_bin: "ffmpeg".to_string(),
             resume: true,
             subtitle_sleep_ms: DEFAULT_SUBTITLE_SLEEP_MS,
+            rate_limit_bps: None,
+        }
+    }
+}
+
+/// Global byte-rate throttle shared by concurrent download workers.
+#[derive(Debug)]
+pub(crate) struct RateLimiter {
+    rate_bps: u64,
+    start: tokio::time::Instant,
+    transferred: std::sync::Mutex<u64>,
+}
+
+impl RateLimiter {
+    pub(crate) fn new(rate_bps: u64) -> Self {
+        Self {
+            rate_bps: rate_bps.max(1),
+            start: tokio::time::Instant::now(),
+            transferred: std::sync::Mutex::new(0),
+        }
+    }
+
+    /// Accounts `bytes` against the budget and sleeps until the transfer schedule allows them.
+    pub(crate) async fn consume(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let due = {
+            let mut total = match self.transferred.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *total = total.saturating_add(bytes);
+            let secs = *total as f64 / self.rate_bps as f64;
+            self.start + std::time::Duration::from_secs_f64(secs)
+        };
+        let now = tokio::time::Instant::now();
+        if due > now {
+            tokio::time::sleep_until(due).await;
         }
     }
 }

@@ -1,0 +1,66 @@
+name: Canary
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live-youtube-canary:
+    name: Live YouTube extraction/search/download canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Live canary checks (small data footprint)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=./target/release/mh
+          $BIN --version
+          $BIN plugins list
+
+          # Metadata extraction (short public video)
+          $BIN info jNQXAC9IVRw --json > info.json
+          jq -e '.item.id == "jNQXAC9IVRw" and (.item.formats | length) > 0' info.json
+
+          # Format list + resume keys
+          $BIN formats jNQXAC9IVRw --json > formats.json
+          jq -e 'length >= 1' formats.json
+
+          # Search with filters/sort + pagination limit
+          $BIN search "lofi hip hop" --limit 2 --sort date --type video --json > search.json
+          jq -e '(.items | length) >= 1' search.json
+
+          # Simulate + --print path (no media download)
+          $BIN download jNQXAC9IVRw --simulate -f "249" --print "%(id)s | %(title)s" --json > simulate.json 2> simulate.err
+          jq -e '.status == "simulated"' simulate.json
+
+          # Tiny 110 KB audio download to validate the full download+integrity path
+          mkdir -p canary-out
+          $BIN download jNQXAC9IVRw -f "249" --json -o canary-out > download.json 2> download.err
+          jq -e '.status == "succeeded" and .bytes > 0' download.json
+          find canary-out -type f -size +50k | grep -q .
+          echo "Live canary checks passed."
+      - name: Upload canary artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-failure-artifacts
+          path: |
+            info.json
+            formats.json
+            search.json
+            simulate.json
+            simulate.err
+            download.json
+            download.err
+          if-no-files-found: ignore
+          retention-days: 14
