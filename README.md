@@ -15,7 +15,7 @@
   <a href="https://github.com/MarwanMohsenAhmed/mediahub-rs/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/MarwanMohsenAhmed/mediahub-rs/ci.yml?style=for-the-badge&amp;logo=githubactions&amp;logoColor=white&amp;label=CI%20Win%20%2B%20Linux" alt="CI Status" />
   </a>
-  <img src="https://img.shields.io/badge/Release-Alpha%20v0.1.0--alpha.3-f59e0b?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="Alpha v0.1.0-alpha.3" />
+  <img src="https://img.shields.io/badge/Release-v0.2.0--beta.2-f59e0b?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="v0.2.0-beta.2" />
   <img src="https://img.shields.io/badge/Alpha.3%20Gauntlet-82%2F100%20vs%20yt--dlp%2078-22c55e?style=for-the-badge&amp;logo=speedtest&amp;logoColor=white" alt="Alpha.3 Beta-Gauntlet Score" />
   <img src="https://img.shields.io/badge/Cold%20Start-3.5ms%20p50-22c55e?style=for-the-badge&amp;logo=lightning&amp;logoColor=white" alt="Cold Start 3.5ms p50" />
   <img src="https://img.shields.io/badge/Binary-5.2%20MiB%20Single%20File-0ea5e9?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="5.2 MiB Binary" />
@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Async-Tokio-000000?style=for-the-badge&amp;logo=tokio&amp;logoColor=white" alt="Tokio" />
   <img src="https://img.shields.io/badge/TLS-Rustls%20(No%20OpenSSL)-22c55e?style=for-the-badge&amp;logo=letsencrypt&amp;logoColor=white" alt="Rustls" />
-  <img src="https://img.shields.io/badge/Tests-95%2F95%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="95/95 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-116%2F116%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="116/116 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="MIT License" />
 </p>
 
@@ -52,17 +52,17 @@
 
 | Cold Start (`p50`) | Info Latency (`p50`) | Release Binary | Alpha.3 Gauntlet Score | Test Suite |
 | :---: | :---: | :---: | :---: | :---: |
-| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`82 / 100`** | **`95 / 95`** |
+| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`82 / 100`** | **`116 / 116`** |
 | `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` | vs `yt-dlp` no-JS 78 | passing · zero hard fails |
 
 </div>
 
 > [!IMPORTANT]
-> **Latest release: Public Beta (`v0.2.0-beta.1`).** Core YouTube extraction, search, manual + auto-translated subtitles (~155 languages), `/next` + description chapters, multi-audio/DRC selection, playlist batch downloads with archive skip, subtitle/chapter embedding, `--audio-lang`, a pluggable PO-token provider, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below.
+> **Latest release: Public Beta (`v0.2.0-beta.2`).** Core YouTube extraction, search, manual + auto-translated subtitles (~155 languages), `/next` + description chapters, multi-audio/DRC selection, playlist batch downloads with archive skip, subtitle/chapter embedding, `--audio-lang`, a pluggable PO-token provider, HLS expansion, and resumable downloads work fast and cleanly—with clear, documented limits below.
 >
 > **Alpha.4 is a candidate on `main`, not a release yet.** It adds dash-leading video-ID handling, explicit ASR subtitle warnings instead of silent drops, a lazy progressive-format probe, per-second download progress logging with ETA, and adaptive range-download concurrency that backs off under googlevideo throttling. P0 downloader hardening on the same candidate adds `--merge-format <auto|mp4|mkv|webm>` (real MP4 with AAC verified live), `--audio-codec <copy|opus|aac|mp3|flac>`, exact `--download-sections` clip cuts, `--hl ar --gl EG` Arabic/Egypt locale, URL refresh on 403/410 mid-download with resume from byte offset, dynamic throttling-aware chunk planning (1MB→32MB), and subtitle hardening (JSON3 timedtext, `--all-subs`, `ar-orig` naming, empty-output rejection). No `v0.1.0-alpha.4` release will be cut until the ASR/info-latency gates re-verify on a non-rate-limited network (see [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md) · [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md)).
 >
-> **Beta (`v0.2.0-beta.1`)** adds `--batch-file` downloads, `mh update` self-update (check + verified `--apply` with SHA256SUMS and `.old` rollback; rate-limit/cache degradation so update checks never hard-fail), human-friendly errors, `--weak-pc` low-memory mode, and a hot-updatable YouTube client matrix. **Beta Final Gauntlet: 98/100** (gate ≥88, zero hard fails; daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10) — see [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md). Not covered yet: real Termux device, live-stream recording, members/age-gated cookies, live PO-token provider, ASR 4-language download.
+> **Beta (`v0.2.0-beta.2`)** builds on `v0.2.0-beta.1` (`--batch-file` downloads, `mh update` self-update with SHA256SUMS + `.old` rollback and rate-limit/cache degradation, human-friendly errors, `--weak-pc` low-memory mode, and a hot-updatable YouTube client matrix) as the Neon audit hardening release. **Beta Final Gauntlet: 98/100** (gate ≥88, zero hard fails; daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10) — see [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md). Not covered yet: real Termux device, live-stream recording, members/age-gated cookies, live PO-token provider, ASR 4-language download.
 
 ---
 

@@ -91,7 +91,7 @@ mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" audio -o ./out
 | `unsupported domain:` | Site has no registered plugin | Check `mh plugins list`; Alpha supports YouTube only |
 | `age-restricted:` | Video requires age verification | Ask user for `--cookies cookies.txt`; do not retry anonymously |
 | `authentication required:` | Private or members-only video | Requires authorized `--cookies cookies.txt` |
-| `PO token required:` | Upstream bot/PO-token gate on current IP | Retry later or from non-flagged IP (PO-token provider planned) |
+| `PO token required:` | Upstream bot/PO-token gate on current IP | Retry later or from non-flagged IP, or pass `--po-token` / `--po-token-url` (`bgutil`-compatible pluggable provider; live external provider still unverified) |
 | `decipher required:` / `SABR required:` | Stream requires JS decipher or SABR | Not yet supported in Alpha; report limitation clearly |
 | `network error (status None):` | Offline, DNS failure, or dead proxy (fast-fails in <1s) | Check connectivity/proxy settings |
 | `corrupt or incomplete download:` | 0-byte body, truncated stream, bad `Content-Range`, or invalid container magic bytes | Re-run `mh download` (`.part`/`.part.meta` preserved on transient chunk failure) |

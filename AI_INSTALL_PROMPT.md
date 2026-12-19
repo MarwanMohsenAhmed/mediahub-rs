@@ -60,7 +60,7 @@ Run each command and confirm expected output before moving on:
 
 ### Step 5 — Troubleshooting Branches
 - **`ffmpeg executable 'ffmpeg' not found`**: install `ffmpeg` or pass `--ffmpeg /full/path/to/ffmpeg`.
-- **`PO token required` on a VPN/datacenter IP**: explain that YouTube soft-flagged the current IP (Alpha does not yet ship an automatic PO-token generator); retry from a residential IP or check `--verbose` output.
+- **`PO token required` on a VPN/datacenter IP**: explain that YouTube soft-flagged the current IP. `mh` includes a pluggable PO-token provider (`--po-token` / `--po-token-url`, `bgutil`-compatible), though a live external provider is still unverified; retry from a residential IP, pass a provider token/URL, or check `--verbose` output.
 - **`age-restricted` / `authentication required`**: explain that age-gated or private videos need Netscape cookies via `--cookies cookies.txt` (cookies are only sent to cookie-capable clients).
 - **Interrupted download**: re-run the exact same `mh download` command—`mh` automatically resumes from `.part` + `.part.meta` unless `--no-resume` is passed.
 
