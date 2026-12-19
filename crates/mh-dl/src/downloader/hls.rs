@@ -2,14 +2,14 @@
 //! demuxed `#EXT-X-MEDIA:TYPE=AUDIO` muxing, fMP4 init segment support, RAII
 //! temp-file cleanup on cancellation, incremental disk reclamation, and retries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::StreamExt;
-use mh_core::{parse_m3u8, HlsPlaylist, HlsVariant, MediaPlaylist};
+use mh_core::{parse_m3u8, HlsKey, HlsPlaylist, HlsVariant, MediaPlaylist};
 use mh_net::RedactedUrl;
 use mh_types::{MediaFormat, PluginError, PluginResult};
 use reqwest::header::HeaderMap;
@@ -25,6 +25,15 @@ use crate::progress::{DownloadPhase, DownloadProgress};
 use super::io::{make_meta_path, make_part_path, validate_and_commit_part};
 use super::range::{chunk_backoff, is_retryable_chunk_error};
 use super::{emit_phase, emit_progress, Downloader, MAX_CHUNK_RETRIES};
+
+/// Upper bound for buffering an encrypted fragment in memory before AES-128 decryption.
+const MAX_ENCRYPTED_FRAGMENT_BYTES: usize = 128 * 1024 * 1024;
+
+#[path = "hls_crypto.rs"]
+mod hls_crypto;
+#[cfg(test)]
+#[path = "hls_tests.rs"]
+mod hls_tests;
 
 /// RAII cleanup guard ensuring temporary `.frag.*` and intermediate video/audio
 /// HLS files are removed even when the download future is canceled/dropped.
@@ -224,6 +233,48 @@ impl Downloader {
         .await
     }
 
+    async fn fetch_hls_key(
+        &self,
+        key: &HlsKey,
+        headers: &HeaderMap,
+        send_cookies: bool,
+        cache: &mut HashMap<String, [u8; 16]>,
+    ) -> PluginResult<[u8; 16]> {
+        let uri = key.uri.as_deref().ok_or_else(|| PluginError::Unavailable {
+            reason: "#EXT-X-KEY METHOD=AES-128 is missing its URI attribute".to_string(),
+        })?;
+        if let Some(cached) = cache.get(uri) {
+            return Ok(*cached);
+        }
+        let resp = self
+            .net
+            .stream_get(uri, headers, send_cookies)?
+            .send()
+            .await
+            .map_err(|err| PluginError::Network {
+                message: format!("HLS AES-128 key request failed: {err}"),
+                status: err.status().map(|s| s.as_u16()),
+                retryable: true,
+            })?;
+        if !resp.status().is_success() {
+            return Err(PluginError::Network {
+                message: format!("HLS AES-128 key returned HTTP {}", resp.status()),
+                status: Some(resp.status().as_u16()),
+                retryable: false,
+            });
+        }
+        let body = mh_net::read_body_bounded(resp, 1024).await?;
+        if body.len() != 16 {
+            return Err(PluginError::CorruptDownload {
+                reason: format!("HLS AES-128 key must be 16 bytes, got {}", body.len()),
+            });
+        }
+        let mut key_bytes = [0u8; 16];
+        key_bytes.copy_from_slice(&body);
+        cache.insert(uri.to_string(), key_bytes);
+        Ok(key_bytes)
+    }
+
     async fn download_media_playlist(
         &self,
         media: MediaPlaylist,
@@ -233,29 +284,75 @@ impl Downloader {
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
-        if let Some(method) = media.encrypted_method.as_deref() {
-            return Err(PluginError::Unavailable {
-                reason: format!(
-                    "encrypted HLS stream (#EXT-X-KEY:METHOD={method}) is not supported yet"
-                ),
-            });
-        }
-
+        let request_headers = Self::build_headers(extra_headers)?;
         let is_fmp4 = media.init_segment_url.is_some();
         let mut fragment_urls = Vec::with_capacity(media.segments.len() + usize::from(is_fmp4));
-        if let Some(init_url) = media.init_segment_url {
+        let mut decrypt_plan: Vec<Option<hls_crypto::FragmentCrypto>> =
+            Vec::with_capacity(media.segments.len() + usize::from(is_fmp4));
+        let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
+
+        if let Some(init_url) = media.init_segment_url.clone() {
+            let plan = match media.init_segment_key.as_ref() {
+                Some(key) if key.method.eq_ignore_ascii_case("AES-128") => {
+                    let key_bytes = self
+                        .fetch_hls_key(key, &request_headers, send_cookies, &mut key_cache)
+                        .await?;
+                    let iv = key
+                        .iv
+                        .unwrap_or_else(|| hls_crypto::media_sequence_iv(media.media_sequence));
+                    Some(hls_crypto::FragmentCrypto { key: key_bytes, iv })
+                }
+                Some(key) => {
+                    return Err(PluginError::Unavailable {
+                        reason: format!(
+                            "encrypted HLS init section (#EXT-X-KEY:METHOD={}) is not supported (only AES-128 is supported)",
+                            key.method
+                        ),
+                    });
+                }
+                None => None,
+            };
             fragment_urls.push(init_url);
+            decrypt_plan.push(plan);
         }
-        for seg in media.segments {
-            fragment_urls.push(seg.url);
+
+        for seg in &media.segments {
+            let plan = match seg.key.as_ref() {
+                Some(key) if key.method.eq_ignore_ascii_case("AES-128") => {
+                    let key_bytes = self
+                        .fetch_hls_key(key, &request_headers, send_cookies, &mut key_cache)
+                        .await?;
+                    let iv = key
+                        .iv
+                        .unwrap_or_else(|| hls_crypto::media_sequence_iv(seg.sequence));
+                    Some(hls_crypto::FragmentCrypto { key: key_bytes, iv })
+                }
+                Some(key) => {
+                    return Err(PluginError::Unavailable {
+                        reason: format!(
+                            "encrypted HLS stream (#EXT-X-KEY:METHOD={}) is not supported (only AES-128 is supported)",
+                            key.method
+                        ),
+                    });
+                }
+                None => None,
+            };
+            fragment_urls.push(seg.url.clone());
+            decrypt_plan.push(plan);
         }
 
         let container_check = if is_fmp4 { "mp4" } else { "hls" };
+        let has_any_decrypt = decrypt_plan.iter().any(Option::is_some);
         self.download_fragments_with_options(
             &fragment_urls,
             extra_headers,
             send_cookies,
             Some(container_check),
+            if has_any_decrypt {
+                Some(decrypt_plan.as_slice())
+            } else {
+                None
+            },
             dest_path,
             label,
             progress_tx,
@@ -279,6 +376,7 @@ impl Downloader {
             extra_headers,
             false,
             None,
+            None,
             dest_path,
             label,
             progress_tx,
@@ -293,6 +391,7 @@ impl Downloader {
         extra_headers: &BTreeMap<String, String>,
         send_cookies: bool,
         container_override: Option<&str>,
+        decrypt_plan: Option<&[Option<hls_crypto::FragmentCrypto>]>,
         dest_path: &Path,
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
@@ -321,6 +420,7 @@ impl Downloader {
             extra_headers,
             send_cookies,
             container_override,
+            decrypt_plan,
             &part_path,
             &meta_path,
             dest_path,
@@ -338,12 +438,15 @@ impl Downloader {
         extra_headers: &BTreeMap<String, String>,
         send_cookies: bool,
         container_override: Option<&str>,
+        decrypt_plan: Option<&[Option<hls_crypto::FragmentCrypto>]>,
         part_path: &Path,
         meta_path: &Path,
         dest_path: &Path,
         label: &str,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
+        let decrypt_plan: Option<Vec<Option<hls_crypto::FragmentCrypto>>> =
+            decrypt_plan.map(<[Option<hls_crypto::FragmentCrypto>]>::to_vec);
         let semaphore = Arc::new(Semaphore::new(self.options.concurrency.max(1)));
         let downloaded_total = Arc::new(AtomicU64::new(0));
         let started_at = Instant::now();
@@ -362,6 +465,10 @@ impl Downloader {
             let url = url.clone();
             let frag_path = frag_paths[idx].clone();
             let counter = Arc::clone(&downloaded_total);
+            let decrypt = decrypt_plan
+                .as_ref()
+                .and_then(|plan| plan.get(idx).copied())
+                .flatten();
             join_set.spawn(async move {
                 let _permit = permit;
                 let mut attempt: u32 = 0;
@@ -385,27 +492,72 @@ impl Downloader {
                                 retryable: status >= 500 || status == 429,
                             });
                         }
-                        let mut file = fs::File::create(&frag_path).await?;
-                        let mut stream = resp.bytes_stream();
-                        while let Some(chunk) = stream.next().await {
-                            let chunk = chunk.map_err(|err| PluginError::Network {
-                                message: format!("fragment {idx} stream failed: {err}"),
-                                status: None,
-                                retryable: true,
-                            })?;
-                            if chunk.is_empty() {
-                                continue;
+                        if let Some(crypto) = decrypt {
+                            let mut ciphertext: Vec<u8> = Vec::new();
+                            let mut stream = resp.bytes_stream();
+                            while let Some(chunk) = stream.next().await {
+                                let chunk = chunk.map_err(|err| PluginError::Network {
+                                    message: format!("fragment {idx} stream failed: {err}"),
+                                    status: None,
+                                    retryable: true,
+                                })?;
+                                if chunk.is_empty() {
+                                    continue;
+                                }
+                                if ciphertext.len().saturating_add(chunk.len())
+                                    > MAX_ENCRYPTED_FRAGMENT_BYTES
+                                {
+                                    return Err(PluginError::CorruptDownload {
+                                        reason: format!(
+                                            "encrypted fragment {idx} exceeded {MAX_ENCRYPTED_FRAGMENT_BYTES} bytes"
+                                        ),
+                                    });
+                                }
+                                ciphertext.extend_from_slice(&chunk);
                             }
-                            file.write_all(&chunk).await?;
-                            let n = chunk.len() as u64;
-                            written += n;
-                            counter.fetch_add(n, Ordering::Relaxed);
-                        }
-                        file.flush().await?;
-                        if written == 0 {
-                            return Err(PluginError::CorruptDownload {
-                                reason: format!("fragment {idx} returned 0 bytes"),
-                            });
+                            if ciphertext.is_empty() {
+                                return Err(PluginError::CorruptDownload {
+                                    reason: format!("fragment {idx} returned 0 bytes"),
+                                });
+                            }
+                            let plaintext = hls_crypto::decrypt_aes128_cbc(
+                                &ciphertext,
+                                &crypto.key,
+                                &crypto.iv,
+                            )
+                            .map_err(|reason| PluginError::CorruptDownload {
+                                reason: format!(
+                                    "fragment {idx} AES-128-CBC decryption failed: {reason}"
+                                ),
+                            })?;
+                            let mut file = fs::File::create(&frag_path).await?;
+                            file.write_all(&plaintext).await?;
+                            file.flush().await?;
+                            written = plaintext.len() as u64;
+                            counter.fetch_add(written, Ordering::Relaxed);
+                        } else {
+                            let mut file = fs::File::create(&frag_path).await?;
+                            let mut stream = resp.bytes_stream();
+                            while let Some(chunk) = stream.next().await {
+                                let chunk = chunk.map_err(|err| PluginError::Network {
+                                    message: format!("fragment {idx} stream failed: {err}"),
+                                    status: None,
+                                    retryable: true,
+                                })?;
+                                if chunk.is_empty() {
+                                    continue;
+                                }
+                                file.write_all(&chunk).await?;
+                                let n = chunk.len() as u64;
+                                written += n;
+                                counter.fetch_add(n, Ordering::Relaxed);
+                            }
+                            file.flush().await?;
+                            if written == 0 {
+                                return Err(PluginError::CorruptDownload {
+                                    reason: format!("fragment {idx} returned 0 bytes"),
+                                });
+                            }
                         }
                         Ok(())
                     }

@@ -1,0 +1,238 @@
+//! Local loopback tests for encrypted HLS (AES-128) and failure paths.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::DownloadOptions;
+use mh_net::{NetClient, NetConfig};
+use mh_types::FormatProvenance;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mh-hls-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn hls_format(url: String, container: &str) -> MediaFormat {
+    MediaFormat {
+        format_id: "hls".to_string(),
+        url,
+        container: container.to_string(),
+        mime_type: Some("application/x-mpegURL".to_string()),
+        video_codec: None,
+        audio_codec: None,
+        width: None,
+        height: None,
+        fps: None,
+        bitrate_bps: None,
+        audio_sample_rate: None,
+        audio_channels: None,
+        content_length: None,
+        dynamic_range: None,
+        quality_label: None,
+        has_video: true,
+        has_audio: true,
+        is_hls: true,
+        language: None,
+        audio_track_id: None,
+        is_default_audio: false,
+        is_drc: false,
+        send_cookies: false,
+        resume_key: None,
+        headers: BTreeMap::new(),
+        provenance: FormatProvenance {
+            client_name: "test".to_string(),
+            client_version: "1".to_string(),
+            extracted_at_unix: 0,
+            direct_url: true,
+            note: None,
+        },
+    }
+}
+
+fn spawn_routes(routes: HashMap<String, Vec<u8>>, max_requests: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HLS server");
+    let addr = listener.local_addr().expect("local_addr");
+    let routes = Arc::new(routes);
+    std::thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("");
+            let raw_path = first.split_whitespace().nth(1).unwrap_or("/");
+            let path = raw_path.split('?').next().unwrap_or("/").to_string();
+            let (status, body) = match routes.get(&path) {
+                Some(body) => ("200 OK", body.clone()),
+                None => ("404 Not Found", Vec::new()),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    addr
+}
+
+fn fmp4_init() -> Vec<u8> {
+    b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec()
+}
+
+async fn make_downloader() -> Result<Downloader, Box<dyn std::error::Error>> {
+    let net = NetClient::new(NetConfig::default())?;
+    Ok(Downloader::new(
+        net,
+        DownloadOptions {
+            concurrency: 2,
+            subtitle_sleep_ms: 0,
+            ..DownloadOptions::default()
+        },
+    ))
+}
+
+#[tokio::test]
+async fn decrypts_aes128_fmp4_with_media_sequence_iv() -> Result<(), Box<dyn std::error::Error>> {
+    use hls_crypto::encrypt_aes128_cbc;
+
+    let key = [0x11u8; 16];
+    let init = fmp4_init();
+    let seg0_plain = b"SEGMENT-ZERO-PLAINTEXT-DATA".to_vec();
+    let seg1_plain = b"SEGMENT-ONE-PLAINTEXT-MORE-DATA".to_vec();
+    let iv0 = hls_crypto::media_sequence_iv(7);
+    let iv1 = hls_crypto::media_sequence_iv(8);
+    let seg0 = encrypt_aes128_cbc(&seg0_plain, &key, &iv0);
+    let seg1 = encrypt_aes128_cbc(&seg1_plain, &key, &iv1);
+
+    let playlist = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-TARGETDURATION:5\n\
+#EXT-X-MEDIA-SEQUENCE:7\n\
+#EXT-X-MAP:URI=\"/init.mp4\"\n\
+#EXT-X-KEY:METHOD=AES-128,URI=\"/key.bin\"\n\
+#EXTINF:5.0,\n\
+/seg0.m4s\n\
+#EXTINF:5.0,\n\
+/seg1.m4s\n\
+#EXT-X-ENDLIST\n";
+    let mut routes = HashMap::new();
+    routes.insert("/index.m3u8".to_string(), playlist.as_bytes().to_vec());
+    routes.insert("/key.bin".to_string(), key.to_vec());
+    routes.insert("/init.mp4".to_string(), init.clone());
+    routes.insert("/seg0.m4s".to_string(), seg0);
+    routes.insert("/seg1.m4s".to_string(), seg1);
+    let addr = spawn_routes(routes, 8);
+
+    let dl = make_downloader().await?;
+    let dir = temp_dir("seq-iv");
+    let dest = dir.join("out.mp4");
+    let fmt = hls_format(format!("http://{addr}/index.m3u8"), "mp4");
+    let saved = dl.download_format(&fmt, &dest, "hls", None).await?;
+    let bytes = fs::read(&saved).await?;
+    let mut expected = init;
+    expected.extend_from_slice(&seg0_plain);
+    expected.extend_from_slice(&seg1_plain);
+    assert_eq!(bytes, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn decrypts_aes128_with_explicit_iv() -> Result<(), Box<dyn std::error::Error>> {
+    use hls_crypto::encrypt_aes128_cbc;
+
+    let key = [0x22u8; 16];
+    let iv = [
+        0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ];
+    let mut plain = fmp4_init();
+    plain.extend_from_slice(b"EXXPLICIT-IV-PAYLOAD");
+    let encrypted = encrypt_aes128_cbc(&plain, &key, &iv);
+    let playlist = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:5\n\
+#EXT-X-KEY:METHOD=AES-128,URI=\"/key.bin\",IV=0x000102030405060708090a0b0c0d0e0f\n\
+#EXTINF:5.0,\n\
+/seg.m4s\n\
+#EXT-X-ENDLIST\n";
+    let mut routes = HashMap::new();
+    routes.insert("/index.m3u8".to_string(), playlist.as_bytes().to_vec());
+    routes.insert("/key.bin".to_string(), key.to_vec());
+    routes.insert("/seg.m4s".to_string(), encrypted);
+    let addr = spawn_routes(routes, 6);
+
+    let dl = make_downloader().await?;
+    let dir = temp_dir("explicit-iv");
+    let dest = dir.join("out.ts");
+    let fmt = hls_format(format!("http://{addr}/index.m3u8"), "ts");
+    let saved = dl.download_format(&fmt, &dest, "hls", None).await?;
+    assert_eq!(fs::read(&saved).await?, plain);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_sample_aes_with_typed_unavailable() -> Result<(), Box<dyn std::error::Error>> {
+    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"/key.bin\"\n\
+#EXTINF:5.0,\n/seg.ts\n#EXT-X-ENDLIST\n";
+    let mut routes = HashMap::new();
+    routes.insert("/index.m3u8".to_string(), playlist.as_bytes().to_vec());
+    let addr = spawn_routes(routes, 3);
+
+    let dl = make_downloader().await?;
+    let dir = temp_dir("sample-aes");
+    let dest = dir.join("out.ts");
+    let fmt = hls_format(format!("http://{addr}/index.m3u8"), "ts");
+    let err = dl
+        .download_format(&fmt, &dest, "hls", None)
+        .await
+        .expect_err("SAMPLE-AES must be rejected");
+    match err {
+        PluginError::Unavailable { reason } => {
+            assert!(reason.contains("SAMPLE-AES"), "reason: {reason}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_link_local_key_uri_via_ssrf_policy() -> Result<(), Box<dyn std::error::Error>> {
+    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n\
+#EXT-X-KEY:METHOD=AES-128,URI=\"http://169.254.169.254/key.bin\"\n\
+#EXTINF:5.0,\n/seg.ts\n#EXT-X-ENDLIST\n";
+    let mut routes = HashMap::new();
+    routes.insert("/index.m3u8".to_string(), playlist.as_bytes().to_vec());
+    let addr = spawn_routes(routes, 3);
+
+    let dl = make_downloader().await?;
+    let dir = temp_dir("ssrf-key");
+    let dest = dir.join("out.ts");
+    let fmt = hls_format(format!("http://{addr}/index.m3u8"), "ts");
+    let err = dl
+        .download_format(&fmt, &dest, "hls", None)
+        .await
+        .expect_err("link-local key URI must be rejected");
+    assert!(
+        matches!(err, PluginError::InvalidUrl(_)),
+        "expected InvalidUrl for link-local key URI, got: {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -12,7 +12,8 @@ pub use format_select::{
     SortKey, SortKeySpec, SortSpec, DEFAULT_SELECTOR,
 };
 pub use hls::{
-    parse_m3u8, HlsMediaTrack, HlsPlaylist, HlsSegment, HlsVariant, MasterPlaylist, MediaPlaylist,
+    parse_m3u8, HlsKey, HlsMediaTrack, HlsPlaylist, HlsSegment, HlsVariant, MasterPlaylist,
+    MediaPlaylist,
 };
 pub use registry::{Dispatcher, PluginRegistry};
 pub use router::{normalize_browse_url, normalize_input_url, DomainRouter};

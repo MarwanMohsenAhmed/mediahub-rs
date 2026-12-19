@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aes = "0.9"
 async-trait.workspace = true
 futures-util.workspace = true
 mh-core.workspace = true

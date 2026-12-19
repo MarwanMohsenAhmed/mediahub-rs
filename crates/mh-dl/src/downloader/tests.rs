@@ -549,7 +549,7 @@ async fn rejects_encrypted_hls_playlist_with_typed_error() -> Result<(), Box<dyn
         if let Ok((mut stream, _)) = listener.accept() {
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf);
-            let body = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+            let body = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key.bin\"\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -578,7 +578,7 @@ async fn rejects_encrypted_hls_playlist_with_typed_error() -> Result<(), Box<dyn
     match res {
         Err(PluginError::Unavailable { reason }) => {
             assert!(reason.contains("EXT-X-KEY"), "unexpected reason: {reason}");
-            assert!(reason.contains("AES-128"), "unexpected reason: {reason}");
+            assert!(reason.contains("SAMPLE-AES"), "unexpected reason: {reason}");
         }
         other => {
             assert!(

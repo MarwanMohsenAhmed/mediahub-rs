@@ -54,6 +54,17 @@ pub struct HlsByteRange {
     pub offset: u64,
 }
 
+/// Parsed `#EXT-X-KEY` descriptor applying to media segments / init sections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsKey {
+    /// Encryption method (`AES-128`, `SAMPLE-AES`, ...).
+    pub method: String,
+    /// Resolved key URI (`URI` attribute).
+    pub uri: Option<String>,
+    /// Explicit initialization vector (`IV=0x...`), when present.
+    pub iv: Option<[u8; 16]>,
+}
+
 /// Concrete media segment playlist (`#EXTINF` + optional `#EXT-X-MAP` + `#EXT-X-KEY`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaPlaylist {
@@ -61,6 +72,9 @@ pub struct MediaPlaylist {
     pub media_sequence: u64,
     pub is_endlist: bool,
     pub init_segment_url: Option<String>,
+    /// Key active when `#EXT-X-MAP` was declared (init sections are usually unencrypted,
+    /// but RFC 8216 allows encryption when a key precedes the map).
+    pub init_segment_key: Option<HlsKey>,
     /// Non-`NONE` `#EXT-X-KEY` encryption method (e.g. `"AES-128"`, `"SAMPLE-AES"`), if any
     /// segment in this playlist is encrypted.
     pub encrypted_method: Option<String>,
@@ -75,6 +89,8 @@ pub struct HlsSegment {
     pub sequence: u64,
     pub byte_range: Option<HlsByteRange>,
     pub encrypted_method: Option<String>,
+    /// Full key descriptor active for this segment (method, URI, optional explicit IV).
+    pub key: Option<HlsKey>,
 }
 
 /// Parses an M3U8 playlist string and resolves all relative URIs against `base_url`.
@@ -94,7 +110,9 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
     let mut next_sequence: u64 = 0;
     let mut is_endlist = false;
     let mut init_segment_url: Option<String> = None;
+    let mut init_segment_key: Option<HlsKey> = None;
     let mut current_key_method: Option<String> = None;
+    let mut current_key: Option<HlsKey> = None;
     let mut any_encrypted_method: Option<String> = None;
     let mut segments = Vec::new();
 
@@ -161,6 +179,7 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
             if let Some(uri) = attrs.get("URI") {
                 if let Ok(resolved) = resolve_uri(&base, uri) {
                     init_segment_url = Some(resolved);
+                    init_segment_key = current_key.clone();
                 }
             }
             continue;
@@ -170,8 +189,16 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
             if let Some(method) = attrs.get("METHOD") {
                 let trimmed = method.trim();
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NONE") {
+                    current_key = None;
                     current_key_method = None;
                 } else {
+                    let uri = attrs.get("URI").and_then(|u| resolve_uri(&base, u).ok());
+                    let iv = attrs.get("IV").and_then(|v| parse_iv_hex(v));
+                    current_key = Some(HlsKey {
+                        method: trimmed.to_string(),
+                        uri,
+                        iv,
+                    });
                     current_key_method = Some(trimmed.to_string());
                 }
             }
@@ -241,12 +268,14 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
                 }
             }
             let byte_range = pending_byte_range.take();
+            let key = current_key.clone();
             segments.push(HlsSegment {
                 url: resolved,
                 duration_secs: dur,
                 sequence: next_sequence,
                 byte_range,
                 encrypted_method: seg_key,
+                key,
             });
             next_sequence = next_sequence.saturating_add(1);
         }
@@ -275,6 +304,7 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
             media_sequence,
             is_endlist,
             init_segment_url,
+            init_segment_key,
             encrypted_method: any_encrypted_method,
             segments,
         }))
@@ -320,6 +350,23 @@ fn parse_byte_range(raw: &str, default_offset: u64) -> Option<HlsByteRange> {
 fn parse_resolution(raw: &str) -> Option<(u32, u32)> {
     let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// Parses a 128-bit HLS `IV` hex string (e.g. `0x000102...0f`).
+fn parse_iv_hex(raw: &str) -> Option<[u8; 16]> {
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| raw.trim());
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Parses an RFC 8216 attribute list (`KEY=VALUE,KEY2="QUOTED,VALUE"`).
@@ -504,6 +551,47 @@ seg.ts
 
         let bad_scheme = "#EXTM3U\n#EXTINF:5.0,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n";
         assert!(parse_m3u8(bad_scheme, "https://cdn.example.com/index.m3u8").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_key_uri_explicit_iv_and_init_segment_key() -> Result<(), Box<dyn std::error::Error>> {
+        let m3u8 = "#EXTM3U\n\
+#EXT-X-MEDIA-SEQUENCE:4\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXT-X-KEY:METHOD=AES-128,URI=\"keys/key.bin\",IV=0x000102030405060708090a0b0c0d0e0f\n\
+#EXTINF:5.0,\n\
+seg4.m4s\n\
+#EXT-X-KEY:METHOD=NONE\n\
+#EXTINF:5.0,\n\
+seg5.m4s\n\
+#EXT-X-ENDLIST\n";
+        let parsed = parse_m3u8(m3u8, "https://cdn.example.com/hls/index.m3u8")?;
+        match parsed {
+            HlsPlaylist::Media(media) => {
+                assert_eq!(
+                    media.init_segment_url.as_deref(),
+                    Some("https://cdn.example.com/hls/init.mp4")
+                );
+                assert_eq!(media.init_segment_key, None);
+                let key = media.segments[0].key.clone().ok_or("missing segment key")?;
+                assert_eq!(key.method, "AES-128");
+                assert_eq!(
+                    key.uri.as_deref(),
+                    Some("https://cdn.example.com/hls/keys/key.bin")
+                );
+                assert_eq!(
+                    key.iv,
+                    Some([
+                        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+                        0x0c, 0x0d, 0x0e, 0x0f
+                    ])
+                );
+                assert_eq!(media.segments[1].key, None);
+                assert_eq!(media.encrypted_method.as_deref(), Some("AES-128"));
+            }
+            HlsPlaylist::Master(_) => return Err("expected Media playlist".into()),
+        }
         Ok(())
     }
 }
