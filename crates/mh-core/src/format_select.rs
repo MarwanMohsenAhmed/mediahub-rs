@@ -88,6 +88,16 @@ pub fn default_selector() -> &'static str {
     DEFAULT_SELECTOR
 }
 
+/// Validates the syntax of a selector expression and sort specification without
+/// evaluating them against a format list.
+pub fn validate_selector(expression: &str, sort: Option<&str>) -> Result<(), SelectorError> {
+    parse_selector(expression)?;
+    if let Some(spec) = sort {
+        SortSpec::parse(spec)?;
+    }
+    Ok(())
+}
+
 /// Errors produced while parsing or evaluating a format selector or sort spec.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectorError {

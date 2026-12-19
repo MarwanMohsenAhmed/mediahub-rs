@@ -4,7 +4,8 @@
 
 use async_trait::async_trait;
 use mh_core::{
-    select_formats_with_prefs, AudioCodecPref, Dispatcher, FormatPreset, VideoCodecPref,
+    select_formats_with_prefs, AudioCodecPref, Dispatcher, FormatPreset, SelectedStream,
+    VideoCodecPref,
 };
 use mh_dl::{
     AudioCodecChoice, DownloadPhase, DownloadProgress, Downloader, EmbedSubtitle, MergeFormat,
@@ -29,6 +30,10 @@ use crate::playlist::{
 
 pub struct DownloadParams {
     pub preset: FormatPreset,
+    /// Optional yt-dlp-compatible format selector expression (`-f`).
+    pub format_selector: Option<String>,
+    /// Optional yt-dlp-compatible sort spec (`-S`).
+    pub format_sort: Option<String>,
     pub audio_lang: Option<String>,
     pub merge_format: MergeFormat,
     pub audio_codec: AudioCodecChoice,
@@ -45,6 +50,27 @@ pub struct DownloadParams {
     pub embed_subs: bool,
     pub embed_chapters: bool,
     pub json_mode: bool,
+}
+
+/// Converts a yt-dlp-style [`mh_core::FormatSelection`] into the downloader's stream plan.
+fn selection_into_stream(selection: mh_core::FormatSelection) -> PluginResult<SelectedStream> {
+    match selection {
+        mh_core::FormatSelection::Single(fmt) => {
+            let fmt = *fmt;
+            if !fmt.has_video && fmt.has_audio {
+                Ok(SelectedStream::AudioOnly(fmt))
+            } else {
+                Ok(SelectedStream::Progressive(fmt))
+            }
+        }
+        mh_core::FormatSelection::Merge { video, audio } => {
+            Ok(SelectedStream::VideoAndAudio { video, audio })
+        }
+        mh_core::FormatSelection::Multiple(_) => Err(PluginError::Other(
+            "format selector 'all' returns multiple formats; pick a single format for download"
+                .to_string(),
+        )),
+    }
 }
 
 /// Re-extracts a YouTube video via [`Dispatcher`] whenever `mh-dl` hits HTTP 403
@@ -158,55 +184,66 @@ pub async fn download_single_video(
         params.audio_codec_pref
     };
 
-    let selected = match select_formats_with_prefs(
-        &result.item.formats,
-        params.preset.clone(),
-        params.audio_lang.as_deref(),
-        effective_audio_pref,
-        params.video_codec_pref,
-    ) {
-        Ok(sel) => sel,
-        Err(first_err)
-            if should_probe_secondary_formats(
-                &result.item.plugin_id,
-                &params.preset,
-                &first_err,
-            ) =>
-        {
-            let tried: Vec<String> = result
-                .item
-                .formats
-                .iter()
-                .map(|f| f.provenance.client_name.clone())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let (extra_formats, mut probe_warnings) =
-                mh_plugin_youtube::player::probe_secondary_formats_with_matrix(
-                    &result.item.id,
-                    &tried,
-                    host.as_ref(),
-                    Some(po_provider.as_ref()),
-                    &params.locale,
-                    &params.client_matrix,
-                )
-                .await;
-            result.warnings.append(&mut probe_warnings);
-            if !extra_formats.is_empty() {
-                result.item.formats.extend(extra_formats);
-                mh_plugin_youtube::player::disambiguate_format_ids(&mut result.item.formats);
-                select_formats_with_prefs(
-                    &result.item.formats,
-                    params.preset.clone(),
-                    params.audio_lang.as_deref(),
-                    effective_audio_pref,
-                    params.video_codec_pref,
-                )?
-            } else {
-                return Err(first_err);
+    let selected = if let Some(expr) = params.format_selector.as_deref() {
+        let selection = mh_core::select_with_expression(
+            &result.item.formats,
+            expr,
+            params.format_sort.as_deref(),
+            result.item.duration_secs.map(|d| d as f64),
+        )
+        .map_err(|err| PluginError::Other(format!("format selection failed: {err}")))?;
+        selection_into_stream(selection)?
+    } else {
+        match select_formats_with_prefs(
+            &result.item.formats,
+            params.preset.clone(),
+            params.audio_lang.as_deref(),
+            effective_audio_pref,
+            params.video_codec_pref,
+        ) {
+            Ok(sel) => sel,
+            Err(first_err)
+                if should_probe_secondary_formats(
+                    &result.item.plugin_id,
+                    &params.preset,
+                    &first_err,
+                ) =>
+            {
+                let tried: Vec<String> = result
+                    .item
+                    .formats
+                    .iter()
+                    .map(|f| f.provenance.client_name.clone())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                let (extra_formats, mut probe_warnings) =
+                    mh_plugin_youtube::player::probe_secondary_formats_with_matrix(
+                        &result.item.id,
+                        &tried,
+                        host.as_ref(),
+                        Some(po_provider.as_ref()),
+                        &params.locale,
+                        &params.client_matrix,
+                    )
+                    .await;
+                result.warnings.append(&mut probe_warnings);
+                if !extra_formats.is_empty() {
+                    result.item.formats.extend(extra_formats);
+                    mh_plugin_youtube::player::disambiguate_format_ids(&mut result.item.formats);
+                    select_formats_with_prefs(
+                        &result.item.formats,
+                        params.preset.clone(),
+                        params.audio_lang.as_deref(),
+                        effective_audio_pref,
+                        params.video_codec_pref,
+                    )?
+                } else {
+                    return Err(first_err);
+                }
             }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
     };
 
     let (selected_summary, selected_ids) = describe_selection(&selected);
@@ -843,6 +880,8 @@ mod tests {
     fn test_params(output: PathBuf) -> DownloadParams {
         DownloadParams {
             preset: FormatPreset::Progressive,
+            format_selector: None,
+            format_sort: None,
             audio_lang: None,
             merge_format: MergeFormat::Auto,
             audio_codec: AudioCodecChoice::Copy,

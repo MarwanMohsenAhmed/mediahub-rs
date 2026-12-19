@@ -21,6 +21,15 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub cookies: Option<PathBuf>,
 
+    /// Import cookies directly from an installed browser profile (e.g. "chrome", "chrome:Profile 1", "firefox", "edge", "brave"). Supported: chrome, chromium, edge, brave, opera, vivaldi, firefox.
+    #[arg(
+        long = "cookies-from-browser",
+        global = true,
+        value_name = "SPEC",
+        conflicts_with = "cookies"
+    )]
+    pub cookies_from_browser: Option<String>,
+
     /// Directory for disk TTL cache (defaults to OS/Termux-safe user cache directory).
     #[arg(long, global = true, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
@@ -120,9 +129,12 @@ pub enum Commands {
         /// Read newline-separated URLs or video IDs from FILE (use '-' for stdin; ignores blank lines and '#' comments).
         #[arg(short = 'a', long = "batch-file", value_name = "FILE")]
         batch_file: Option<PathBuf>,
-        /// Explicit format selector (overrides positional preset; e.g. `-f 137+251` or `-f 251`).
+        /// Explicit format selector (overrides positional preset; supports yt-dlp expressions like `bestvideo[height<=720]+bestaudio/best` and `-f 137+251`).
         #[arg(short = 'f', long = "format", value_name = "SPEC")]
         format: Option<String>,
+        /// Format sort order (yt-dlp `-S` syntax, e.g. `res,fps` or `+res`) applied to expression/preset selection.
+        #[arg(short = 'S', long = "format-sort", value_name = "SPEC")]
+        format_sort: Option<String>,
         /// Preferred audio language code for multi-audio videos (e.g. "en", "es", "ar", "orig").
         #[arg(long, value_name = "LANG")]
         audio_lang: Option<String>,

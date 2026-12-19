@@ -219,9 +219,10 @@ fn emit_friendly_error(friendly: &FriendlyError, json_mode: bool) -> ExitCode {
 }
 
 async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let cookies = match &cli.cookies {
-        Some(path) => CookieJar::from_netscape_file(path)?,
-        None => CookieJar::empty(),
+    let cookies = match (&cli.cookies, &cli.cookies_from_browser) {
+        (_, Some(spec)) => mh_net::load_browser_cookies(spec)?,
+        (Some(path), None) => CookieJar::from_netscape_file(path)?,
+        (None, None) => CookieJar::empty(),
     };
     let cache_dir = cli.cache_dir.unwrap_or_else(resolve_default_cache_dir);
     let cache = Arc::new(DiskCache::new(cache_dir.clone())?);
@@ -373,6 +374,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             preset,
             batch_file,
             format,
+            format_sort,
             audio_lang,
             merge_format,
             audio_codec,
@@ -405,7 +407,8 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let selector_str = format.as_deref().unwrap_or(effective_preset_str.as_str());
-            let parsed_preset = FormatPreset::parse(selector_str)?;
+            let (parsed_preset, effective_format_selector, effective_format_sort) =
+                resolve_format_selection(selector_str, format.is_some(), format_sort.as_deref())?;
             let parsed_merge = MergeFormat::parse(&merge_format)?;
             let parsed_audio_codec = AudioCodecChoice::parse(&audio_codec)?;
             let parsed_audio_pref = AudioCodecPref::parse(&audio_codec)?;
@@ -446,6 +449,8 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             let params = DownloadParams {
                 preset: parsed_preset,
+                format_selector: effective_format_selector,
+                format_sort: effective_format_sort,
                 audio_lang,
                 merge_format: parsed_merge,
                 audio_codec: parsed_audio_codec,
@@ -541,6 +546,70 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Resolves the CLI format selector into `(preset, optional yt-dlp expression, optional sort)`.
+///
+/// Presets and explicit ids keep their existing behavior unless the selector uses yt-dlp
+/// expression syntax, `-f` is given with expression features, or `-S` is present (in which case
+/// the preset is mapped onto an equivalent expression so sorting applies).
+fn resolve_format_selection(
+    selector_str: &str,
+    explicit_format_flag: bool,
+    format_sort: Option<&str>,
+) -> Result<(FormatPreset, Option<String>, Option<String>), PluginError> {
+    let lower = selector_str.to_ascii_lowercase();
+    let expression_syntax = selector_str.contains('[')
+        || selector_str.contains('/')
+        || selector_str.contains('*')
+        || lower.contains("bestvideo")
+        || lower.contains("bestaudio")
+        || lower.contains("worst")
+        || lower == "all";
+    match FormatPreset::parse(selector_str) {
+        Ok(preset) => {
+            if let Some(sort) = format_sort {
+                let expr = preset_to_expression(&preset);
+                mh_core::validate_selector(&expr, Some(sort))
+                    .map_err(|err| PluginError::Other(format!("invalid format selector: {err}")))?;
+                Ok((preset, Some(expr), Some(sort.to_string())))
+            } else if explicit_format_flag && expression_syntax {
+                mh_core::validate_selector(selector_str, None)
+                    .map_err(|err| PluginError::Other(format!("invalid format selector: {err}")))?;
+                Ok((preset, Some(selector_str.to_string()), None))
+            } else {
+                Ok((preset, None, None))
+            }
+        }
+        Err(preset_err) => {
+            if explicit_format_flag || expression_syntax || format_sort.is_some() {
+                mh_core::validate_selector(selector_str, format_sort)
+                    .map_err(|err| PluginError::Other(format!("invalid format selector: {err}")))?;
+                Ok((
+                    FormatPreset::Best,
+                    Some(selector_str.to_string()),
+                    format_sort.map(str::to_string),
+                ))
+            } else {
+                Err(preset_err)
+            }
+        }
+    }
+}
+
+/// Maps one of the built-in presets onto an equivalent yt-dlp selector expression (used when
+/// `-S`/`--format-sort` needs an expression evaluation path).
+fn preset_to_expression(preset: &FormatPreset) -> String {
+    match preset {
+        FormatPreset::Best => "bestvideo+bestaudio/best".to_string(),
+        FormatPreset::Progressive => "best".to_string(),
+        FormatPreset::AudioOnly => "bestaudio".to_string(),
+        FormatPreset::MaxHeight(height) => {
+            format!("bestvideo[height<={height}]+bestaudio/best[height<={height}]")
+        }
+        FormatPreset::FormatId(id) => id.clone(),
+        FormatPreset::FormatPair { video_id, audio_id } => format!("{video_id}+{audio_id}"),
+    }
+}
+
 /// Disambiguates positional `[url] [preset]` when `--batch-file` is passed so
 /// `mh download -a urls.txt 720p` treats `720p` as the format preset instead of a URL.
 fn resolve_download_url_and_preset(
@@ -633,5 +702,37 @@ mod tests {
         let (u2, p2) = resolve_download_url_and_preset(Some("dQw4w9WgXcQ".to_string()), None, true);
         assert_eq!(u2.as_deref(), Some("dQw4w9WgXcQ"));
         assert_eq!(p2, "best");
+    }
+
+    #[test]
+    fn resolves_preset_vs_expression_formats() -> Result<(), Box<dyn std::error::Error>> {
+        let (preset, expr, sort) = resolve_format_selection("720p", false, None)?;
+        assert_eq!(preset, FormatPreset::MaxHeight(720));
+        assert!(expr.is_none());
+        assert!(sort.is_none());
+
+        let (_, expr, sort) =
+            resolve_format_selection("bestvideo[height<=720]+bestaudio/best", true, None)?;
+        assert_eq!(
+            expr.as_deref(),
+            Some("bestvideo[height<=720]+bestaudio/best")
+        );
+        assert!(sort.is_none());
+
+        let (preset, expr, sort) = resolve_format_selection("best", false, Some("res,fps"))?;
+        assert_eq!(preset, FormatPreset::Best);
+        assert_eq!(expr.as_deref(), Some("bestvideo+bestaudio/best"));
+        assert_eq!(sort.as_deref(), Some("res,fps"));
+
+        let (preset, expr, _) = resolve_format_selection("1080p", false, Some("+res"))?;
+        assert_eq!(preset, FormatPreset::MaxHeight(1080));
+        assert_eq!(
+            expr.as_deref(),
+            Some("bestvideo[height<=1080]+bestaudio/best[height<=1080]")
+        );
+
+        assert!(resolve_format_selection("not_a_preset", false, None).is_err());
+        assert!(resolve_format_selection("best[", true, None).is_err());
+        Ok(())
     }
 }

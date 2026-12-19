@@ -8,8 +8,8 @@ pub mod router;
 pub mod selector;
 
 pub use format_select::{
-    default_selector, select_with_expression, FormatSelection, SelectorError, SortKey, SortKeySpec,
-    SortSpec, DEFAULT_SELECTOR,
+    default_selector, select_with_expression, validate_selector, FormatSelection, SelectorError,
+    SortKey, SortKeySpec, SortSpec, DEFAULT_SELECTOR,
 };
 pub use hls::{
     parse_m3u8, HlsMediaTrack, HlsPlaylist, HlsSegment, HlsVariant, MasterPlaylist, MediaPlaylist,

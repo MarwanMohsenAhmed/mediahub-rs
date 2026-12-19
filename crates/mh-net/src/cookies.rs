@@ -97,6 +97,16 @@ impl CookieJar {
         Self { entries }
     }
 
+    /// Builds a jar from pre-collected cookie entries (e.g. imported from a browser profile).
+    pub fn from_entries(entries: Vec<CookieEntry>) -> Self {
+        Self { entries }
+    }
+
+    /// Returns the loaded cookie entries in insertion order.
+    pub fn entries(&self) -> &[CookieEntry] {
+        &self.entries
+    }
+
     /// Returns the number of loaded cookie entries.
     pub fn len(&self) -> usize {
         self.entries.len()
