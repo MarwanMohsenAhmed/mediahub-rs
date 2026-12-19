@@ -32,7 +32,7 @@
 
 <!-- Quick-Jump Navigation -->
 <p>
-  <a href="#what-works-in-alpha"><strong>What Works</strong></a> &nbsp;·&nbsp;
+  <a href="#what-works"><strong>What Works</strong></a> &nbsp;·&nbsp;
   <a href="#known-limits-read-before-testing"><strong>Known Limits</strong></a> &nbsp;·&nbsp;
   <a href="#install-per-os"><strong>Install</strong></a> &nbsp;·&nbsp;
   <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
@@ -65,10 +65,12 @@ Cold start, binary size, and info latency numbers were measured on Linux x86_64.
 > **Alpha.4 hardening (shipped in Beta).** Dash-leading video-ID handling, explicit ASR subtitle warnings instead of silent drops, a lazy progressive-format probe, per-second download progress logging with ETA, adaptive range-download concurrency that backs off under googlevideo throttling, and P0 downloader hardening: `--merge-format <auto|mp4|mkv|webm>` (real MP4 with AAC verified live), `--audio-codec <copy|opus|aac|mp3|flac>`, exact `--download-sections` clip cuts, `--hl ar --gl EG` Arabic/Egypt locale, URL refresh on 403/410 mid-download with byte-offset resume, dynamic throttling-aware chunk planning (1MB→32MB), and subtitle hardening (JSON3 timedtext, `--all-subs`, `ar-orig` naming, empty-output rejection). See [`benchmarks/alpha4/REPORT.md`](benchmarks/alpha4/REPORT.md) · [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md).
 >
 > **Beta (`v0.2.0-beta.2`)** builds on `v0.2.0-beta.1` (`--batch-file` downloads, `mh update` self-update with SHA256SUMS + `.old` rollback and rate-limit/cache degradation, human-friendly errors, `--weak-pc` low-memory mode, and a hot-updatable YouTube client matrix) as the Neon audit hardening release. **Beta Final Gauntlet: 98/100** (gate ≥88, zero hard fails; daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10) — see [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md). Not covered yet: real Termux device, live-stream recording, members/age-gated cookies, live PO-token provider, ASR 4-language download.
+>
+> **Reliability architecture hardening (post-beta.2, on `main`).** Download resume is now keyed on a stable content identity (`MediaFormat::resume_key` + `.part.meta` v3) instead of the signed URL, so a 403/410 URL refresh or CDN host rotation preserves the chunk bitmap and byte offset; data is flushed before the bitmap marks a chunk complete; single-stream downloads retry from the persisted offset. All streaming requests (ranges, single-stream, HLS playlists/fragments, subtitles) go through one validated `NetClient::stream_get` policy enforcing initial-URL SSRF checks, per-source cookie scoping (subtitles included), and bounded response bodies. Media/API URLs are redacted in logs (no `expire`/`sig`/`ip`/`pot` query strings). Test suite: 127/127.
 
 ---
 
-## What Works in Alpha
+## What Works
 
 <table>
   <tr>
@@ -78,14 +80,14 @@ Cold start, binary size, and info latency numbers were measured on Linux x86_64.
         <li><code>3.5 ms</code> p50 cold start (<code>2 ms</code> min) and a <code>5.19 MiB</code> single release binary (Linux x86_64).</li>
         <li>Zero Python runtime and zero OpenSSL dependency (<code>rustls</code>, with <code>SSL_CERT_FILE</code> support).</li>
         <li>Clean <code>--json</code> output on <code>stdout</code> for <code>info</code>, <code>formats</code>, <code>search</code>, <code>browse</code>, and <code>download</code> with all logs and progress routed strictly to <code>stderr</code>.</li>
-        <li>Accepts full URLs, schemeless URLs (<code>youtube.com/watch?v=...</code>), and bare 11-character YouTube video IDs—including IDs that start with a dash (Alpha.4 candidate).</li>
+        <li>Accepts full URLs, schemeless URLs (<code>youtube.com/watch?v=...</code>), and bare 11-character YouTube video IDs—including IDs that start with a dash.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h3>📺 YouTube InnerTube (<code>mh-plugin-youtube</code>)</h3>
       <ul>
-        <li>2026 JS-less client fallback matrix (<code>VISIONOS</code> → <code>IOS_PRODUCER</code> → <code>TV_SAMSUNG</code> → <code>WEB</code>; stale <code>ANDROID_VR</code> excluded in the Alpha.4 candidate) with per-format client provenance, plus a lazy progressive-format probe when the primary client returns adaptive-only streams.</li>
-        <li>End-to-end cookie isolation: cookie-free native profiles never leak browser cookies during extraction <em>or</em> media/HLS download.</li>
+        <li>2026 JS-less client fallback matrix (<code>VISIONOS</code> → <code>IOS_PRODUCER</code> → <code>TV_SAMSUNG</code> → <code>WEB</code>; stale <code>ANDROID_VR</code> excluded) with per-format client provenance, plus a lazy progressive-format probe when the primary client returns adaptive-only streams.</li>
+        <li>End-to-end cookie isolation: cookie-free native profiles never leak browser cookies during extraction <em>or</em> media/HLS/subtitle download.</li>
         <li>Multi-audio &amp; DRC format IDs (<code>-drc</code>, <code>-0</code>/<code>-1</code> disambiguation), default-audio selector priority, and explicit <code>-f &lt;id&gt;</code> / <code>&lt;vid&gt;+&lt;aid&gt;</code> selection.</li>
         <li>Anonymous <code>visitorData</code> session bootstrap, 6-hour disk TTL caching, and structured error taxonomy with offline fast-fail (<code>~0.21–0.41 s</code>).</li>
       </ul>
@@ -96,15 +98,16 @@ Cold start, binary size, and info latency numbers were measured on Linux x86_64.
       <h3>🛡️ Hardened Resumable Downloader (<code>mh-dl</code>)</h3>
       <ul>
         <li>1 MiB positioned byte-range chunks written directly to <code>.part</code> with atomic <code>.part.meta</code> chunk bitmaps (survives <code>SIGINT</code>/<code>SIGKILL</code> and transient 5xx/429 errors without wiping progress).</li>
+        <li>Content-keyed resume: <code>.part.meta</code> v3 stores a URL-independent <code>resume_key</code> (video ID + itag + track + MIME), so a 403/410 URL refresh or CDN host rotation preserves the bitmap instead of restarting from byte zero; legacy v1/v2 sidecars still resume. Chunk data is flushed with <code>sync_data()</code> before the bitmap marks it complete.</li>
         <li>Sibling resume skip: re-running an interrupted adaptive download skips already-completed video/audio siblings or finished outputs.</li>
-        <li>Per-chunk retries with backoff, strict HTTP <code>206</code> <code>Content-Range</code> validation, container magic-byte integrity gate, Windows reserved-name sanitization, and atomic <code>ffmpeg -c copy</code> muxing. Alpha.4 candidate: adaptive concurrency (small files start single-connection, parallelism halves on resets) with resume-from-offset retries, so progress never rolls backward under googlevideo throttling.</li>
+        <li>Per-chunk and single-stream retries with backoff, strict HTTP <code>206</code> <code>Content-Range</code> validation, container magic-byte integrity gate, Windows reserved-name sanitization, and atomic <code>ffmpeg -c copy</code> muxing. Adaptive concurrency (small files start single-connection, parallelism halves on resets) with resume-from-offset retries, so progress never rolls backward under googlevideo throttling.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h3>💬 Subtitles &amp; Chapters</h3>
       <ul>
         <li>Extracts manual captions, native ASR tracks, and ~155 YouTube auto-translated <code>tlang</code> subtitle tracks when <code>isTranslatable</code> is set.</li>
-        <li>Downloads subtitles with retry backoff, atomic writes, empty-SRT protection, <code>--write-subs</code>, <code>--write-auto-subs</code>, <code>--sub-langs en,ar</code> (or <code>all</code>), and <code>--sub-format vtt|srt</code>; Alpha.3 can embed subtitles/chapters into the output container, and the Alpha.4 candidate reports dropped ASR tracks as explicit warnings instead of silently omitting them.</li>
+        <li>Downloads subtitles with retry backoff, atomic writes, empty-SRT protection, <code>--write-subs</code>, <code>--write-auto-subs</code>, <code>--sub-langs en,ar</code> (or <code>all</code>), and <code>--sub-format vtt|srt</code>; embeds subtitles/chapters into the output container, and reports dropped ASR tracks as explicit warnings instead of silently omitting them. Subtitle fetches inherit the extracting client's cookie policy and are size-capped.</li>
         <li>Extracts structured chapters from <code>/youtubei/v1/next</code> (run in parallel with HLS expansion) with an emoji-safe description timestamp fallback.</li>
       </ul>
     </td>
@@ -134,13 +137,13 @@ Cold start, binary size, and info latency numbers were measured on Linux x86_64.
 ## Known Limits (Read Before Testing)
 
 > [!WARNING]
-> Review these documented Alpha boundaries before filing issues or deploying `mh` in automated pipelines.
+> Review these documented limits before filing issues or deploying `mh` in automated pipelines.
 
-| # | Scope | Current Alpha Limit |
+| # | Scope | Current Limit |
 | :---: | :--- | :--- |
-| **1** | **Site Coverage** | **YouTube only** in Alpha (other sites arrive once the plugin contract stabilizes). |
+| **1** | **Site Coverage** | **YouTube only** currently (other sites arrive once the plugin contract stabilizes). |
 | **2** | **JS Decipher & SABR** | **No JS signature decipherer or SABR yet**: videos/formats that only serve `signatureCipher` or SABR return a typed `DecipherRequired` / `SabrRequired` error rather than failing silently. |
-| **3** | **PO-Token Generation** | **No built-in PO-token generator**: on heavily flagged datacenter/VPN IPs, YouTube may require a Proof-of-Origin token (`PoTokenRequired`). Alpha.3 ships a pluggable `PoTokenProvider` (static `--po-token` and `bgutil`-compatible HTTP provider); a real provider is still required on flagged IPs. |
+| **3** | **PO-Token Generation** | **No built-in PO-token generator**: on heavily flagged datacenter/VPN IPs, YouTube may require a Proof-of-Origin token (`PoTokenRequired`). `mh` ships a pluggable `PoTokenProvider` (static `--po-token` and `bgutil`-compatible HTTP provider); a real provider is still required on flagged IPs. |
 | **4** | **Restricted Content** | **Age-restricted / private / members-only videos** require Netscape cookies (`--cookies cookies.txt`, used only on cookie-capable clients). |
 | **5** | **Live & Encrypted HLS** | **Live HLS downloads finite playlist windows** (not continuous indefinite DVR recording), and `#EXT-X-KEY` encrypted playlists return a typed `Unavailable` error. |
 | **6** | **Adaptive Muxing** | **`ffmpeg` required in `PATH`** for adaptive video+audio muxing (`best`, `1080p`, `720p`, etc.); progressive and audio-only streams work without `ffmpeg`. |
@@ -300,13 +303,14 @@ mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 1080p -j 4 -o download
 
 ### Score Progression — Alpha.1 → Beta (Final Gauntlet 98/100)
 
-| Rubric | Alpha.1 | Alpha.2 | Alpha.3 | `yt-dlp` no-JS | Alpha.4 candidate |
+| Rubric | Alpha.1 | Alpha.2 | Alpha.3 | `yt-dlp` no-JS | Beta (`v0.2.0-beta.2`) |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| Beta-Gauntlet v3 (hardest: live, PO/cookies, playlists/batch, embed, hostile) | — | 73 | **82** | 78 *(79 vs Alpha.2)* | not re-scored yet |
-| Alpha Harsh Rubric | 82 | **89** | 88 | 86 *(+Deno 83)* | not re-scored yet |
-| Original Harsh Protocol (trend only: `44 → 78 → 85 → 84`) | 85 | — | 84 | 70 *(~76 +Deno)* | not re-scored yet |
+| Beta Final Gauntlet (newest rubric) | — | — | — | — | **98** *(zero hard fails)* |
+| Beta-Gauntlet v3 (hardest: live, PO/cookies, playlists/batch, embed, hostile) | — | 73 | **82** | 78 *(79 vs Alpha.2)* | not re-run |
+| Alpha Harsh Rubric | 82 | **89** | 88 | 86 *(+Deno 83)* | not re-run |
+| Original Harsh Protocol (trend only: `44 → 78 → 85 → 84`) | 85 | — | 84 | 70 *(~76 +Deno)* | not re-run |
 
-Zero hard fails for `mh` in every Alpha.3 run (no silent corruption, no stdout pollution, no panic, no hang, no path traversal). Alpha.3 beats `yt-dlp` no-JS on all three suites. The Alpha.4 candidate has **not** been re-scored: its full three-harness rerun was aborted on a rate-limited network (ASR timedtext HTTP 429, info p50 gate not met in that environment), so the Alpha.3 numbers above remain the last verified scores until the gates re-verify.
+Zero hard fails for `mh` in every Alpha.3 run and in the Beta Final Gauntlet (no silent corruption, no stdout pollution, no panic, no hang, no path traversal). Alpha.3 beats `yt-dlp` no-JS on all three Alpha rubrics. The Alpha.4 candidate's full three-harness rerun was aborted on a rate-limited network (ASR timedtext HTTP 429, info p50 gate not met in that environment), so Alpha.3 remains the last verified score on the older rubrics; Beta was scored on the new **Beta Final Gauntlet** rubric (daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10; gate ≥88, zero hard fails; measured at `cbdfc16` with 93/93 pre-run tests). The rubrics are **not** interchangeable. Post-`cbdfc16` reliability fixes bring the test suite to 127/127; the live gauntlet was not re-run after those fixes.
 
 ### Alpha Harsh Rubric Detail (Alpha.1 Run) — `mh` Alpha.1 **82** vs `yt-dlp` no-JS **86** / +Deno **83**
 
@@ -335,7 +339,7 @@ Alpha.2 improved this rubric to **89** and Alpha.3 scored **88** (search overlap
 | Robustness | 20 | 8 | 17 | **17** | 14 |
 | **Total** | **100** | **44** | **78** | **85** | **70** *(~76 +Deno)* |
 
-### Verified Highlights & Alpha.3 / Alpha.4-Candidate Status
+### Verified Highlights & Beta Status
 
 <table>
   <tr>
@@ -347,11 +351,12 @@ Alpha.2 improved this rubric to **89** and Alpha.3 scored **88** (search overlap
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h4>🎯 Closed in Alpha.2–Alpha.3 · Alpha.4 Candidate</h4>
+      <h4>🎯 Closed in Alpha.2–Beta</h4>
       <ul>
         <li><strong>Alpha.2:</strong> ~155 YouTube <code>tlang</code> ASR auto-translations, structured <code>/youtubei/v1/next</code> chapters (35/35 and 7/7 verified) + emoji-safe description fallback, multi-audio &amp; DRC format IDs with explicit <code>-f</code> selection, end-to-end <code>mh-dl</code> cookie isolation, HLS fMP4 + <code>#EXT-X-KEY</code> handling, sibling resume skip.</li>
         <li><strong>Alpha.3:</strong> playlist/channel batch downloads with <code>--playlist-items</code>, ignore-errors and archive skip; subtitle/chapter embedding (ffprobe-verified MKV); <code>--audio-lang</code> dub selection; pluggable PO-token provider (static + <code>bgutil</code> HTTP); clean typed <code>DiskLimit</code> error instead of a SIGXFSZ kill at file-size limits.</li>
-        <li><strong>Alpha.4 candidate (unreleased):</strong> dash-leading video IDs, explicit ASR-drop warnings in JSON/stderr, lazy progressive-format probe with a clear error when no true progressive stream exists, per-second progress log with ETA on stderr, adaptive range-download concurrency with resume-from-offset retries, and P0 hardening (`--merge-format`, `--audio-codec`, `--download-sections`, `--hl/--gl`, 403/410 URL refresh, dynamic chunk planning, subtitle hardening). Release gated on ASR/info re-verification off the rate-limited network.</li>
+        <li><strong>Beta (<code>v0.2.0-beta.2</code>):</strong> batch-file downloads, signed self-update with <code>.old</code> rollback, friendly errors, <code>--weak-pc</code> low-memory mode, hot-updatable YouTube client matrix, and the Alpha.4 hardening set: dash-leading video IDs, explicit ASR-drop warnings in JSON/stderr, lazy progressive-format probe with a clear error when no true progressive stream exists, per-second progress log with ETA on stderr, adaptive range-download concurrency with resume-from-offset retries, and P0 hardening (<code>--merge-format</code>, <code>--audio-codec</code>, <code>--download-sections</code>, <code>--hl/--gl</code>, 403/410 URL refresh, dynamic chunk planning, subtitle hardening).</li>
+        <li><strong>Post-beta.2 reliability hardening (on <code>main</code>):</strong> content-keyed <code>.part.meta</code> v3 resume (survives 403/410 refresh and CDN host rotation), <code>sync_data()</code> before bitmap commit, single-stream byte-offset retry parity, unified <code>NetClient::stream_get</code> streaming policy (initial-URL SSRF check, subtitle cookie scoping, bounded bodies), and redacted URL logging.</li>
       </ul>
     </td>
   </tr>
@@ -375,8 +380,8 @@ flowchart TB
 
     subgraph Runtime["Plugins, Downloader & Transport"]
         YT["mh-plugin-youtube<br/>2026 InnerTube matrix · HLS expansion · Captions · Chapters · Search"]
-        DL["mh-dl<br/>1 MiB .part resume · Content-Range check · HLS · Subs · Atomic ffmpeg mux"]
-        NET["mh-net<br/>reqwest + rustls · Client-scoped cookies · Capped Retry-After"]
+        DL["mh-dl<br/>Content-keyed .part resume · Content-Range check · HLS · Subs · Atomic ffmpeg mux"]
+        NET["mh-net<br/>reqwest + rustls · Validated streaming policy (SSRF/cookies) · Redacted logs"]
         CACHE["mh-cache<br/>Disk KV cache with SHA-256 keys & TTL"]
     end
 
@@ -409,8 +414,8 @@ flowchart TB
 | `mh-core` | O(1) DomainRouter + URL normalization · Registry · Selector · M3U8 HLS Parser |
 | `mh-types` | SitePlugin · HostServices · PluginError · Subtitles · Chapters |
 | `mh-plugin-youtube` | 2026 InnerTube matrix · Parallel HLS + `/next` chapters · Captions · Search |
-| `mh-dl` | 1 MiB `.part` resume · Content-Range check · HLS fMP4 · Subs · Atomic `ffmpeg` mux |
-| `mh-net` | `reqwest` + `rustls` + `SSL_CERT_FILE` · Client-scoped cookies · Capped `Retry-After` |
+| `mh-dl` | Content-keyed `.part` v3 resume · `sync_data` before bitmap commit · Content-Range check · HLS fMP4 · Subs · Atomic `ffmpeg` mux |
+| `mh-net` | `reqwest` + `rustls` + `SSL_CERT_FILE` · Validated streaming policy (`stream_get`: SSRF + cookie scoping + bounded bodies) · Redacted URL logs · Capped `Retry-After` |
 | `mh-cache` | Disk KV cache with SHA-256 keys & TTL |
 
 ---
