@@ -800,3 +800,624 @@ fn infer_lang_from_sub_filename(path: &Path) -> String {
         .unwrap_or("und")
         .to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mh_core::PluginRegistry;
+    use mh_dl::DownloadOptions;
+    use mh_net::{NetClient, NetConfig};
+    struct EmptyPoTokenProvider;
+
+    #[async_trait]
+    impl PoTokenProvider for EmptyPoTokenProvider {
+        async fn get_po_token(
+            &self,
+            _video_id: &str,
+            _visitor_data: Option<&str>,
+            _host: &dyn HostServices,
+        ) -> Option<String> {
+            None
+        }
+    }
+    use mh_types::{
+        Capabilities, ExtractResult, FeedPage, FormatProvenance, HostServices, MediaCard,
+        MediaFormat, MediaItem, PluginManifest, SitePlugin,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "mh-cmd-dl-test-{label}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    fn test_params(output: PathBuf) -> DownloadParams {
+        DownloadParams {
+            preset: FormatPreset::Progressive,
+            audio_lang: None,
+            merge_format: MergeFormat::Auto,
+            audio_codec: AudioCodecChoice::Copy,
+            audio_codec_pref: AudioCodecPref::Auto,
+            video_codec_pref: VideoCodecPref::Auto,
+            section: None,
+            locale: LocaleConfig::default(),
+            client_matrix: Arc::new(ClientMatrix::default()),
+            output,
+            write_subs: false,
+            write_auto_subs: false,
+            sub_langs: Vec::new(),
+            sub_format: "vtt".to_string(),
+            embed_subs: false,
+            embed_chapters: false,
+            json_mode: true,
+        }
+    }
+
+    fn sample_format(id: &str, url: String) -> MediaFormat {
+        MediaFormat {
+            format_id: id.to_string(),
+            url,
+            container: "mp4".to_string(),
+            mime_type: Some("video/mp4".to_string()),
+            video_codec: Some("avc1".to_string()),
+            audio_codec: Some("mp4a.40.2".to_string()),
+            width: Some(640),
+            height: Some(360),
+            fps: Some(30.0),
+            bitrate_bps: Some(500_000),
+            audio_sample_rate: Some(44_100),
+            audio_channels: Some(2),
+            content_length: None,
+            has_video: true,
+            has_audio: true,
+            is_hls: false,
+            language: None,
+            audio_track_id: None,
+            is_default_audio: true,
+            is_drc: false,
+            send_cookies: false,
+            headers: BTreeMap::new(),
+            provenance: FormatProvenance {
+                client_name: "STUB".to_string(),
+                client_version: "1.0".to_string(),
+                extracted_at_unix: 0,
+                direct_url: true,
+                note: None,
+            },
+        }
+    }
+
+    fn sample_item(id: &str, media_url: String) -> MediaItem {
+        MediaItem {
+            id: id.to_string(),
+            plugin_id: "stub".to_string(),
+            url: format!("https://stub.test/watch?v={id}"),
+            title: format!("Video {id}"),
+            description: None,
+            channel_name: None,
+            channel_id: None,
+            duration_secs: Some(10),
+            view_count: None,
+            upload_date: None,
+            is_live: false,
+            thumbnails: Vec::new(),
+            formats: vec![sample_format("18", media_url)],
+            subtitles: Vec::new(),
+            chapters: Vec::new(),
+        }
+    }
+
+    fn sample_card(id: &str, kind: MediaCardKind) -> MediaCard {
+        MediaCard {
+            id: id.to_string(),
+            plugin_id: "stub".to_string(),
+            kind,
+            url: format!("https://stub.test/watch?v={id}"),
+            title: format!("Card {id}"),
+            subtitle: None,
+            channel_name: None,
+            duration_text: None,
+            view_count_text: None,
+            thumbnails: Vec::new(),
+        }
+    }
+
+    #[derive(Clone)]
+    enum StubExtract {
+        Ok(ExtractResult),
+        Unavailable(&'static str),
+        DiskLimit(&'static str),
+    }
+
+    struct StubPlugin {
+        manifest: PluginManifest,
+        items: HashMap<String, StubExtract>,
+        pages: Mutex<HashMap<String, FeedPage>>,
+        browse_calls: AtomicUsize,
+    }
+
+    impl StubPlugin {
+        fn new(items: HashMap<String, StubExtract>, pages: HashMap<String, FeedPage>) -> Self {
+            Self {
+                manifest: PluginManifest {
+                    id: "stub".to_string(),
+                    name: "Stub".to_string(),
+                    version: "0.1.0".to_string(),
+                    domains: vec!["stub.test".to_string()],
+                    capabilities: Capabilities::default(),
+                    description: "Stub plugin".to_string(),
+                },
+                items,
+                pages: Mutex::new(pages),
+                browse_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SitePlugin for StubPlugin {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+
+        fn can_handle(&self, url: &str) -> bool {
+            url.contains("stub.test")
+        }
+
+        async fn extract(&self, url: &str, _host: &dyn HostServices) -> PluginResult<ExtractResult> {
+            match self.items.get(url) {
+                Some(StubExtract::Ok(res)) => Ok(res.clone()),
+                Some(StubExtract::Unavailable(reason)) => Err(PluginError::Unavailable {
+                    reason: (*reason).to_string(),
+                }),
+                Some(StubExtract::DiskLimit(reason)) => Err(PluginError::DiskLimit {
+                    reason: (*reason).to_string(),
+                }),
+                None => Err(PluginError::NotFound(format!("missing stub item: {url}"))),
+            }
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _continuation: Option<&str>,
+            _host: &dyn HostServices,
+        ) -> PluginResult<FeedPage> {
+            Ok(FeedPage {
+                title: None,
+                items: Vec::new(),
+                continuation: None,
+            })
+        }
+
+        async fn browse(
+            &self,
+            _url_or_id: &str,
+            continuation: Option<&str>,
+            _host: &dyn HostServices,
+        ) -> PluginResult<FeedPage> {
+            self.browse_calls.fetch_add(1, Ordering::Relaxed);
+            let key = continuation.unwrap_or("").to_string();
+            let guard = self
+                .pages
+                .lock()
+                .map_err(|_| PluginError::Other("mutex poisoned".into()))?;
+            Ok(guard.get(&key).cloned().unwrap_or(FeedPage {
+                title: None,
+                items: Vec::new(),
+                continuation: None,
+            }))
+        }
+    }
+
+    fn make_harness(
+        plugin: Arc<StubPlugin>,
+    ) -> PluginResult<(
+        Arc<Dispatcher>,
+        Downloader,
+        Arc<NetHost>,
+        Arc<dyn PoTokenProvider>,
+    )> {
+        let net = NetClient::new(NetConfig::default())?;
+        let host = Arc::new(NetHost::new(net.clone(), None));
+        let mut registry = PluginRegistry::new();
+        registry.register(plugin);
+        let dispatcher = Arc::new(Dispatcher::new(registry, Arc::clone(&host) as Arc<dyn HostServices>));
+        let downloader = Downloader::new(net, DownloadOptions::default());
+        let po_provider: Arc<dyn PoTokenProvider> = Arc::new(EmptyPoTokenProvider);
+        Ok((dispatcher, downloader, host, po_provider))
+    }
+
+    /// Spawns a tiny local HTTP/1.1 server serving `payload` for valid MP4 downloads.
+    async fn spawn_media_server(payload: Vec<u8>) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let url = format!("http://{addr}/video.mp4");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = payload.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf).await;
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        Ok((url, handle))
+    }
+
+    /// Minimal bytes passing the MP4 magic-byte integrity check (`ftypisom`).
+    fn fake_mp4_bytes() -> Vec<u8> {
+        let mut data = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41".to_vec();
+        data.resize(256, 0u8);
+        data
+    }
+
+    #[test]
+    fn should_probe_secondary_formats_matches_expected_cases() {
+        let unavailable = PluginError::Unavailable {
+            reason: "no progressive".into(),
+        };
+        assert!(should_probe_secondary_formats(
+            "youtube",
+            &FormatPreset::Progressive,
+            &unavailable
+        ));
+        assert!(should_probe_secondary_formats(
+            "youtube",
+            &FormatPreset::FormatId("18".into()),
+            &unavailable
+        ));
+        assert!(should_probe_secondary_formats(
+            "youtube",
+            &FormatPreset::FormatPair {
+                video_id: "137".into(),
+                audio_id: "140".into(),
+            },
+            &unavailable
+        ));
+
+        assert!(!should_probe_secondary_formats(
+            "stub",
+            &FormatPreset::Progressive,
+            &unavailable
+        ));
+        assert!(!should_probe_secondary_formats(
+            "youtube",
+            &FormatPreset::Best,
+            &unavailable
+        ));
+        assert!(!should_probe_secondary_formats(
+            "youtube",
+            &FormatPreset::AudioOnly,
+            &unavailable
+        ));
+        assert!(!should_probe_secondary_formats(
+            "youtube",
+            &FormatPreset::MaxHeight(720),
+            &unavailable
+        ));
+        assert!(!should_probe_secondary_formats(
+            "youtube",
+            &FormatPreset::Progressive,
+            &PluginError::NotFound("missing".into())
+        ));
+    }
+
+    #[test]
+    fn infer_lang_from_sub_filename_handles_common_patterns() {
+        assert_eq!(infer_lang_from_sub_filename(Path::new("video [id].en.srt")), "en");
+        assert_eq!(
+            infer_lang_from_sub_filename(Path::new("video [id].ar.auto.vtt")),
+            "ar"
+        );
+        assert_eq!(
+            infer_lang_from_sub_filename(Path::new("video [id].pt-BR.auto.srt")),
+            "pt-BR"
+        );
+        assert_eq!(
+            infer_lang_from_sub_filename(Path::new("verylongnamewithoutdot.srt")),
+            "und"
+        );
+        assert_eq!(infer_lang_from_sub_filename(Path::new("")), "und");
+    }
+
+    #[tokio::test]
+    async fn dispatcher_url_refresher_finds_format_or_errors() -> PluginResult<()> {
+        let mut items = HashMap::new();
+        let url = "https://stub.test/watch?v=vid1".to_string();
+        items.insert(
+            url.clone(),
+            StubExtract::Ok(ExtractResult {
+                item: sample_item("vid1", "http://127.0.0.1:9/v.mp4".into()),
+                warnings: Vec::new(),
+            }),
+        );
+        let plugin = Arc::new(StubPlugin::new(items, HashMap::new()));
+        let (dispatcher, _downloader, host, po_provider) = make_harness(plugin)?;
+        let refresher = DispatcherUrlRefresher {
+            dispatcher,
+            host,
+            po_provider,
+            locale: LocaleConfig::default(),
+            client_matrix: Arc::new(ClientMatrix::default()),
+            url,
+        };
+
+        let found = refresher.refresh("18").await?;
+        assert_eq!(found.url, "http://127.0.0.1:9/v.mp4");
+
+        let missing = refresher.refresh("999").await;
+        assert!(matches!(missing, Err(PluginError::Unavailable { .. })));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_single_video_skips_archived_and_downloads_progressive(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("single");
+        tokio::fs::create_dir_all(&dir).await?;
+        let payload = fake_mp4_bytes();
+        let (media_url, server) = spawn_media_server(payload.clone()).await?;
+
+        let video_url = "https://stub.test/watch?v=abc12345678".to_string();
+        let mut items = HashMap::new();
+        items.insert(
+            video_url.clone(),
+            StubExtract::Ok(ExtractResult {
+                item: sample_item("abc12345678", media_url),
+                warnings: vec!["w1".to_string()],
+            }),
+        );
+        let plugin = Arc::new(StubPlugin::new(items, HashMap::new()));
+        let (dispatcher, downloader, host, po_provider) = make_harness(plugin)?;
+        let params = test_params(dir.clone());
+
+        // Archived entry is skipped immediately without writing files.
+        let mut archive = HashSet::new();
+        archive.insert(archive_entry_key("stub", "abc12345678"));
+        let skipped = download_single_video(
+            &dispatcher,
+            &downloader,
+            &host,
+            &po_provider,
+            &video_url,
+            &params,
+            &archive,
+        )
+        .await?;
+        assert_eq!(skipped.status, "skipped");
+        assert!(skipped.path.is_none());
+        assert_eq!(skipped.bytes, 0);
+
+        // Non-archived entry downloads from loopback server and succeeds.
+        let ok = download_single_video(
+            &dispatcher,
+            &downloader,
+            &host,
+            &po_provider,
+            &video_url,
+            &params,
+            &HashSet::new(),
+        )
+        .await?;
+        assert_eq!(ok.status, "succeeded");
+        assert_eq!(ok.bytes, payload.len() as u64);
+        assert_eq!(ok.format_ids, vec!["18"]);
+        assert!(ok.path.as_ref().is_some_and(|p| p.exists()));
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_batch_download_handles_empty_filtering_pagination_and_errors(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("batch");
+        tokio::fs::create_dir_all(&dir).await?;
+        let (media_url, server) = spawn_media_server(fake_mp4_bytes()).await?;
+        let playlist_url = "https://stub.test/playlist?list=PL1";
+        let params = test_params(dir.clone());
+
+        // Empty playlist -> NotFound.
+        let empty_plugin = Arc::new(StubPlugin::new(HashMap::new(), HashMap::new()));
+        let (d, dl, h, po) = make_harness(empty_plugin)?;
+        let res = run_batch_download(&d, &dl, &h, &po, playlist_url, &params, None, None, false, None).await;
+        assert!(matches!(res, Err(PluginError::NotFound(_))));
+
+        // Multi-page playlist with non-Video card, archived card, good card, and failing card.
+        let mut items = HashMap::new();
+        items.insert(
+            "https://stub.test/watch?v=good1".to_string(),
+            StubExtract::Ok(ExtractResult {
+                item: sample_item("good1", media_url.clone()),
+                warnings: Vec::new(),
+            }),
+        );
+        items.insert(
+            "https://stub.test/watch?v=fail1".to_string(),
+            StubExtract::Unavailable("boom"),
+        );
+        let mut pages = HashMap::new();
+        pages.insert(
+            "".to_string(),
+            FeedPage {
+                title: Some("PL1".into()),
+                items: vec![
+                    sample_card("chan1", MediaCardKind::Channel),
+                    sample_card("good1", MediaCardKind::Video),
+                ],
+                continuation: Some("p2".into()),
+            },
+        );
+        pages.insert(
+            "p2".to_string(),
+            FeedPage {
+                title: None,
+                items: vec![sample_card("fail1", MediaCardKind::Video)],
+                continuation: None,
+            },
+        );
+        let plugin = Arc::new(StubPlugin::new(items, pages));
+        let (d, dl, h, po) = make_harness(Arc::clone(&plugin))?;
+        let archive_path = dir.join("archive.txt");
+
+        // ignore_errors=false stops on fail1.
+        let err = run_batch_download(
+            &d,
+            &dl,
+            &h,
+            &po,
+            playlist_url,
+            &params,
+            None,
+            None,
+            false,
+            Some(&archive_path),
+        )
+        .await;
+        assert!(matches!(err, Err(PluginError::Unavailable { .. })));
+        assert_eq!(plugin.browse_calls.load(Ordering::Relaxed), 2);
+        let arch = load_download_archive(&archive_path).await?;
+        assert!(arch.contains("youtube good1"));
+
+        // ignore_errors=true succeeds because good1 is skipped (archived) and only fail1 fails.
+        let ok = run_batch_download(
+            &d,
+            &dl,
+            &h,
+            &po,
+            playlist_url,
+            &params,
+            None,
+            None,
+            true,
+            Some(&archive_path),
+        )
+        .await;
+        assert!(ok.is_ok());
+
+        // DiskLimit must abort even with ignore_errors=true.
+        let mut disk_items = HashMap::new();
+        disk_items.insert(
+            "https://stub.test/watch?v=disk1".to_string(),
+            StubExtract::DiskLimit("full"),
+        );
+        let mut disk_pages = HashMap::new();
+        disk_pages.insert(
+            "".to_string(),
+            FeedPage {
+                title: None,
+                items: vec![sample_card("disk1", MediaCardKind::Video)],
+                continuation: None,
+            },
+        );
+        let disk_plugin = Arc::new(StubPlugin::new(disk_items, disk_pages));
+        let (d, dl, h, po) = make_harness(disk_plugin)?;
+        let disk_err = run_batch_download(&d, &dl, &h, &po, playlist_url, &params, None, None, true, None).await;
+        assert!(matches!(disk_err, Err(PluginError::DiskLimit { .. })));
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_batch_file_download_covers_empty_extra_url_ignore_errors_and_disk_limit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("batch-file");
+        tokio::fs::create_dir_all(&dir).await?;
+        let (media_url, server) = spawn_media_server(fake_mp4_bytes()).await?;
+        let params = test_params(dir.clone());
+
+        // Empty batch file -> Other error.
+        let empty_file = dir.join("empty.txt");
+        tokio::fs::write(&empty_file, "# only comments\n\n").await?;
+        let (d, dl, h, po) = make_harness(Arc::new(StubPlugin::new(HashMap::new(), HashMap::new())))?;
+        let empty_err =
+            run_batch_file_download(&d, &dl, &h, &po, &empty_file, None, &params, None, None, false, None).await;
+        assert!(matches!(empty_err, Err(PluginError::Other(_))));
+
+        // Mixed batch file with extra_url prepended and limit=2.
+        let batch_file = dir.join("urls.txt");
+        tokio::fs::write(
+            &batch_file,
+            "https://stub.test/watch?v=fail1\nhttps://stub.test/watch?v=ignored\n",
+        )
+        .await?;
+        let mut items = HashMap::new();
+        items.insert(
+            "https://stub.test/watch?v=extra1".to_string(),
+            StubExtract::Ok(ExtractResult {
+                item: sample_item("extra1", media_url),
+                warnings: Vec::new(),
+            }),
+        );
+        items.insert(
+            "https://stub.test/watch?v=fail1".to_string(),
+            StubExtract::Unavailable("nope"),
+        );
+        let (d, dl, h, po) = make_harness(Arc::new(StubPlugin::new(items, HashMap::new())))?;
+        let archive_path = dir.join("batch-archive.txt");
+
+        let ok = run_batch_file_download(
+            &d,
+            &dl,
+            &h,
+            &po,
+            &batch_file,
+            Some("https://stub.test/watch?v=extra1"),
+            &params,
+            None,
+            Some(2),
+            true,
+            Some(&archive_path),
+        )
+        .await;
+        assert!(ok.is_ok());
+        let arch = load_download_archive(&archive_path).await?;
+        assert!(arch.contains("youtube extra1"));
+
+        // All failing with ignore_errors=true -> Other error.
+        let all_fail_file = dir.join("all-fail.txt");
+        tokio::fs::write(&all_fail_file, "https://stub.test/watch?v=fail1\n").await?;
+        let all_fail =
+            run_batch_file_download(&d, &dl, &h, &po, &all_fail_file, None, &params, None, None, true, None).await;
+        assert!(matches!(all_fail, Err(PluginError::Other(_))));
+
+        // DiskLimit aborts even with ignore_errors=true.
+        let mut disk_items = HashMap::new();
+        disk_items.insert(
+            "https://stub.test/watch?v=disk1".to_string(),
+            StubExtract::DiskLimit("quota"),
+        );
+        let disk_file = dir.join("disk.txt");
+        tokio::fs::write(&disk_file, "https://stub.test/watch?v=disk1\n").await?;
+        let (d, dl, h, po) = make_harness(Arc::new(StubPlugin::new(disk_items, HashMap::new())))?;
+        let disk_err =
+            run_batch_file_download(&d, &dl, &h, &po, &disk_file, None, &params, None, None, true, None).await;
+        assert!(matches!(disk_err, Err(PluginError::DiskLimit { .. })));
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+}
