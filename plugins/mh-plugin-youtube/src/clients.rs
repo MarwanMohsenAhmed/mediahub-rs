@@ -438,9 +438,13 @@ pub async fn fetch_remote_client_matrix(
     host: &dyn HostServices,
 ) -> PluginResult<ClientMatrix> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    let is_https = trimmed.starts_with("https://");
+    let is_local_http = trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("http://[::1]");
+    if !(is_https || is_local_http) {
         return Err(PluginError::InvalidUrl(format!(
-            "client matrix URL must start with http:// or https://: '{trimmed}'"
+            "client matrix URL must use https:// (plaintext http:// is only allowed for localhost): '{trimmed}'"
         )));
     }
     let req = HttpRequest::get(trimmed)
@@ -565,6 +569,7 @@ impl InnerTubeClient {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

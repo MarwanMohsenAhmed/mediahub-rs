@@ -572,12 +572,12 @@ impl Downloader {
                 }
             }
 
-            let single_existing =
-                if (self.options.resume || refreshes_used > 0) && !meta_path.exists() {
-                    fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
-                } else {
-                    0
-                };
+            let meta_exists = fs::try_exists(&meta_path).await.unwrap_or(false);
+            let single_existing = if (self.options.resume || refreshes_used > 0) && !meta_exists {
+                fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
             match self
                 .download_single_stream(
                     &current_url,
@@ -636,6 +636,9 @@ impl Downloader {
             let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
                 PluginError::Other(format!("invalid download header '{name}': {err}"))
             })?;
+            if !send_cookies && hname == COOKIE {
+                continue;
+            }
             let hval = HeaderValue::from_str(value).map_err(|err| {
                 PluginError::Other(format!("invalid download header value for '{name}': {err}"))
             })?;

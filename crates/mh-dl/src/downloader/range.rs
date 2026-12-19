@@ -3,7 +3,6 @@
 //! signaling, strict HTTP 206 `Content-Range` validation, and single-stream fallback.
 
 use std::collections::VecDeque;
-use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -13,7 +12,7 @@ use futures_util::StreamExt;
 use mh_types::{classify_io_error, PluginError, PluginResult};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, RANGE, RETRY_AFTER};
 use tokio::fs::{self, OpenOptions};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
@@ -311,9 +310,15 @@ impl Downloader {
 
         let dynamic_chunk = choose_dynamic_chunk_size(total_len, self.options.chunk_size_bytes);
 
+        let fp = canonical_resource_fingerprint(url);
         let meta = match existing_meta {
-            Some(m) if m.total_len == total_len && fs::metadata(part_path).await.is_ok() => m,
-            _ => PartMeta::new(total_len, dynamic_chunk),
+            Some(m)
+                if m.matches_resume(total_len, fp.as_deref())
+                    && fs::metadata(part_path).await.is_ok() =>
+            {
+                m
+            }
+            _ => PartMeta::with_fingerprint(total_len, dynamic_chunk, fp),
         };
         let chunk_size = meta.chunk_size;
 
@@ -333,16 +338,23 @@ impl Downloader {
             .len();
         if current_file_len != total_len {
             if let Err(err) = prealloc.set_len(total_len).await {
-                drop(prealloc);
-                let classified = classify_io_error(err);
-                if matches!(classified, PluginError::DiskLimit { .. }) {
-                    let _ = fs::remove_file(part_path).await;
-                    let _ = fs::remove_file(meta_path).await;
+                let kind = err.kind();
+                if kind == std::io::ErrorKind::Unsupported
+                    || kind == std::io::ErrorKind::InvalidInput
+                {
+                    debug!(error = %err, "filesystem does not support set_len preallocation; continuing lazily");
+                } else {
+                    drop(prealloc);
+                    let classified = classify_io_error(err);
+                    if matches!(classified, PluginError::DiskLimit { .. }) {
+                        let _ = fs::remove_file(part_path).await;
+                        let _ = fs::remove_file(meta_path).await;
+                    }
+                    return Err(RangeRunError::Fatal(classified));
                 }
-                return Err(RangeRunError::Fatal(classified));
             }
         }
-        drop(prealloc);
+        let shared_part_file = Arc::new(prealloc.into_std().await);
         meta.save(meta_path).await.map_err(RangeRunError::Fatal)?;
 
         let initial_done = meta.completed_bytes();
@@ -390,7 +402,7 @@ impl Downloader {
             let client = self.client_for(send_cookies).clone();
             let base_headers = headers.clone();
             let url = url.to_string();
-            let part_path = part_path.to_path_buf();
+            let shared_file = Arc::clone(&shared_part_file);
             let meta_path = meta_path.to_path_buf();
             let queue_arc = Arc::clone(&queue);
             let remaining_ref = Arc::clone(&remaining_arc);
@@ -500,15 +512,9 @@ impl Downloader {
                             validate_content_range(resp.headers(), req_start, end, total_len)
                                 .map_err(RangeRunError::Fatal)?;
 
-                            // Stream directly into `.part` at the resume offset.
-                            let mut file = OpenOptions::new()
-                                .write(true)
-                                .open(&part_path)
-                                .await
-                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
-                            file.seek(SeekFrom::Start(req_start))
-                                .await
-                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+                            // Stream directly into `.part` via positioned writes on the shared handle
+                            // (avoids thousands of open/close syscalls on Windows Defender / Android FUSE).
+                            let mut attempt_written = 0u64;
                             let mut stream = resp.bytes_stream();
                             while let Some(buf) = stream.next().await {
                                 let buf = buf.map_err(|err| {
@@ -530,10 +536,12 @@ impl Downloader {
                                         },
                                     ));
                                 }
-                                file.write_all(&buf)
+                                let write_offset = req_start.saturating_add(attempt_written);
+                                let n = buf.len() as u64;
+                                write_all_at_async(Arc::clone(&shared_file), write_offset, buf)
                                     .await
                                     .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
-                                let n = buf.len() as u64;
+                                attempt_written += n;
                                 written += n;
                                 let total_so_far = counter.fetch_add(n, Ordering::Relaxed) + n;
                                 emit_progress(
@@ -544,9 +552,7 @@ impl Downloader {
                                     started_at,
                                 );
                             }
-                            file.flush()
-                                .await
-                                .map_err(|e| RangeRunError::Fatal(classify_io_error(e)))?;
+
 
                             if written != expected_job_len {
                                 return Err(RangeRunError::Fatal(PluginError::CorruptDownload {
@@ -733,13 +739,24 @@ impl Downloader {
         }
 
         let append = existing_len > 0 && status == 206;
+        let validated_range_total = if append {
+            validate_single_stream_content_range(resp.headers(), existing_len, total_hint)?
+        } else {
+            None
+        };
         if existing_len > 0 && status == 200 {
             debug!("server ignored Range header (HTTP 200); restarting download from scratch");
         }
-        let expected_total = resp
-            .content_length()
-            .filter(|&len| len > 0)
-            .map(|len| if append { len + existing_len } else { len })
+        let expected_total = validated_range_total
+            .or_else(|| {
+                resp.content_length().filter(|&len| len > 0).map(|len| {
+                    if append {
+                        len + existing_len
+                    } else {
+                        len
+                    }
+                })
+            })
             .or(total_hint.filter(|&len| len > 0));
 
         let mut file = if append {
@@ -800,7 +817,9 @@ pub(crate) fn is_retryable_chunk_error(err: &PluginError) -> bool {
         PluginError::Network {
             retryable: true, ..
         } => true,
-        PluginError::CorruptDownload { reason } => reason.contains("truncated"),
+        PluginError::CorruptDownload { reason } => {
+            reason.contains("truncated") || reason.contains("returned 0 bytes")
+        }
         _ => false,
     }
 }
@@ -893,4 +912,154 @@ fn parse_content_range_total(headers: &HeaderMap) -> Option<u64> {
     let val = headers.get(CONTENT_RANGE)?.to_str().ok()?;
     let (_, total_str) = val.rsplit_once('/')?;
     total_str.trim().parse::<u64>().ok()
+}
+
+fn canonical_resource_fingerprint(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?;
+    Some(format!("{}:{}", host.to_ascii_lowercase(), parsed.path()))
+}
+
+async fn write_all_at_async(
+    file: Arc<std::fs::File>,
+    offset: u64,
+    buf: impl AsRef<[u8]> + Send + 'static,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || write_all_at_blocking(&file, offset, buf.as_ref()))
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[cfg(unix)]
+fn write_all_at_blocking(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at_blocking(
+    file: &std::fs::File,
+    mut offset: u64,
+    mut buf: &[u8],
+) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let written = file.seek_write(buf, offset)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer at offset",
+            ));
+        }
+        offset = offset.saturating_add(written as u64);
+        buf = &buf[written..];
+    }
+    Ok(())
+}
+
+/// Strictly validates an HTTP `206 Partial Content` `Content-Range` header for
+/// single-stream append resume so mismatched offsets never corrupt `.part`.
+pub(crate) fn validate_single_stream_content_range(
+    headers: &HeaderMap,
+    expected_start: u64,
+    total_hint: Option<u64>,
+) -> PluginResult<Option<u64>> {
+    let raw = headers
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| PluginError::CorruptDownload {
+            reason: format!(
+                "single-stream HTTP 206 missing Content-Range header (expected start {expected_start})"
+            ),
+        })?;
+    let spec = raw
+        .trim()
+        .strip_prefix("bytes ")
+        .or_else(|| raw.trim().strip_prefix("BYTES "))
+        .ok_or_else(|| PluginError::CorruptDownload {
+            reason: format!("malformed single-stream Content-Range header '{raw}'"),
+        })?;
+    let (range_part, total_part) =
+        spec.split_once('/')
+            .ok_or_else(|| PluginError::CorruptDownload {
+                reason: format!("malformed single-stream Content-Range header '{raw}'"),
+            })?;
+    let (start_s, end_s) =
+        range_part
+            .split_once('-')
+            .ok_or_else(|| PluginError::CorruptDownload {
+                reason: format!("malformed single-stream Content-Range range '{raw}'"),
+            })?;
+    let got_start: u64 = start_s
+        .trim()
+        .parse()
+        .map_err(|_| PluginError::CorruptDownload {
+            reason: format!("invalid Content-Range start in '{raw}'"),
+        })?;
+    let got_end: u64 = end_s
+        .trim()
+        .parse()
+        .map_err(|_| PluginError::CorruptDownload {
+            reason: format!("invalid Content-Range end in '{raw}'"),
+        })?;
+    if got_start != expected_start || got_end < got_start {
+        return Err(PluginError::CorruptDownload {
+            reason: format!(
+                "single-stream Content-Range mismatch: got bytes {got_start}-{got_end}, expected start {expected_start}"
+            ),
+        });
+    }
+    let total_trimmed = total_part.trim();
+    if total_trimmed == "*" {
+        return Ok(None);
+    }
+    let got_total: u64 = total_trimmed
+        .parse()
+        .map_err(|_| PluginError::CorruptDownload {
+            reason: format!("invalid Content-Range total in '{raw}'"),
+        })?;
+    if let Some(hint) = total_hint.filter(|&h| h > 0) {
+        if got_total != hint {
+            return Err(PluginError::CorruptDownload {
+                reason: format!(
+                    "single-stream Content-Range total mismatch: got {got_total}, expected {hint}"
+                ),
+            });
+        }
+    }
+    Ok(Some(got_total))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod single_stream_range_tests {
+    use super::*;
+    use reqwest::header::HeaderValue;
+
+    #[test]
+    fn rejects_missing_or_mismatched_single_stream_content_range() {
+        let empty = HeaderMap::new();
+        assert!(validate_single_stream_content_range(&empty, 500, Some(1000)).is_err());
+
+        let mut wrong_start = HeaderMap::new();
+        wrong_start.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-999/1000"));
+        assert!(validate_single_stream_content_range(&wrong_start, 500, Some(1000)).is_err());
+
+        let mut wrong_total = HeaderMap::new();
+        wrong_total.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_static("bytes 500-999/2000"),
+        );
+        assert!(validate_single_stream_content_range(&wrong_total, 500, Some(1000)).is_err());
+
+        let mut ok = HeaderMap::new();
+        ok.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_static("bytes 500-999/1000"),
+        );
+        assert_eq!(
+            validate_single_stream_content_range(&ok, 500, Some(1000)).unwrap(),
+            Some(1000)
+        );
+    }
 }

@@ -47,6 +47,13 @@ pub struct HlsMediaTrack {
     pub is_default: bool,
 }
 
+/// Byte range (`#EXT-X-BYTERANGE:<length>[@<offset>]`) for a single HLS segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HlsByteRange {
+    pub length: u64,
+    pub offset: u64,
+}
+
 /// Concrete media segment playlist (`#EXTINF` + optional `#EXT-X-MAP` + `#EXT-X-KEY`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaPlaylist {
@@ -54,7 +61,8 @@ pub struct MediaPlaylist {
     pub media_sequence: u64,
     pub is_endlist: bool,
     pub init_segment_url: Option<String>,
-    /// Non-`NONE` `#EXT-X-KEY` encryption method (e.g. `"AES-128"`, `"SAMPLE-AES"`), if any.
+    /// Non-`NONE` `#EXT-X-KEY` encryption method (e.g. `"AES-128"`, `"SAMPLE-AES"`), if any
+    /// segment in this playlist is encrypted.
     pub encrypted_method: Option<String>,
     pub segments: Vec<HlsSegment>,
 }
@@ -65,6 +73,8 @@ pub struct HlsSegment {
     pub url: String,
     pub duration_secs: f64,
     pub sequence: u64,
+    pub byte_range: Option<HlsByteRange>,
+    pub encrypted_method: Option<String>,
 }
 
 /// Parses an M3U8 playlist string and resolves all relative URIs against `base_url`.
@@ -73,6 +83,7 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
         context: "parse HLS base URL".to_string(),
         message: format!("{base_url}: {err}"),
     })?;
+    ensure_http_scheme(&base, "parse HLS base URL")?;
 
     let mut is_master = false;
     let mut variants = Vec::new();
@@ -83,11 +94,14 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
     let mut next_sequence: u64 = 0;
     let mut is_endlist = false;
     let mut init_segment_url: Option<String> = None;
-    let mut encrypted_method: Option<String> = None;
+    let mut current_key_method: Option<String> = None;
+    let mut any_encrypted_method: Option<String> = None;
     let mut segments = Vec::new();
 
     let mut pending_stream_inf: Option<BTreeMap<String, String>> = None;
     let mut pending_extinf: Option<f64> = None;
+    let mut pending_byte_range: Option<HlsByteRange> = None;
+    let mut last_byte_range_end: u64 = 0;
 
     for raw_line in content.lines() {
         let line = raw_line.trim().trim_start_matches('\u{feff}');
@@ -128,7 +142,11 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
-            target_duration = rest.trim().parse::<f64>().ok();
+            target_duration = rest
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|d| d.is_finite() && *d >= 0.0);
             continue;
         }
         if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
@@ -151,9 +169,18 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
             let attrs = parse_attr_list(rest);
             if let Some(method) = attrs.get("METHOD") {
                 let trimmed = method.trim();
-                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("NONE") {
-                    encrypted_method = Some(trimmed.to_string());
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NONE") {
+                    current_key_method = None;
+                } else {
+                    current_key_method = Some(trimmed.to_string());
                 }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            if let Some(br) = parse_byte_range(rest.trim(), last_byte_range_end) {
+                last_byte_range_end = br.offset.saturating_add(br.length);
+                pending_byte_range = Some(br);
             }
             continue;
         }
@@ -163,7 +190,12 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
         }
         if let Some(rest) = line.strip_prefix("#EXTINF:") {
             let dur_str = rest.split(',').next().unwrap_or("").trim();
-            pending_extinf = dur_str.parse::<f64>().ok().or(Some(0.0));
+            let parsed_dur = dur_str
+                .parse::<f64>()
+                .ok()
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .unwrap_or(0.0);
+            pending_extinf = Some(parsed_dur);
             continue;
         }
         if line.starts_with('#') {
@@ -185,7 +217,10 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
                 .and_then(|r| parse_resolution(r))
                 .map(|(w, h)| (Some(w), Some(h)))
                 .unwrap_or((None, None));
-            let frame_rate = attrs.get("FRAME-RATE").and_then(|v| v.parse::<f32>().ok());
+            let frame_rate = attrs
+                .get("FRAME-RATE")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|f| f.is_finite() && *f > 0.0);
             let codecs = attrs.get("CODECS").cloned();
             let audio_group = attrs.get("AUDIO").cloned();
             variants.push(HlsVariant {
@@ -199,10 +234,19 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
                 audio_group,
             });
         } else if let Some(dur) = pending_extinf.take() {
+            let seg_key = current_key_method.clone();
+            if any_encrypted_method.is_none() {
+                if let Some(ref k) = seg_key {
+                    any_encrypted_method = Some(k.clone());
+                }
+            }
+            let byte_range = pending_byte_range.take();
             segments.push(HlsSegment {
                 url: resolved,
                 duration_secs: dur,
                 sequence: next_sequence,
+                byte_range,
+                encrypted_method: seg_key,
             });
             next_sequence = next_sequence.saturating_add(1);
         }
@@ -231,22 +275,46 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
             media_sequence,
             is_endlist,
             init_segment_url,
-            encrypted_method,
+            encrypted_method: any_encrypted_method,
             segments,
         }))
     }
 }
 
-fn resolve_uri(base: &Url, raw: &str) -> PluginResult<String> {
-    if let Ok(abs) = Url::parse(raw) {
-        return Ok(abs.to_string());
+fn ensure_http_scheme(url: &Url, context: &str) -> PluginResult<()> {
+    let scheme = url.scheme();
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(PluginError::Parse {
+            context: context.to_string(),
+            message: format!("unsupported HLS URI scheme '{scheme}'"),
+        });
     }
-    base.join(raw)
-        .map(|u| u.to_string())
-        .map_err(|err| PluginError::Parse {
+    Ok(())
+}
+
+fn resolve_uri(base: &Url, raw: &str) -> PluginResult<String> {
+    let resolved = if let Ok(abs) = Url::parse(raw) {
+        abs
+    } else {
+        base.join(raw).map_err(|err| PluginError::Parse {
             context: "resolve HLS URI".to_string(),
             message: format!("cannot resolve '{raw}' against '{base}': {err}"),
-        })
+        })?
+    };
+    ensure_http_scheme(&resolved, "resolve HLS URI")?;
+    Ok(resolved.to_string())
+}
+
+fn parse_byte_range(raw: &str, default_offset: u64) -> Option<HlsByteRange> {
+    let (len_str, offset) = match raw.split_once('@') {
+        Some((l, o)) => (l.trim(), o.trim().parse::<u64>().ok()?),
+        None => (raw.trim(), default_offset),
+    };
+    let length = len_str.parse::<u64>().ok()?;
+    if length == 0 {
+        return None;
+    }
+    Some(HlsByteRange { length, offset })
 }
 
 fn parse_resolution(raw: &str) -> Option<(u32, u32)> {
@@ -309,6 +377,7 @@ fn parse_attr_list(input: &str) -> BTreeMap<String, String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -391,37 +460,50 @@ https://cdn.example.com/seg_11.m4s
     }
 
     #[test]
-    fn detects_encrypted_hls_key_method() -> Result<(), Box<dyn std::error::Error>> {
+    fn handles_key_reset_byterange_invalid_duration_and_bad_schemes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let m3u8 = "\
 #EXTM3U
-#EXT-X-VERSION:3
 #EXT-X-KEY:METHOD=AES-128,URI=\"https://cdn.example.com/key.bin\"
+#EXT-X-BYTERANGE:1000@0
 #EXTINF:5.0,
-seg_0.ts
+seg.ts
+#EXT-X-KEY:METHOD=NONE
+#EXT-X-BYTERANGE:500
+#EXTINF:NaN,
+seg.ts
 #EXT-X-ENDLIST
 ";
-        let parsed = parse_m3u8(m3u8, "https://cdn.example.com/hls/enc/index.m3u8")?;
+        let parsed = parse_m3u8(m3u8, "https://cdn.example.com/hls/index.m3u8")?;
         match parsed {
             HlsPlaylist::Media(media) => {
                 assert_eq!(media.encrypted_method.as_deref(), Some("AES-128"));
+                assert_eq!(
+                    media.segments[0].encrypted_method.as_deref(),
+                    Some("AES-128")
+                );
+                assert_eq!(
+                    media.segments[0].byte_range,
+                    Some(HlsByteRange {
+                        length: 1000,
+                        offset: 0
+                    })
+                );
+                assert_eq!(media.segments[1].encrypted_method, None);
+                assert_eq!(
+                    media.segments[1].byte_range,
+                    Some(HlsByteRange {
+                        length: 500,
+                        offset: 1000
+                    })
+                );
+                assert_eq!(media.segments[1].duration_secs, 0.0);
             }
             HlsPlaylist::Master(_) => return Err("expected Media playlist".into()),
         }
 
-        let clear = "\
-#EXTM3U
-#EXT-X-KEY:METHOD=NONE
-#EXTINF:5.0,
-seg_0.ts
-#EXT-X-ENDLIST
-";
-        let parsed_clear = parse_m3u8(clear, "https://cdn.example.com/hls/clear/index.m3u8")?;
-        match parsed_clear {
-            HlsPlaylist::Media(media) => {
-                assert_eq!(media.encrypted_method, None);
-            }
-            HlsPlaylist::Master(_) => return Err("expected Media playlist".into()),
-        }
+        let bad_scheme = "#EXTM3U\n#EXTINF:5.0,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n";
+        assert!(parse_m3u8(bad_scheme, "https://cdn.example.com/index.m3u8").is_err());
         Ok(())
     }
 }

@@ -183,11 +183,48 @@ fn cmd_launch(
                 dir.display()
             )
         })?;
+    let allow_untrusted = std::env::var("MEDIAHUB_ALLOW_UNTRUSTED_MANIFESTS")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let exe_path = Path::new(&manifest.executable);
+    if exe_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing manifest '{}' with path traversal in executable '{}'",
+            manifest.id, manifest.executable
+        )
+        .into());
+    }
+    let exe_name = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_allowlisted = matches!(exe_name.as_str(), "mh" | "mh.exe" | "mh-cli" | "mh-cli.exe");
+    if !is_allowlisted && !allow_untrusted {
+        return Err(format!(
+            "refusing to execute non-allowlisted binary '{}' from unsigned manifest '{}' (set MEDIAHUB_ALLOW_UNTRUSTED_MANIFESTS=1 to override)",
+            manifest.executable, manifest.id
+        )
+        .into());
+    }
     let mut cmd = Command::new(&manifest.executable);
     cmd.args(&manifest.args);
     cmd.args(extra_args);
     if let Some(wd) = &manifest.working_dir {
-        cmd.current_dir(wd);
+        let wd_path = Path::new(wd);
+        if wd_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "refusing manifest '{}' with path traversal in working_dir '{}'",
+                manifest.id, wd
+            )
+            .into());
+        }
+        cmd.current_dir(wd_path);
     }
 
     println!("Launching '{}' ({})...", manifest.name, manifest.executable);

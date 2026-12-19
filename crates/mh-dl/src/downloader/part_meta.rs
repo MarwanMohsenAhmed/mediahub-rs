@@ -1,4 +1,5 @@
-//! Sidecar `.part.meta` bitmap tracking completed 1 MiB byte-range chunks for safe resume.
+//! Sidecar `.part.meta` bitmap tracking completed byte-range chunks and remote
+//! resource fingerprint for safe, corruption-free resume.
 
 use std::path::Path;
 
@@ -13,15 +14,41 @@ pub(crate) struct PartMeta {
     pub(crate) total_len: u64,
     pub(crate) chunk_size: u64,
     pub(crate) completed: Vec<bool>,
+    /// Optional remote resource fingerprint (ETag / Last-Modified / canonical URL)
+    /// to prevent mixing chunks across different upstream files of identical length.
+    pub(crate) fingerprint: Option<String>,
 }
 
 impl PartMeta {
+    #[allow(dead_code)]
     pub(crate) fn new(total_len: u64, chunk_size: u64) -> Self {
-        let count = total_len.div_ceil(chunk_size) as usize;
+        Self::with_fingerprint(total_len, chunk_size, None)
+    }
+
+    pub(crate) fn with_fingerprint(
+        total_len: u64,
+        chunk_size: u64,
+        fingerprint: Option<String>,
+    ) -> Self {
+        let safe_chunk = chunk_size.max(1);
+        let count = total_len.div_ceil(safe_chunk) as usize;
         Self {
             total_len,
-            chunk_size,
+            chunk_size: safe_chunk,
             completed: vec![false; count],
+            fingerprint,
+        }
+    }
+
+    pub(crate) fn matches_resume(&self, total_len: u64, fingerprint: Option<&str>) -> bool {
+        if self.total_len != total_len {
+            return false;
+        }
+        match (self.fingerprint.as_deref(), fingerprint) {
+            (Some(saved), Some(current)) => saved == current,
+            // If either side has no fingerprint (e.g. legacy v1 meta or server omitted headers),
+            // allow resume when total_len matches.
+            _ => true,
         }
     }
 
@@ -29,9 +56,9 @@ impl PartMeta {
         let mut bytes = 0u64;
         for (idx, done) in self.completed.iter().enumerate() {
             if *done {
-                let start = (idx as u64) * self.chunk_size;
-                let end = (start + self.chunk_size).min(self.total_len);
-                bytes += end.saturating_sub(start);
+                let start = (idx as u64).saturating_mul(self.chunk_size);
+                let end = start.saturating_add(self.chunk_size).min(self.total_len);
+                bytes = bytes.saturating_add(end.saturating_sub(start));
             }
         }
         bytes
@@ -43,17 +70,42 @@ impl PartMeta {
             .iter()
             .map(|&b| if b { '1' } else { '0' })
             .collect();
-        format!("v1\n{}\n{}\n{}\n", self.total_len, self.chunk_size, bits)
+        match self.fingerprint.as_deref() {
+            Some(fp) => {
+                let clean_fp = fp.replace(['\r', '\n'], "");
+                format!(
+                    "v2\n{}\n{}\n{}\n{}\n",
+                    self.total_len, self.chunk_size, clean_fp, bits
+                )
+            }
+            None => format!("v1\n{}\n{}\n{}\n", self.total_len, self.chunk_size, bits),
+        }
     }
 
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         let mut lines = raw.lines();
-        if lines.next()? != "v1" {
-            return None;
-        }
-        let total_len: u64 = lines.next()?.trim().parse().ok()?;
-        let chunk_size: u64 = lines.next()?.trim().parse().ok()?;
-        let bits = lines.next()?.trim();
+        let version = lines.next()?;
+        let (total_len, chunk_size, fingerprint, bits) = match version {
+            "v1" => {
+                let total_len: u64 = lines.next()?.trim().parse().ok()?;
+                let chunk_size: u64 = lines.next()?.trim().parse().ok()?;
+                let bits = lines.next()?.trim();
+                (total_len, chunk_size, None, bits)
+            }
+            "v2" => {
+                let total_len: u64 = lines.next()?.trim().parse().ok()?;
+                let chunk_size: u64 = lines.next()?.trim().parse().ok()?;
+                let fp = lines.next()?.trim();
+                let fingerprint = if fp.is_empty() {
+                    None
+                } else {
+                    Some(fp.to_string())
+                };
+                let bits = lines.next()?.trim();
+                (total_len, chunk_size, fingerprint, bits)
+            }
+            _ => return None,
+        };
         if total_len == 0 || chunk_size == 0 {
             return None;
         }
@@ -73,6 +125,7 @@ impl PartMeta {
             total_len,
             chunk_size,
             completed,
+            fingerprint,
         })
     }
 
@@ -83,5 +136,27 @@ impl PartMeta {
 
     pub(crate) async fn save(&self, meta_path: &Path) -> PluginResult<()> {
         atomic_write_file(meta_path, self.serialize().as_bytes()).await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_zero_chunk_size_without_panicking() {
+        let m = PartMeta::new(100, 0);
+        assert_eq!(m.chunk_size, 1);
+        assert_eq!(m.completed.len(), 100);
+    }
+
+    #[test]
+    fn v2_fingerprint_roundtrip_and_mismatch_rejection() {
+        let m = PartMeta::with_fingerprint(2048, 1024, Some("etag:abc123".to_string()));
+        let parsed = PartMeta::parse(&m.serialize()).expect("valid v2 meta");
+        assert_eq!(parsed.fingerprint.as_deref(), Some("etag:abc123"));
+        assert!(parsed.matches_resume(2048, Some("etag:abc123")));
+        assert!(!parsed.matches_resume(2048, Some("etag:different")));
     }
 }

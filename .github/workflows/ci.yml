@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -17,7 +18,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            asset_name: mh-linux-x86_64.zip
+            bin_name: mh
+          - os: windows-latest
+            asset_name: mh-windows-x86_64.zip
+            bin_name: mh.exe
+          - os: macos-latest
+            asset_name: mh-macos-aarch64.zip
+            bin_name: mh
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,17 +39,74 @@ jobs:
       - name: Clippy (strict)
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
-        run: cargo test
+        run: cargo test --workspace
       - name: Release build
         run: cargo build --release
-      - name: Upload release binaries
+      - name: Package release zip
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            powershell -NoProfile -Command "Compress-Archive -Path 'target/release/${{ matrix.bin_name }}' -DestinationPath 'dist/${{ matrix.asset_name }}' -Force"
+          else
+            zip -j "dist/${{ matrix.asset_name }}" "target/release/${{ matrix.bin_name }}"
+          fi
+      - name: Upload release archive
         uses: actions/upload-artifact@v4
         with:
           name: mediahub-rs-${{ matrix.os }}
-          path: |
-            target/release/mh
-            target/release/mh.exe
-            target/release/mh-launcher
-            target/release/mh-launcher.exe
+          path: dist/${{ matrix.asset_name }}
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Verify archives and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd artifacts
+          ls -la
+          test -f mh-linux-x86_64.zip
+          test -f mh-windows-x86_64.zip
+          test -f mh-macos-aarch64.zip
+          sha256sum mh-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        if: env.RELEASE_ED25519_PKCS8_B64 != ''
+        env:
+          RELEASE_ED25519_PKCS8_B64: ${{ secrets.RELEASE_ED25519_PKCS8_B64 }}
+        shell: bash
+        run: |
+          python3 - << 'PY'
+          import base64, os, subprocess, tempfile
+          key_der = base64.b64decode(os.environ["RELEASE_ED25519_PKCS8_B64"])
+          with tempfile.NamedTemporaryFile(delete=False) as kf:
+              kf.write(key_der)
+              kf_path = kf.name
+          sig = subprocess.check_output([
+              "openssl", "pkeyutl", "-sign", "-rawin",
+              "-inkey", kf_path, "-keyform", "DER",
+              "-in", "artifacts/SHA256SUMS.txt"
+          ])
+          os.unlink(kf_path)
+          with open("artifacts/SHA256SUMS.txt.sig", "w") as out:
+              out.write(base64.b64encode(sig).decode("ascii") + "\n")
+          PY
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/mh-*.zip
+            artifacts/SHA256SUMS.txt
+            artifacts/SHA256SUMS.txt.sig
+          fail_on_unmatched_files: false
+          prerelease: ${{ contains(github.ref_name, '-') }}

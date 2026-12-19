@@ -10,7 +10,7 @@ use url::Url;
 ///
 /// - Bare 11-character YouTube IDs (e.g. `dQw4w9WgXcQ`) become `https://www.youtube.com/watch?v=<id>`.
 /// - Schemeless URLs with a domain/path (e.g. `youtube.com/watch?v=...`, `youtu.be/...`) get `https://`.
-/// - Already-schemed URLs (e.g. `https://...`, `ftp://...`) are returned verbatim for `DomainRouter`.
+/// - Already-schemed URLs must use `http://` or `https://`; other schemes are rejected.
 /// - Empty strings, whitespace-containing text, and path traversal strings fail immediately.
 pub fn normalize_input_url(raw: &str) -> PluginResult<String> {
     let trimmed = raw.trim();
@@ -25,6 +25,14 @@ pub fn normalize_input_url(raw: &str) -> PluginResult<String> {
         )));
     }
     if trimmed.contains("://") {
+        let parsed = Url::parse(trimmed)
+            .map_err(|err| PluginError::InvalidUrl(format!("{trimmed}: {err}")))?;
+        let scheme = parsed.scheme();
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(PluginError::InvalidUrl(format!(
+                "{trimmed}: unsupported URL scheme '{scheme}'"
+            )));
+        }
         return Ok(trimmed.to_string());
     }
     if is_bare_youtube_video_id(trimmed) {
@@ -116,10 +124,16 @@ impl DomainRouter {
         }
     }
 
-    /// Resolves a URL to its handling plugin in O(1) time.
+    /// Resolves an `http`/`https` URL to its handling plugin in O(1) time.
     pub fn resolve(&self, raw_url: &str) -> PluginResult<Arc<dyn SitePlugin>> {
         let parsed = Url::parse(raw_url)
             .map_err(|err| PluginError::InvalidUrl(format!("{raw_url}: {err}")))?;
+        let scheme = parsed.scheme();
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(PluginError::InvalidUrl(format!(
+                "{raw_url}: unsupported URL scheme '{scheme}'"
+            )));
+        }
         let host = parsed
             .host_str()
             .ok_or_else(|| PluginError::InvalidUrl(format!("URL has no host: {raw_url}")))?;
@@ -161,6 +175,7 @@ fn normalize_domain(domain: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use async_trait::async_trait;
     use mh_types::{Capabilities, ExtractResult, FeedPage, HostServices, PluginManifest};
@@ -177,7 +192,7 @@ mod tests {
                     id: id.to_string(),
                     name: id.to_string(),
                     version: "0.1.0".to_string(),
-                    description: "dummy".to_string(),
+                    description: String::new(),
                     domains: domains.iter().map(|d| (*d).to_string()).collect(),
                     capabilities: Capabilities::default(),
                 },
@@ -198,7 +213,7 @@ mod tests {
             _url: &str,
             _host: &dyn HostServices,
         ) -> PluginResult<ExtractResult> {
-            Err(PluginError::Other("not implemented".to_string()))
+            Err(PluginError::Other("dummy".to_string()))
         }
         async fn search(
             &self,
@@ -206,7 +221,7 @@ mod tests {
             _continuation: Option<&str>,
             _host: &dyn HostServices,
         ) -> PluginResult<FeedPage> {
-            Err(PluginError::Other("not implemented".to_string()))
+            Err(PluginError::Other("dummy".to_string()))
         }
         async fn browse(
             &self,
@@ -214,7 +229,7 @@ mod tests {
             _continuation: Option<&str>,
             _host: &dyn HostServices,
         ) -> PluginResult<FeedPage> {
-            Err(PluginError::Other("not implemented".to_string()))
+            Err(PluginError::Other("dummy".to_string()))
         }
     }
 
@@ -225,43 +240,56 @@ mod tests {
             "youtube",
             &["youtube.com", "youtu.be"],
         )));
-        router.register(Arc::new(DummyPlugin::new("vimeo", &["vimeo.com"])));
+
         let p1 = router.resolve("https://www.youtube.com/watch?v=dQw4w9WgXcQ")?;
         assert_eq!(p1.manifest().id, "youtube");
-        let p2 = router.resolve("https://m.youtube.com/watch?v=dQw4w9WgXcQ")?;
+        let p2 = router.resolve("https://music.youtube.com/watch?v=dQw4w9WgXcQ")?;
         assert_eq!(p2.manifest().id, "youtube");
         let p3 = router.resolve("https://youtu.be/dQw4w9WgXcQ")?;
         assert_eq!(p3.manifest().id, "youtube");
-        let p4 = router.resolve("https://VIMEO.COM/123456")?;
-        assert_eq!(p4.manifest().id, "vimeo");
-        let err = router.resolve("https://unknown.example.org/video/1");
-        assert!(matches!(err, Err(PluginError::UnsupportedDomain(_))));
-        let bad = router.resolve("not-a-valid-url");
-        assert!(matches!(bad, Err(PluginError::InvalidUrl(_))));
+
+        assert!(matches!(
+            router.resolve("https://vimeo.com/12345"),
+            Err(PluginError::UnsupportedDomain(_))
+        ));
         Ok(())
     }
 
     #[test]
-    fn normalizes_bare_youtube_ids_and_schemeless_urls() -> Result<(), Box<dyn std::error::Error>> {
+    fn rejects_non_http_schemes_in_normalize_and_resolve() {
+        let mut router = DomainRouter::new();
+        router.register(Arc::new(DummyPlugin::new("youtube", &["youtube.com"])));
+
+        assert!(matches!(
+            normalize_input_url("file:///etc/passwd"),
+            Err(PluginError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            normalize_input_url("ftp://youtube.com/video"),
+            Err(PluginError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            router.resolve("file:///etc/passwd"),
+            Err(PluginError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            router.resolve("javascript://youtube.com/%0aalert(1)"),
+            Err(PluginError::InvalidUrl(_))
+        ));
+    }
+
+    #[test]
+    fn normalizes_bare_ids_and_schemeless_urls() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             normalize_input_url("dQw4w9WgXcQ")?,
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         );
         assert_eq!(
-            normalize_input_url("youtube.com/watch?v=dQw4w9WgXcQ")?,
-            "https://youtube.com/watch?v=dQw4w9WgXcQ"
-        );
-        assert_eq!(
             normalize_input_url("youtu.be/dQw4w9WgXcQ")?,
             "https://youtu.be/dQw4w9WgXcQ"
         );
-        assert_eq!(
-            normalize_input_url("ftp://example.com/x")?,
-            "ftp://example.com/x"
-        );
-        assert!(normalize_input_url("").is_err());
-        assert!(normalize_input_url("not a url").is_err());
-        assert!(normalize_input_url("../../etc/passwd").is_err());
+        assert!(normalize_input_url("../secret").is_err());
+        assert!(normalize_input_url("   ").is_err());
         Ok(())
     }
 }

@@ -1,5 +1,6 @@
 //! HLS master/media playlist resolution and concurrent fragment streaming with
-//! fMP4 init segment support and per-fragment retries.
+//! demuxed `#EXT-X-MEDIA:TYPE=AUDIO` muxing, fMP4 init segment support, RAII
+//! temp-file cleanup on cancellation, incremental disk reclamation, and retries.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::StreamExt;
-use mh_core::{parse_m3u8, HlsPlaylist};
+use mh_core::{parse_m3u8, HlsPlaylist, HlsVariant, MediaPlaylist};
 use mh_types::{MediaFormat, PluginError, PluginResult};
 use reqwest::header::HeaderMap;
 use tokio::fs;
@@ -17,11 +18,32 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 use tracing::warn;
 
+use crate::mux::{mux_video_audio_with_extras, MuxExtras};
 use crate::progress::{DownloadPhase, DownloadProgress};
 
 use super::io::{make_meta_path, make_part_path, validate_and_commit_part};
 use super::range::{chunk_backoff, is_retryable_chunk_error};
 use super::{emit_phase, emit_progress, Downloader, MAX_CHUNK_RETRIES};
+
+/// RAII cleanup guard ensuring temporary `.frag.*` and intermediate video/audio
+/// HLS files are removed even when the download future is canceled/dropped.
+struct FragFilesGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl FragFilesGuard {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths }
+    }
+}
+
+impl Drop for FragFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
 
 impl Downloader {
     pub(crate) async fn download_hls_format(
@@ -39,55 +61,180 @@ impl Downloader {
         let fetch_playlist = |playlist_url: String, hdrs: HeaderMap| {
             let client = client.clone();
             async move {
-                let resp = client
-                    .get(&playlist_url)
-                    .headers(hdrs)
-                    .send()
-                    .await
-                    .map_err(|err| PluginError::Network {
-                        message: format!("HLS playlist request failed: {err}"),
-                        status: err.status().map(|s| s.as_u16()),
-                        retryable: true,
-                    })?;
-                if !resp.status().is_success() {
-                    return Err(PluginError::Network {
-                        message: format!("HLS playlist returned HTTP {}", resp.status()),
-                        status: Some(resp.status().as_u16()),
-                        retryable: resp.status().as_u16() >= 500 || resp.status().as_u16() == 429,
-                    });
-                }
-                let final_url = resp.url().to_string();
-                let text = resp.text().await.map_err(|err| PluginError::Network {
-                    message: format!("HLS playlist body read failed: {err}"),
-                    status: None,
-                    retryable: true,
-                })?;
-                parse_m3u8(&text, &final_url)
-            }
-        };
-
-        let media = match fetch_playlist(format.url.clone(), headers.clone()).await? {
-            HlsPlaylist::Media(m) => m,
-            HlsPlaylist::Master(master) => {
-                let best = master
-                    .variants
-                    .iter()
-                    .max_by_key(|v| (v.height.unwrap_or(0), v.bandwidth))
-                    .ok_or_else(|| PluginError::Unavailable {
-                        reason: "HLS master playlist contained no selectable variants".to_string(),
-                    })?;
-                match fetch_playlist(best.url.clone(), headers).await? {
-                    HlsPlaylist::Media(m) => m,
-                    HlsPlaylist::Master(_) => {
-                        return Err(PluginError::Parse {
-                            context: "resolve HLS variant".to_string(),
-                            message: "nested master playlist is not supported".to_string(),
-                        });
+                let mut attempt: u32 = 0;
+                loop {
+                    let res: PluginResult<HlsPlaylist> = async {
+                        let resp = client
+                            .get(&playlist_url)
+                            .headers(hdrs.clone())
+                            .send()
+                            .await
+                            .map_err(|err| PluginError::Network {
+                                message: format!("HLS playlist request failed: {err}"),
+                                status: err.status().map(|s| s.as_u16()),
+                                retryable: true,
+                            })?;
+                        if !resp.status().is_success() {
+                            return Err(PluginError::Network {
+                                message: format!("HLS playlist returned HTTP {}", resp.status()),
+                                status: Some(resp.status().as_u16()),
+                                retryable: resp.status().as_u16() >= 500
+                                    || resp.status().as_u16() == 429,
+                            });
+                        }
+                        let final_url = resp.url().to_string();
+                        let text = resp.text().await.map_err(|err| PluginError::Network {
+                            message: format!("HLS playlist body read failed: {err}"),
+                            status: None,
+                            retryable: true,
+                        })?;
+                        parse_m3u8(&text, &final_url)
+                    }
+                    .await;
+                    match res {
+                        Ok(pl) => return Ok(pl),
+                        Err(err)
+                            if is_retryable_chunk_error(&err) && attempt < MAX_CHUNK_RETRIES =>
+                        {
+                            let delay = chunk_backoff(attempt);
+                            warn!(
+                                url = %playlist_url,
+                                attempt,
+                                delay_ms = delay.as_millis() as u64,
+                                error = %err,
+                                "HLS playlist fetch failed transiently; retrying"
+                            );
+                            tokio::time::sleep(delay).await;
+                            attempt += 1;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
         };
 
+        let (media, demuxed_audio_playlist): (MediaPlaylist, Option<MediaPlaylist>) =
+            match fetch_playlist(format.url.clone(), headers.clone()).await? {
+                HlsPlaylist::Media(m) => (m, None),
+                HlsPlaylist::Master(master) => {
+                    let best =
+                        select_master_variant(&master.variants, format).ok_or_else(|| {
+                            PluginError::Unavailable {
+                                reason: "HLS master playlist contained no selectable variants"
+                                    .to_string(),
+                            }
+                        })?;
+
+                    let video_media =
+                        match fetch_playlist(best.url.clone(), headers.clone()).await? {
+                            HlsPlaylist::Media(m) => m,
+                            HlsPlaylist::Master(_) => {
+                                return Err(PluginError::Parse {
+                                    context: "resolve HLS variant".to_string(),
+                                    message: "nested master playlist is not supported".to_string(),
+                                });
+                            }
+                        };
+
+                    // Resolve demuxed #EXT-X-MEDIA:TYPE=AUDIO track if referenced by variant.
+                    let audio_media = if let Some(ref group_id) = best.audio_group {
+                        let audio_track = master
+                            .media_tracks
+                            .iter()
+                            .filter(|t| {
+                                t.media_type.eq_ignore_ascii_case("AUDIO")
+                                    && t.group_id == *group_id
+                                    && t.url.is_some()
+                            })
+                            .max_by_key(|t| (t.is_default, t.channels.unwrap_or(0)));
+                        let Some(track) = audio_track else {
+                            return Err(PluginError::Unavailable {
+                                reason: format!(
+                                    "HLS variant references audio group '{group_id}' but no downloadable AUDIO rendition was found"
+                                ),
+                            });
+                        };
+                        let audio_url =
+                            track.url.clone().ok_or_else(|| PluginError::Unavailable {
+                                reason: format!("HLS audio group '{group_id}' missing URI"),
+                            })?;
+                        match fetch_playlist(audio_url, headers).await? {
+                            HlsPlaylist::Media(m) => Some(m),
+                            HlsPlaylist::Master(_) => {
+                                return Err(PluginError::Parse {
+                                    context: "resolve HLS audio rendition".to_string(),
+                                    message:
+                                        "nested master playlist in audio rendition is not supported"
+                                            .to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    (video_media, audio_media)
+                }
+            };
+
+        if let Some(audio_pl) = demuxed_audio_playlist {
+            let pid = std::process::id();
+            let video_tmp = PathBuf::from(format!("{}.hlsvid.{pid}.mp4", dest_path.display()));
+            let audio_tmp = PathBuf::from(format!("{}.hlsaud.{pid}.m4a", dest_path.display()));
+            let _guard = FragFilesGuard::new(vec![video_tmp.clone(), audio_tmp.clone()]);
+
+            self.download_media_playlist(
+                media,
+                &format.headers,
+                send_cookies,
+                &video_tmp,
+                &format!("{label} (video)"),
+                progress_tx.clone(),
+            )
+            .await?;
+            self.download_media_playlist(
+                audio_pl,
+                &format.headers,
+                send_cookies,
+                &audio_tmp,
+                &format!("{label} (audio)"),
+                progress_tx.clone(),
+            )
+            .await?;
+
+            emit_phase(&progress_tx, label, DownloadPhase::Muxing, 0, None);
+            mux_video_audio_with_extras(
+                &self.options.ffmpeg_bin,
+                &video_tmp,
+                &audio_tmp,
+                dest_path,
+                &MuxExtras::default(),
+                None,
+            )
+            .await?;
+            return Ok(dest_path.to_path_buf());
+        }
+
+        self.download_media_playlist(
+            media,
+            &format.headers,
+            send_cookies,
+            dest_path,
+            label,
+            progress_tx,
+        )
+        .await
+    }
+
+    async fn download_media_playlist(
+        &self,
+        media: MediaPlaylist,
+        extra_headers: &BTreeMap<String, String>,
+        send_cookies: bool,
+        dest_path: &Path,
+        label: &str,
+        progress_tx: Option<mpsc::Sender<DownloadProgress>>,
+    ) -> PluginResult<PathBuf> {
         if let Some(method) = media.encrypted_method.as_deref() {
             return Err(PluginError::Unavailable {
                 reason: format!(
@@ -108,7 +255,7 @@ impl Downloader {
         let container_check = if is_fmp4 { "mp4" } else { "hls" };
         self.download_fragments_with_options(
             &fragment_urls,
-            &format.headers,
+            extra_headers,
             send_cookies,
             Some(container_check),
             dest_path,
@@ -120,7 +267,7 @@ impl Downloader {
 
     /// Downloads ordered fragment URLs concurrently with per-fragment retries,
     /// streaming directly to disk and concatenating without full-fragment RAM buffering.
-    /// Cleans up all temporary `.frag.*` files on both success and failure.
+    /// Cleans up all temporary `.frag.*` files on success, failure, and task cancellation.
     pub async fn download_fragments(
         &self,
         fragment_urls: &[String],
@@ -167,26 +314,22 @@ impl Downloader {
             .map(|idx| PathBuf::from(format!("{}.frag.{pid}.{idx}", part_path.display())))
             .collect();
 
-        let result = self
-            .run_fragments_inner(
-                fragment_urls,
-                &frag_paths,
-                extra_headers,
-                send_cookies,
-                container_override,
-                &part_path,
-                &meta_path,
-                dest_path,
-                label,
-                progress_tx,
-            )
-            .await;
+        // RAII guard ensures `.frag.*` cleanup runs even on future drop/cancellation.
+        let _frag_guard = FragFilesGuard::new(frag_paths.clone());
 
-        // Always clean up temporary fragment files, even on partial failure.
-        for frag in &frag_paths {
-            let _ = fs::remove_file(frag).await;
-        }
-        result
+        self.run_fragments_inner(
+            fragment_urls,
+            &frag_paths,
+            extra_headers,
+            send_cookies,
+            container_override,
+            &part_path,
+            &meta_path,
+            dest_path,
+            label,
+            progress_tx,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -310,12 +453,15 @@ impl Downloader {
         }
         parts.sort_by_key(|(idx, _)| *idx);
 
-        // Stream fragments sequentially into `.part` using bounded kernel/async copy.
+        // Stream fragments sequentially into `.part` and delete each `.frag.*` immediately
+        // after copy to avoid 2x peak disk space usage on weak PCs/phones.
         let mut out = fs::File::create(part_path).await?;
         let mut total_written = 0u64;
         for (_, frag) in &parts {
             let mut reader = fs::File::open(frag).await?;
             let copied = tokio::io::copy(&mut reader, &mut out).await?;
+            drop(reader);
+            let _ = fs::remove_file(frag).await;
             total_written += copied;
         }
         out.flush().await?;
@@ -336,4 +482,31 @@ impl Downloader {
         .await?;
         Ok(dest_path.to_path_buf())
     }
+}
+
+/// Selects the best HLS master variant honoring the requested target height
+/// (when present on `format`) and avoiding AV1 when the format is non-AV1.
+fn select_master_variant<'a>(
+    variants: &'a [HlsVariant],
+    format: &MediaFormat,
+) -> Option<&'a HlsVariant> {
+    if variants.is_empty() {
+        return None;
+    }
+    let want_av1 = format
+        .video_codec
+        .as_deref()
+        .is_some_and(|c| c.to_ascii_lowercase().starts_with("av01"));
+    let target_h = format.height;
+
+    variants.iter().max_by_key(|v| {
+        let h = v.height.unwrap_or(0);
+        let is_av1 = v
+            .codecs
+            .as_deref()
+            .is_some_and(|c| c.to_ascii_lowercase().contains("av01"));
+        let codec_ok = want_av1 || !is_av1;
+        let within_target = target_h.map(|th| h <= th).unwrap_or(true);
+        (within_target, codec_ok, h, v.bandwidth)
+    })
 }

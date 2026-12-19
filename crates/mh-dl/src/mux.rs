@@ -5,12 +5,56 @@
 
 use mh_types::{classify_io_error, Chapter, PluginError, PluginResult};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tracing::debug;
 
+use crate::downloader::io::replace_file_atomic;
+
 static MUX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
+const DEFAULT_FFMPEG_TIMEOUT_SECS: u64 = 3600;
+
+struct TempFilesGuard {
+    paths: Vec<PathBuf>,
+    disarmed: bool,
+}
+
+impl TempFilesGuard {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            disarmed: false,
+        }
+    }
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            for p in &self.paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn sanitize_ffmpeg_input_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if raw.starts_with('-') {
+        format!("./{raw}")
+    } else {
+        raw
+    }
+}
 
 /// Target output container requested via `--merge-format`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -292,6 +336,8 @@ pub async fn mux_video_audio_with_extras(
     let effective_chapters = clip_chapters_for_section(&extras.chapters, extras.section);
     let ffmeta_path =
         write_chapters_ffmeta(output_path, &effective_chapters, duration_secs).await?;
+    let mut tmp_guard = TempFilesGuard::new(vec![tmp_path.clone()]);
+    let meta_guard = TempFilesGuard::new(ffmeta_path.iter().cloned().collect());
     let args = build_ffmpeg_args(
         &[video_path, audio_path],
         &extras.subtitles,
@@ -304,9 +350,10 @@ pub async fn mux_video_audio_with_extras(
     );
 
     let res = run_ffmpeg_and_commit(ffmpeg_bin, &args, &tmp_path, output_path).await;
-    if let Some(meta) = ffmeta_path {
-        let _ = fs::remove_file(meta).await;
+    if res.is_ok() {
+        tmp_guard.disarm();
     }
+    drop(meta_guard);
     res
 }
 
@@ -326,6 +373,8 @@ pub async fn remux_single_with_extras(
     let effective_chapters = clip_chapters_for_section(&extras.chapters, extras.section);
     let ffmeta_path =
         write_chapters_ffmeta(output_path, &effective_chapters, duration_secs).await?;
+    let mut tmp_guard = TempFilesGuard::new(vec![tmp_path.clone()]);
+    let meta_guard = TempFilesGuard::new(ffmeta_path.iter().cloned().collect());
     let is_audio_only_ext = output_path
         .extension()
         .and_then(|e| e.to_str())
@@ -347,9 +396,10 @@ pub async fn remux_single_with_extras(
     );
 
     let res = run_ffmpeg_and_commit(ffmpeg_bin, &args, &tmp_path, output_path).await;
-    if let Some(meta) = ffmeta_path {
-        let _ = fs::remove_file(meta).await;
+    if res.is_ok() {
+        tmp_guard.disarm();
     }
+    drop(meta_guard);
     res
 }
 
@@ -422,8 +472,9 @@ pub fn build_ffmetadata_chapters(chapters: &[Chapter], total_duration_secs: Opti
             .end_secs
             .or_else(|| chapters.get(idx + 1).map(|next| next.start_secs))
             .or(total_duration_secs)
-            .unwrap_or(ch.start_secs + 1);
-        let end_ms = (end_secs.max(ch.start_secs).saturating_mul(1000)).max(start_ms + 1);
+            .unwrap_or_else(|| ch.start_secs.saturating_add(1));
+        let end_ms =
+            (end_secs.max(ch.start_secs).saturating_mul(1000)).max(start_ms.saturating_add(1));
         out.push_str("[CHAPTER]\nTIMEBASE=1/1000\n");
         use std::fmt::Write as _;
         let _ = writeln!(&mut out, "START={start_ms}");
@@ -461,27 +512,35 @@ fn build_ffmpeg_args(
     output_path: &Path,
 ) -> Vec<String> {
     let mut args = vec![
+        "-nostdin".to_string(),
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file,pipe".to_string(),
         "-y".to_string(),
     ];
 
+    let start_ss = section.and_then(|sec| sec.start_secs);
     for input in media_inputs {
+        if let Some(start) = start_ss {
+            args.push("-ss".to_string());
+            args.push(format_ffmpeg_time(start));
+        }
         args.push("-i".to_string());
-        args.push(input.display().to_string());
+        args.push(sanitize_ffmpeg_input_path(input));
     }
 
     let first_sub_idx = media_inputs.len();
     for sub in subtitles {
         args.push("-i".to_string());
-        args.push(sub.path.display().to_string());
+        args.push(sanitize_ffmpeg_input_path(&sub.path));
     }
 
     let ffmeta_idx = ffmeta_path.map(|meta| {
         let idx = first_sub_idx + subtitles.len();
         args.push("-i".to_string());
-        args.push(meta.display().to_string());
+        args.push(sanitize_ffmpeg_input_path(meta));
         idx
     });
 
@@ -525,6 +584,10 @@ fn build_ffmpeg_args(
                 || ext.eq_ignore_ascii_case("mov")
                 || ext.eq_ignore_ascii_case("m4a")
         });
+    let is_webm = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("webm"));
 
     if subtitles.is_empty()
         && audio_codec == AudioCodecChoice::Copy
@@ -537,11 +600,19 @@ fn build_ffmpeg_args(
         if !audio_only_output {
             args.push("-c:v".to_string());
             if section.is_some() {
-                args.push("libx264".to_string());
-                args.push("-preset".to_string());
-                args.push("veryfast".to_string());
-                args.push("-crf".to_string());
-                args.push("18".to_string());
+                if is_webm {
+                    args.push("libvpx-vp9".to_string());
+                    args.push("-crf".to_string());
+                    args.push("30".to_string());
+                    args.push("-b:v".to_string());
+                    args.push("0".to_string());
+                } else {
+                    args.push("libx264".to_string());
+                    args.push("-preset".to_string());
+                    args.push("veryfast".to_string());
+                    args.push("-crf".to_string());
+                    args.push("18".to_string());
+                }
             } else {
                 args.push("copy".to_string());
             }
@@ -578,6 +649,8 @@ fn build_ffmpeg_args(
             args.push("-c:s".to_string());
             if is_mp4 {
                 args.push("mov_text".to_string());
+            } else if is_webm {
+                args.push("webvtt".to_string());
             } else {
                 args.push("copy".to_string());
             }
@@ -594,10 +667,6 @@ fn build_ffmpeg_args(
     }
 
     if let Some(sec) = section {
-        if let Some(start) = sec.start_secs {
-            args.push("-ss".to_string());
-            args.push(format_ffmpeg_time(start));
-        }
         if let Some(end) = sec.end_secs {
             let dur = (end - sec.start_secs.unwrap_or(0.0)).max(0.0);
             args.push("-t".to_string());
@@ -652,6 +721,15 @@ pub fn normalize_ffmpeg_lang(raw: &str) -> String {
     }
 }
 
+fn ffmpeg_timeout() -> Duration {
+    let secs = std::env::var("MEDIAHUB_FFMPEG_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_FFMPEG_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
 async fn run_ffmpeg_and_commit(
     ffmpeg_bin: &str,
     args: &[String],
@@ -659,7 +737,13 @@ async fn run_ffmpeg_and_commit(
     output_path: &Path,
 ) -> PluginResult<()> {
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(args);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
 
     debug!(
         ffmpeg_bin,
@@ -668,7 +752,7 @@ async fn run_ffmpeg_and_commit(
         "invoking ffmpeg for atomic stream muxing"
     );
 
-    let output = cmd.output().await.map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             PluginError::Other(format!(
                 "ffmpeg executable '{ffmpeg_bin}' not found in PATH; install ffmpeg or set --ffmpeg"
@@ -678,9 +762,44 @@ async fn run_ffmpeg_and_commit(
         }
     })?;
 
-    if !output.status.success() {
+    let stderr_handle = child.stderr.take().map(|mut stderr_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stderr_pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_FFMPEG_STDERR_BYTES {
+                    let take = (MAX_FFMPEG_STDERR_BYTES - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            buf
+        })
+    });
+
+    let timeout_dur = ffmpeg_timeout();
+    let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
+        Ok(res) => res.map_err(classify_io_error)?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = fs::remove_file(tmp_path).await;
+            return Err(PluginError::Other(format!(
+                "ffmpeg mux timed out after {}s",
+                timeout_dur.as_secs()
+            )));
+        }
+    };
+
+    let stderr_bytes = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    if !status.success() {
         let _ = fs::remove_file(tmp_path).await;
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let lower = stderr.to_ascii_lowercase();
         if lower.contains("no space left")
             || lower.contains("file too large")
@@ -692,22 +811,18 @@ async fn run_ffmpeg_and_commit(
         }
         return Err(PluginError::Other(format!(
             "ffmpeg mux failed (exit {:?}): {}",
-            output.status.code(),
+            status.code(),
             stderr.trim()
         )));
     }
 
-    // Atomically commit temp mux file to final destination (with Windows overwrite fallback).
-    if let Err(first_err) = fs::rename(tmp_path, output_path).await {
-        let _ = fs::remove_file(output_path).await;
-        if let Err(second_err) = fs::rename(tmp_path, output_path).await {
-            let _ = fs::remove_file(tmp_path).await;
-            return Err(PluginError::Other(format!(
-                "failed committing muxed output {} to {} ({first_err}; retry: {second_err})",
-                tmp_path.display(),
-                output_path.display()
-            )));
-        }
+    if let Err(err) = replace_file_atomic(tmp_path, output_path).await {
+        let _ = fs::remove_file(tmp_path).await;
+        return Err(PluginError::Other(format!(
+            "failed committing muxed output {} to {}: {err}",
+            tmp_path.display(),
+            output_path.display()
+        )));
     }
     Ok(())
 }
@@ -733,6 +848,7 @@ fn make_atomic_mux_tmp_path(output_path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -887,5 +1003,47 @@ mod tests {
         assert_eq!(normalize_ffmpeg_lang("es-419"), "spa");
         assert_eq!(normalize_ffmpeg_lang("fra"), "fra");
         assert_eq!(normalize_ffmpeg_lang("xx-unknown"), "und");
+    }
+
+    #[test]
+    fn mux_args_hardening_and_webm_compat() {
+        let args = build_ffmpeg_args(
+            &[Path::new("-leading-dash.mp4")],
+            &[EmbedSubtitle {
+                path: Path::new("-sub.srt").to_path_buf(),
+                lang: "en".to_string(),
+                title: None,
+            }],
+            None,
+            AudioCodecChoice::Opus,
+            Some(TimeSection {
+                start_secs: Some(90.0),
+                end_secs: Some(120.0),
+            }),
+            false,
+            Path::new("out.tmp.webm"),
+            Path::new("out.webm"),
+        );
+        assert!(args.iter().any(|a| a == "-nostdin"));
+        assert!(args.iter().any(|a| a == "-protocol_whitelist"));
+        assert!(args.iter().any(|a| a == "./-leading-dash.mp4"));
+        assert!(args.iter().any(|a| a == "./-sub.srt"));
+        let ss_pos = args.iter().position(|a| a == "-ss").unwrap();
+        let i_pos = args.iter().position(|a| a == "-i").unwrap();
+        assert!(ss_pos < i_pos, "-ss must precede -i for fast input seeking");
+        assert!(args.iter().any(|a| a == "libvpx-vp9"));
+        assert!(args.iter().any(|a| a == "webvtt"));
+    }
+
+    #[test]
+    fn ffmetadata_handles_extreme_chapter_timestamps_without_overflow() {
+        let ch = vec![Chapter {
+            title: "End".to_string(),
+            start_secs: u64::MAX,
+            end_secs: None,
+        }];
+        let meta = build_ffmetadata_chapters(&ch, None);
+        assert!(meta.contains("START="));
+        assert!(meta.contains("END="));
     }
 }

@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use mh_types::{classify_io_error, PluginError, PluginResult};
 use tokio::fs;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::META_TMP_SEQ;
 
@@ -22,6 +22,53 @@ const MAX_FILENAME_CHARS: usize = 120;
 /// multibyte Arabic, CJK, or emoji titles.
 const MAX_FILENAME_UTF8_BYTES: usize = 180;
 
+pub(crate) async fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let src_owned = src.to_path_buf();
+        let dst_owned = dst.to_path_buf();
+        tokio::task::spawn_blocking(move || replace_file_windows(&src_owned, &dst_owned))
+            .await
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))?
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst).await
+    }
+}
+
+#[cfg(windows)]
+fn replace_file_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 pub(crate) async fn atomic_write_file(dest_path: &Path, bytes: &[u8]) -> PluginResult<()> {
     let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = PathBuf::from(format!(
@@ -30,16 +77,19 @@ pub(crate) async fn atomic_write_file(dest_path: &Path, bytes: &[u8]) -> PluginR
         std::process::id(),
         seq
     ));
-    if let Err(err) = fs::write(&tmp_path, bytes).await {
+    let write_res = async {
+        let mut f = fs::File::create(&tmp_path).await?;
+        f.write_all(bytes).await?;
+        f.sync_all().await
+    }
+    .await;
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path).await;
         return Err(classify_io_error(err));
     }
-    if fs::rename(&tmp_path, dest_path).await.is_err() {
-        let _ = fs::remove_file(dest_path).await;
-        if let Err(err) = fs::rename(&tmp_path, dest_path).await {
-            let _ = fs::remove_file(&tmp_path).await;
-            return Err(classify_io_error(err));
-        }
+    if let Err(err) = replace_file_atomic(&tmp_path, dest_path).await {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(classify_io_error(err));
     }
     Ok(())
 }
@@ -71,15 +121,12 @@ pub(crate) async fn validate_and_commit_part(
         let _ = fs::remove_file(meta_path).await;
         return Err(err);
     }
-    if let Err(first_err) = fs::rename(part_path, dest_path).await {
-        let _ = fs::remove_file(dest_path).await;
-        if let Err(second_err) = fs::rename(part_path, dest_path).await {
-            return Err(PluginError::Other(format!(
-                "failed moving {} to {} ({first_err}; retry: {second_err})",
-                part_path.display(),
-                dest_path.display()
-            )));
-        }
+    if let Err(err) = replace_file_atomic(part_path, dest_path).await {
+        return Err(PluginError::Other(format!(
+            "failed moving {} to {}: {err}",
+            part_path.display(),
+            dest_path.display()
+        )));
     }
     let _ = fs::remove_file(meta_path).await;
     Ok(())

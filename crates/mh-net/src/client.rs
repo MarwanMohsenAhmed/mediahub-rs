@@ -1,16 +1,19 @@
-//! `reqwest` (rustls) HTTP client with client-scoped cookie isolation, bounded
-//! retries, `Retry-After` cap, offline fast-fail, and [`HostServices`] integration.
+//! `reqwest` (rustls) HTTP client with client-scoped cookie isolation, SSRF &
+//! redirect validation, bounded response buffering, idempotent retry discipline,
+//! `Retry-After` cap, offline fast-fail, and [`HostServices`] integration.
 
 use crate::cookies::CookieJar;
 use async_trait::async_trait;
 use mh_cache::DiskCache;
 use mh_types::{HostServices, HttpMethod, HttpRequest, HttpResponse, PluginError, PluginResult};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, COOKIE, RETRY_AFTER};
+use reqwest::redirect::Policy;
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
-use url::Url;
+use url::{Host, Url};
 
 /// Maximum retry attempts for immediate TCP/TLS connect failures (offline/dead proxy).
 const MAX_CONNECT_RETRIES: u32 = 1;
@@ -18,14 +21,22 @@ const MAX_CONNECT_RETRIES: u32 = 1;
 /// Maximum sleep duration honored from an upstream `Retry-After` header (30 seconds).
 const MAX_RETRY_AFTER_SECS: u64 = 30;
 
+/// Default hard cap on buffered HTTP responses in [`NetClient::execute`] (16 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum redirect hops allowed per request.
+const MAX_REDIRECT_HOPS: usize = 10;
+
 /// Configuration for [`NetClient`].
 #[derive(Debug, Clone)]
 pub struct NetConfig {
-    /// Default per-request timeout.
+    /// Default per-request total timeout for [`NetClient::execute`].
     pub timeout: Duration,
+    /// Per-read stall timeout (detects hung streams without cutting off large downloads).
+    pub read_timeout: Duration,
     /// TCP/TLS connect timeout.
     pub connect_timeout: Duration,
-    /// Maximum retry attempts on transient 429/5xx/timeout errors.
+    /// Maximum retry attempts on transient 429/5xx/timeout errors (for idempotent requests).
     pub max_retries: u32,
     /// Initial backoff delay before the first retry.
     pub base_backoff: Duration,
@@ -33,23 +44,175 @@ pub struct NetConfig {
     pub user_agent: String,
     /// Optional Netscape cookie jar.
     pub cookies: CookieJar,
+    /// Maximum response body size in bytes buffered by [`NetClient::execute`].
+    pub max_response_bytes: usize,
+    /// When `true`, blocks requests directly targeting private/loopback/link-local IPs.
+    ///
+    /// Note: Cloud metadata / link-local IPs (`169.254.0.0/16`, `fe80::/10`) and
+    /// cross-zone redirects from public hosts to private/loopback IPs are ALWAYS blocked.
+    pub block_private_ips: bool,
 }
 
 impl Default for NetConfig {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30),
+            read_timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(10),
             max_retries: 3,
             base_backoff: Duration::from_millis(400),
             user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
             cookies: CookieJar::empty(),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            block_private_ips: false,
         }
     }
 }
 
-/// Reusable rustls HTTP client with separate cookie-enabled and cookieless pools,
-/// Netscape cookie injection, and bounded exponential backoff.
+/// Validates that a URL uses `http` or `https` and does not target forbidden IP ranges.
+pub fn validate_request_url(url: &Url, block_private_ips: bool) -> PluginResult<()> {
+    let scheme = url.scheme();
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(PluginError::InvalidUrl(format!(
+            "unsupported URL scheme '{scheme}': only http and https are allowed"
+        )));
+    }
+    if let Some(host) = url.host() {
+        if is_always_blocked_host(&host) {
+            return Err(PluginError::InvalidUrl(format!(
+                "blocked link-local/metadata host in URL: {}",
+                url
+            )));
+        }
+        if block_private_ips && is_private_or_loopback_host(&host) {
+            return Err(PluginError::InvalidUrl(format!(
+                "blocked private/loopback host in URL: {}",
+                url
+            )));
+        }
+    } else {
+        return Err(PluginError::InvalidUrl(format!(
+            "URL is missing host: {url}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_always_blocked_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => is_link_local_or_unspecified_v4(*ip),
+        Host::Ipv6(ip) => is_link_local_or_unspecified_v6(*ip),
+        Host::Domain(d) => {
+            let lower = d.to_ascii_lowercase();
+            lower == "metadata.google.internal" || lower == "metadata"
+        }
+    }
+}
+
+fn is_private_or_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || is_link_local_or_unspecified_v4(*ip)
+                || is_cgnat_v4(*ip)
+        }
+        Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || is_link_local_or_unspecified_v6(*ip)
+                || is_unique_local_v6(*ip)
+                || ip
+                    .to_ipv4_mapped()
+                    .map(|v4| {
+                        v4.is_loopback()
+                            || v4.is_private()
+                            || is_link_local_or_unspecified_v4(v4)
+                            || is_cgnat_v4(v4)
+                    })
+                    .unwrap_or(false)
+        }
+        Host::Domain(d) => {
+            let lower = d.to_ascii_lowercase();
+            lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower == "metadata.google.internal"
+        }
+    }
+}
+
+fn is_link_local_or_unspecified_v4(ip: Ipv4Addr) -> bool {
+    ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()
+}
+
+fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000
+}
+
+fn is_link_local_or_unspecified_v6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    ip.is_unspecified() || (seg0 & 0xffc0) == 0xfe80
+}
+
+fn is_unique_local_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+/// Checks if an IP address is private/loopback/link-local.
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || is_link_local_or_unspecified_v4(v4)
+                || is_cgnat_v4(v4)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || is_link_local_or_unspecified_v6(v6)
+                || is_unique_local_v6(v6)
+                || v6
+                    .to_ipv4_mapped()
+                    .map(|v4| is_non_public_ip(IpAddr::V4(v4)))
+                    .unwrap_or(false)
+        }
+    }
+}
+
+fn safe_redirect_policy(block_private_ips: bool) -> Policy {
+    Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error("too many redirects");
+        }
+        let next = attempt.url();
+        if let Err(err) = validate_request_url(next, block_private_ips) {
+            return attempt.error(err.to_string());
+        }
+        // Prevent cross-zone SSRF: a public origin must never redirect to a private/loopback host.
+        if let Some(first) = attempt.previous().first() {
+            let origin_private = first
+                .host()
+                .map(|h| is_private_or_loopback_host(&h))
+                .unwrap_or(false);
+            let next_private = next
+                .host()
+                .map(|h| is_private_or_loopback_host(&h))
+                .unwrap_or(false);
+            if !origin_private && next_private {
+                let msg = format!(
+                    "blocked cross-zone redirect from {} to private/loopback host {}",
+                    first, next
+                );
+                return attempt.error(msg);
+            }
+        }
+        attempt.follow()
+    })
+}
+
+/// Reusable rustls HTTP client with isolated cookie handling (explicit Netscape jar
+/// injection only, no shared mutable `Set-Cookie` store), SSRF-safe redirects,
+/// bounded response buffering, and idempotent exponential backoff.
 #[derive(Debug, Clone)]
 pub struct NetClient {
     inner: reqwest::Client,
@@ -60,10 +223,12 @@ pub struct NetClient {
 impl NetClient {
     /// Builds a new `NetClient` using `rustls-tls` (no OpenSSL dependency).
     ///
-    /// Maintains both a cookie-store client (for web/TV profiles) and a cookieless
-    /// client (for native profiles like `VISIONOS` and `IOS_PRODUCER`).
+    /// Maintains both a cookie-enabled client pool and a cookieless client pool.
+    /// Neither pool enables `reqwest`'s ambient mutable cookie store so `Set-Cookie`
+    /// headers from one site/plugin can never leak into unrelated requests; cookies
+    /// are attached strictly per-request from the configured Netscape [`CookieJar`].
     pub fn new(config: NetConfig) -> PluginResult<Self> {
-        let build_client = |with_cookies: bool| {
+        let build_client = || {
             let mut builder = reqwest::Client::builder().use_rustls_tls();
             // Roots are Mozilla's bundled store (webpki-roots), identical on
             // every OS including Termux. Additionally honor SSL_CERT_FILE
@@ -84,9 +249,10 @@ impl NetClient {
                 }
             }
             builder
-                .cookie_store(with_cookies)
+                .cookie_store(false)
                 .connect_timeout(config.connect_timeout)
-                .timeout(config.timeout)
+                .read_timeout(config.read_timeout)
+                .redirect(safe_redirect_policy(config.block_private_ips))
                 .user_agent(&config.user_agent)
                 .pool_idle_timeout(Duration::from_secs(60))
                 .build()
@@ -96,8 +262,8 @@ impl NetClient {
                     retryable: false,
                 })
         };
-        let inner = build_client(true)?;
-        let inner_cookieless = build_client(false)?;
+        let inner = build_client()?;
+        let inner_cookieless = build_client()?;
         Ok(Self {
             inner,
             inner_cookieless,
@@ -121,10 +287,13 @@ impl NetClient {
         self.config.cookies.header_for_url(&parsed)
     }
 
-    /// Executes an [`HttpRequest`] with automatic retry and backoff on transient errors.
+    /// Executes an [`HttpRequest`] with SSRF validation, bounded body buffering,
+    /// and automatic retry/backoff on transient errors for idempotent requests.
     pub async fn execute(&self, req: HttpRequest) -> PluginResult<HttpResponse> {
         let parsed_url = Url::parse(&req.url)
             .map_err(|err| PluginError::InvalidUrl(format!("invalid URL {}: {err}", req.url)))?;
+        validate_request_url(&parsed_url, self.config.block_private_ips)?;
+
         let mut headers = HeaderMap::new();
         for (name, value) in &req.headers {
             let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
@@ -153,6 +322,12 @@ impl NetClient {
         } else {
             &self.inner_cookieless
         };
+        let can_retry = req.idempotent || matches!(req.method, HttpMethod::Get | HttpMethod::Head);
+        let req_timeout = req
+            .timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(self.config.timeout);
+        let max_bytes = self.config.max_response_bytes.max(1024);
 
         let mut attempt: u32 = 0;
         loop {
@@ -163,10 +338,8 @@ impl NetClient {
             };
             let mut builder = client
                 .request(method, parsed_url.clone())
-                .headers(headers.clone());
-            if let Some(secs) = req.timeout_secs {
-                builder = builder.timeout(Duration::from_secs(secs));
-            }
+                .headers(headers.clone())
+                .timeout(req_timeout);
             if let Some(body) = &req.body {
                 builder = builder.body(body.clone());
             }
@@ -178,12 +351,13 @@ impl NetClient {
                 "sending HTTP request"
             );
             match builder.send().await {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     let final_url = resp.url().to_string();
                     let retry_after = parse_capped_retry_after(resp.headers());
 
-                    if is_retryable_status(status) && attempt < self.config.max_retries {
+                    if can_retry && is_retryable_status(status) && attempt < self.config.max_retries
+                    {
                         let delay = retry_after
                             .map(Duration::from_secs)
                             .unwrap_or_else(|| backoff_delay(self.config.base_backoff, attempt));
@@ -204,6 +378,18 @@ impl NetClient {
                         });
                     }
 
+                    if let Some(cl) = resp.content_length() {
+                        if cl as usize > max_bytes {
+                            return Err(PluginError::Network {
+                                message: format!(
+                                    "response body too large ({cl} bytes exceeds limit of {max_bytes} bytes)"
+                                ),
+                                status: Some(status),
+                                retryable: false,
+                            });
+                        }
+                    }
+
                     let mut resp_headers = BTreeMap::new();
                     let mut multi_headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
                     for (k, v) in resp.headers() {
@@ -215,23 +401,41 @@ impl NetClient {
                         }
                     }
 
-                    let body = resp.bytes().await.map_err(|err| PluginError::Network {
-                        message: format!("failed reading response body: {err}"),
-                        status: Some(status),
-                        retryable: true,
-                    })?;
+                    let prealloc = resp
+                        .content_length()
+                        .map(|n| (n as usize).min(max_bytes))
+                        .unwrap_or(0);
+                    let mut body = Vec::with_capacity(prealloc);
+                    while let Some(chunk) =
+                        resp.chunk().await.map_err(|err| PluginError::Network {
+                            message: format!("failed reading response body: {err}"),
+                            status: Some(status),
+                            retryable: can_retry,
+                        })?
+                    {
+                        if body.len().saturating_add(chunk.len()) > max_bytes {
+                            return Err(PluginError::Network {
+                                message: format!(
+                                    "response body exceeded maximum allowed size of {max_bytes} bytes"
+                                ),
+                                status: Some(status),
+                                retryable: false,
+                            });
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
 
                     return Ok(HttpResponse {
                         status,
                         headers: resp_headers,
                         multi_headers,
-                        body: body.to_vec(),
+                        body,
                         final_url,
                     });
                 }
                 Err(err) => {
                     let is_connect = err.is_connect();
-                    let retryable = err.is_timeout() || is_connect || err.is_body();
+                    let retryable = can_retry && (err.is_timeout() || is_connect || err.is_body());
                     // Fast-fail offline/dead-proxy connect errors after 1 quick retry.
                     let retry_limit = if is_connect {
                         self.config.max_retries.min(MAX_CONNECT_RETRIES)
@@ -327,10 +531,12 @@ impl HostServices for NetHost {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
     #[test]
@@ -344,6 +550,19 @@ mod tests {
 
         headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-number"));
         assert_eq!(parse_capped_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn blocks_non_http_schemes_and_metadata_ip() {
+        let file_url = Url::parse("file:///etc/passwd").unwrap();
+        assert!(validate_request_url(&file_url, false).is_err());
+
+        let meta_url = Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(validate_request_url(&meta_url, false).is_err());
+
+        let priv_url = Url::parse("http://127.0.0.1:8080/test").unwrap();
+        assert!(validate_request_url(&priv_url, false).is_ok());
+        assert!(validate_request_url(&priv_url, true).is_err());
     }
 
     #[tokio::test]
@@ -387,6 +606,68 @@ mod tests {
             .join()
             .map_err(|_| "server thread panicked".to_string())?;
         assert_eq!(saw, vec![true, false]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enforces_max_response_bytes_cap() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = vec![b'A'; 4096];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let client = NetClient::new(NetConfig {
+            max_response_bytes: 1024,
+            ..NetConfig::default()
+        })?;
+        let url = format!("http://{addr}/big");
+        let err = client.execute(HttpRequest::get(&url)).await.unwrap_err();
+        assert!(err.to_string().contains("too large") || err.to_string().contains("exceeded"));
+        let _ = server.join();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_non_idempotent_post_on_500() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = NetClient::new(NetConfig {
+            max_retries: 3,
+            base_backoff: Duration::from_millis(10),
+            ..NetConfig::default()
+        })?;
+        let url = format!("http://{addr}/mutate");
+        let mut req = HttpRequest::get(&url);
+        req.method = HttpMethod::Post;
+        req.idempotent = false;
+        req.body = Some(b"{}".to_vec());
+        let resp = client.execute(req).await?;
+        assert_eq!(resp.status, 500);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = server.join();
         Ok(())
     }
 }

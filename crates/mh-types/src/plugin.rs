@@ -28,6 +28,12 @@ pub struct HttpRequest {
     /// Cookie-free native client profiles (e.g. `VISIONOS`, `IOS_PRODUCER`,
     /// `ANDROID_VR`) set this to `false` to avoid leaking browser auth cookies.
     pub send_cookies: bool,
+    /// Whether this request is safe to retry automatically on transient 5xx / transport errors.
+    ///
+    /// Defaults to `true` for `GET`/`HEAD` and `false` for `POST`. Callers issuing
+    /// idempotent `POST` queries (e.g., read-only InnerTube API calls) may opt in
+    /// explicitly via [`HttpRequest::with_idempotent`].
+    pub idempotent: bool,
 }
 
 impl HttpRequest {
@@ -40,6 +46,7 @@ impl HttpRequest {
             body: None,
             timeout_secs: None,
             send_cookies: true,
+            idempotent: true,
         }
     }
 
@@ -58,6 +65,7 @@ impl HttpRequest {
             body: Some(bytes),
             timeout_secs: None,
             send_cookies: true,
+            idempotent: false,
         })
     }
 
@@ -76,6 +84,12 @@ impl HttpRequest {
     /// Controls whether the host attaches cookies to this request.
     pub fn with_cookies(mut self, send_cookies: bool) -> Self {
         self.send_cookies = send_cookies;
+        self
+    }
+
+    /// Explicitly marks whether this request is idempotent for automatic retries.
+    pub fn with_idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent = idempotent;
         self
     }
 }

@@ -3,6 +3,7 @@ use mh_types::{PluginError, PluginResult};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
 /// A single cookie parsed from a Netscape-format cookie file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookieEntry {
@@ -19,11 +20,13 @@ pub struct CookieEntry {
     pub name: String,
     pub value: String,
 }
+
 /// Read-only cookie store loaded from a Netscape `cookies.txt` file.
 #[derive(Debug, Clone, Default)]
 pub struct CookieJar {
     entries: Vec<CookieEntry>,
 }
+
 impl CookieJar {
     /// Creates an empty cookie jar.
     pub fn empty() -> Self {
@@ -42,9 +45,12 @@ impl CookieJar {
         })?;
         Ok(Self::from_netscape_str(&content))
     }
+
     /// Parses cookies from Netscape `cookies.txt` text content.
     ///
-    /// Supports `#HttpOnly_` prefixed lines emitted by browser export extensions
+    /// Supports `#HttpOnly_` prefixed lines emitted by browser export extensions.
+    /// Rows with malformed/non-numeric expiry timestamps are rejected rather than
+    /// promoted to permanent session cookies.
     pub fn from_netscape_str(content: &str) -> Self {
         let mut entries = Vec::new();
         for raw_line in content.lines() {
@@ -70,7 +76,9 @@ impl CookieJar {
             let path = fields[2].trim().to_string();
 
             let secure = fields[3].eq_ignore_ascii_case("TRUE");
-            let expires = fields[4].trim().parse::<u64>().unwrap_or(0);
+            let Ok(expires) = fields[4].trim().parse::<u64>() else {
+                continue;
+            };
             let name = fields[5].trim().to_string();
             let value = fields[6].trim().to_string();
             if domain.is_empty() || name.is_empty() {
@@ -93,14 +101,17 @@ impl CookieJar {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+
     /// Returns `true` if no cookies are loaded.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-    /// Builds a `Cookie` HTTP header value for `url`, or `None` if no cookies mat
+
+    /// Builds a `Cookie` HTTP header value for `url`, or `None` if no cookies match.
     pub fn header_for_url(&self, url: &Url) -> Option<String> {
         self.header_for_url_at(url, current_unix_secs())
     }
+
     fn header_for_url_at(&self, url: &Url, now_secs: u64) -> Option<String> {
         let host = url.host_str()?.to_ascii_lowercase();
         let req_path = url.path();
@@ -139,6 +150,7 @@ fn domain_matches(host: &str, cookie_domain: &str, include_subdomains: bool) -> 
     }
     false
 }
+
 fn path_matches(req_path: &str, cookie_path: &str) -> bool {
     if cookie_path.is_empty() || cookie_path == "/" {
         return true;
@@ -148,6 +160,7 @@ fn path_matches(req_path: &str, cookie_path: &str) -> bool {
             && (cookie_path.ends_with('/')
                 || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
 }
+
 fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -156,8 +169,10 @@ fn current_unix_secs() -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
     #[test]
     fn parses_netscape_and_matches_urls() -> Result<(), Box<dyn std::error::Error>> {
         let sample = "\
@@ -182,5 +197,21 @@ example.com\tFALSE\t/api\tFALSE\t0\tSID\txyz
         let ex_other = Url::parse("http://example.com/other")?;
         assert_eq!(jar.header_for_url_at(&ex_other, 1_700_000_000), None);
         Ok(())
+    }
+
+    #[test]
+    fn skips_malformed_or_negative_expiry_rows() {
+        let sample = "\
+.youtube.com\tTRUE\t/\tTRUE\t-1\tBADNEG\tval1
+.youtube.com\tTRUE\t/\tTRUE\tnot_a_number\tBADSTR\tval2
+.youtube.com\tTRUE\t/\tTRUE\t0\tVALID_SESSION\tval3
+";
+        let jar = CookieJar::from_netscape_str(sample);
+        assert_eq!(jar.len(), 1);
+        let url = Url::parse("https://www.youtube.com/").unwrap();
+        assert_eq!(
+            jar.header_for_url_at(&url, 1_700_000_000).as_deref(),
+            Some("VALID_SESSION=val3")
+        );
     }
 }

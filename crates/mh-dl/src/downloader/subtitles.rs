@@ -127,6 +127,18 @@ impl Downloader {
             if !sub_lang_matches(&track.lang, sub_langs) {
                 continue;
             }
+            // When selecting wildcard (`all` / `*` / empty), skip synthetic `&tlang=` auto-translated
+            // tracks so `--sub-langs all` does not trigger a 157-request HTTP 429 storm. Explicit
+            // language requests (e.g. `--sub-langs ar`) still download translated tracks normally.
+            let is_wildcard = sub_langs.is_empty()
+                || sub_langs
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case("all") || l.trim() == "*");
+            let is_synthetic_tlang =
+                track.name.ends_with("(auto-translated)") || track.url.contains("tlang=");
+            if is_wildcard && is_synthetic_tlang {
+                continue;
+            }
             let lang_key = track.lang.to_ascii_lowercase();
             if !seen_keys.insert((lang_key.clone(), track.is_auto)) {
                 continue;
@@ -264,10 +276,15 @@ impl Downloader {
         lang: &str,
         url: &str,
     ) -> Result<FetchOutcome, (String, bool)> {
-        let client = self.net.cookieless_client();
+        let client = self.net.reqwest_client();
+        let cookie_header = self.net.cookie_header_for(url);
         let mut saw_429 = false;
         for attempt in 0..=MAX_SUBTITLE_RETRIES {
-            match client.get(url).send().await {
+            let mut req = client.get(url);
+            if let Some(ref c) = cookie_header {
+                req = req.header(reqwest::header::COOKIE, c.as_str());
+            }
+            match req.send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if resp.status().is_success() {
@@ -600,15 +617,22 @@ fn normalize_srt_timestamp(ts: &str) -> String {
 
 fn strip_vtt_tags(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut in_tag = false;
-    for ch in line.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut rest = line;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let inner = &after_open[..close];
+            if !inner.contains('<') && !inner.is_empty() && !inner.starts_with(char::is_whitespace)
+            {
+                rest = &after_open[close + 1..];
+                continue;
+            }
         }
+        out.push('<');
+        rest = after_open;
     }
+    out.push_str(rest);
     out.trim().to_string()
 }
 
@@ -616,12 +640,57 @@ fn decode_html_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let token = &after[..semi];
+            let decoded_char: Option<char> = if let Some(hex) = token
+                .strip_prefix("#x")
+                .or_else(|| token.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = token.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match token {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    "amp" => Some('&'),
+                    _ => None,
+                }
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod entity_and_vtt_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_literal_less_than_and_decodes_single_pass_entities() {
+        assert_eq!(
+            strip_vtt_tags("2 < 3 and <c>hello</c> <3"),
+            "2 < 3 and hello <3"
+        );
+        assert_eq!(
+            decode_html_entities("&amp;lt; &#34;hi&#34; &#x27;ok&#x27;"),
+            "&lt; \"hi\" 'ok'"
+        );
+    }
 }

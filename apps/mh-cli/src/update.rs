@@ -6,12 +6,23 @@
 //! current OS/architecture, prints exact upgrade steps, and can safely refresh the
 //! validated JSON client matrix into the local cache directory.
 
+use base64::Engine as _;
 use mh_plugin_youtube::clients::{
     fetch_remote_client_matrix, ClientMatrix, DEFAULT_CLIENT_MATRIX_URL,
 };
 use mh_types::{HostServices, HttpRequest, PluginError, PluginResult};
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::Write as _;
+
+/// Maximum decompressed `mh` binary size allowed from a release zip (64 MiB).
+const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Pinned release Ed25519 public key (32 bytes, base64-encoded).
+/// Overridable via `MEDIAHUB_UPDATE_PUBKEY` for custom/test builds.
+const DEFAULT_RELEASE_ED25519_PUBKEY_B64: &str = "sXrAma4gX5Z/2491VhfRWN8yQgV9zYa+OB82hwEw2AQ=";
+
 use std::cmp::Ordering;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -101,10 +112,7 @@ fn compare_prerelease(a: &str, b: &str) -> Ordering {
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     match (SemVer::parse(current), SemVer::parse(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
-        _ => {
-            current.trim().trim_start_matches(['v', 'V'])
-                != latest.trim().trim_start_matches(['v', 'V'])
-        }
+        _ => false,
     }
 }
 
@@ -336,15 +344,21 @@ pub fn extract_mh_from_zip(data: &[u8]) -> PluginResult<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
         .map_err(|e| PluginError::Other(format!("invalid release archive: {e}")))?;
     for i in 0..archive.len() {
-        let mut file = archive
+        let file = archive
             .by_index(i)
             .map_err(|e| PluginError::Other(format!("release archive entry: {e}")))?;
         let name = file.name().map(|n| n.to_string()).unwrap_or_default();
         let base = name.rsplit('/').next().unwrap_or("").to_string();
         if base == "mh" || base == "mh.exe" {
             let mut buf = Vec::new();
-            file.read_to_end(&mut buf)
+            file.take(MAX_BINARY_BYTES + 1)
+                .read_to_end(&mut buf)
                 .map_err(|e| PluginError::Other(format!("reading mh from archive: {e}")))?;
+            if (buf.len() as u64) > MAX_BINARY_BYTES {
+                return Err(PluginError::Other(format!(
+                    "release binary exceeds maximum allowed size of {MAX_BINARY_BYTES} bytes"
+                )));
+            }
             if buf.len() > 100_000 {
                 return Ok(buf);
             }
@@ -356,13 +370,49 @@ pub fn extract_mh_from_zip(data: &[u8]) -> PluginResult<Vec<u8>> {
 }
 
 /// Swap current executable with `new_bytes`, keeping `.old` rollback.
+pub fn sibling_exe_path(exe: &Path, suffix: &str) -> PathBuf {
+    let mut os = exe.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Verifies a base64-encoded Ed25519 signature over `message` against `pubkey_b64`.
+pub fn verify_ed25519_signature(
+    message: &[u8],
+    sig_b64: &str,
+    pubkey_b64: &str,
+) -> PluginResult<()> {
+    let pubkey_bytes = base64::engine::general_purpose::STANDARD
+        .decode(pubkey_b64.trim())
+        .map_err(|e| PluginError::Other(format!("invalid Ed25519 public key encoding: {e}")))?;
+    if pubkey_bytes.len() != 32 || pubkey_bytes.iter().all(|&b| b == 0) {
+        return Err(PluginError::Other(
+            "release Ed25519 public key is not configured (set MEDIAHUB_UPDATE_PUBKEY or embed release key)"
+                .to_string(),
+        ));
+    }
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(sig_b64.trim())
+        .map_err(|e| PluginError::Other(format!("invalid Ed25519 signature encoding: {e}")))?;
+    let key = UnparsedPublicKey::new(&ED25519, &pubkey_bytes);
+    key.verify(message, &sig_bytes).map_err(|_| {
+        PluginError::Other("Ed25519 signature verification failed; refusing update".to_string())
+    })
+}
+
 pub fn swap_current_exe(new_bytes: &[u8]) -> PluginResult<PathBuf> {
     let exe = std::env::current_exe()
         .map_err(|e| PluginError::Other(format!("locating current exe: {e}")))?;
-    let new_path = exe.with_extension("new");
-    let old_path = exe.with_extension("old");
-    std::fs::write(&new_path, new_bytes)
-        .map_err(|e| PluginError::Other(format!("writing {}: {e}", new_path.display())))?;
+    let new_path = sibling_exe_path(&exe, ".new");
+    let old_path = sibling_exe_path(&exe, ".old");
+    {
+        let mut f = std::fs::File::create(&new_path)
+            .map_err(|e| PluginError::Other(format!("creating {}: {e}", new_path.display())))?;
+        f.write_all(new_bytes)
+            .map_err(|e| PluginError::Other(format!("writing {}: {e}", new_path.display())))?;
+        f.sync_all()
+            .map_err(|e| PluginError::Other(format!("syncing {}: {e}", new_path.display())))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -406,27 +456,48 @@ async fn apply_update(
                 "release has no SHA256SUMS.txt; refusing unverified self-update".to_string(),
             )
         })?;
-    let fetch = |url: &str| {
-        let mut r = HttpRequest::get(url)
-            .with_cookies(false)
-            .with_header("user-agent", format!("mediahub-rs/{CURRENT_VERSION}"));
-        if let Some(t) = github_token() {
-            r = r.with_header("authorization", format!("Bearer {t}"));
+    let sig_asset = info
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"))
+        .ok_or_else(|| {
+            PluginError::Other(
+                "release has no SHA256SUMS.txt.sig; refusing unsigned self-update".to_string(),
+            )
+        })?;
+    // NEVER attach GITHUB_TOKEN/GH_TOKEN to release asset URLs (they redirect to S3/CDN).
+    let fetch_asset = |url: &str| -> PluginResult<HttpRequest> {
+        if !url.starts_with("https://") {
+            return Err(PluginError::InvalidUrl(format!(
+                "refusing non-HTTPS update asset URL: {url}"
+            )));
         }
-        r
+        Ok(HttpRequest::get(url)
+            .with_cookies(false)
+            .with_header("user-agent", format!("mediahub-rs/{CURRENT_VERSION}")))
     };
-    let sums_resp = host.http(fetch(&sums_asset.download_url)).await?;
-    let asset_resp = host.http(fetch(&asset.download_url)).await?;
-    if !(200..300).contains(&sums_resp.status) || !(200..300).contains(&asset_resp.status) {
+    let sums_resp = host.http(fetch_asset(&sums_asset.download_url)?).await?;
+    let sig_resp = host.http(fetch_asset(&sig_asset.download_url)?).await?;
+    let asset_resp = host.http(fetch_asset(&asset.download_url)?).await?;
+    if !(200..300).contains(&sums_resp.status)
+        || !(200..300).contains(&sig_resp.status)
+        || !(200..300).contains(&asset_resp.status)
+    {
         return Err(PluginError::Network {
             message: format!(
-                "downloading update asset failed (HTTP {}/{})",
-                asset_resp.status, sums_resp.status
+                "downloading update asset failed (HTTP {}/{}/{})",
+                asset_resp.status, sums_resp.status, sig_resp.status
             ),
             status: Some(asset_resp.status),
             retryable: true,
         });
     }
+    let pubkey_b64 = std::env::var("MEDIAHUB_UPDATE_PUBKEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASE_ED25519_PUBKEY_B64.to_string());
+    let sig_b64 = String::from_utf8_lossy(&sig_resp.body);
+    verify_ed25519_signature(&sums_resp.body, &sig_b64, &pubkey_b64)?;
     let sums = String::from_utf8_lossy(&sums_resp.body).to_string();
     if !verify_sha256sums(&asset_resp.body, &sums, &asset.name) {
         return Err(PluginError::Other(format!(
@@ -656,6 +727,7 @@ pub async fn run_update(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -741,5 +813,44 @@ mod tests {
             assert!(checked > 0);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_semver_strings_are_not_treated_as_newer() {
+        assert!(!is_newer_version("0.2.0", "garbage-tag"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert!(is_newer_version("0.2.0", "0.2.1"));
+    }
+
+    #[test]
+    fn preserves_exe_extension_in_sibling_paths() {
+        let p = Path::new("/opt/bin/mh.exe");
+        assert_eq!(
+            sibling_exe_path(p, ".new"),
+            Path::new("/opt/bin/mh.exe.new")
+        );
+        assert_eq!(
+            sibling_exe_path(p, ".old"),
+            Path::new("/opt/bin/mh.exe.old")
+        );
+    }
+
+    #[test]
+    fn verifies_valid_and_rejects_invalid_ed25519_signatures() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+        let msg = b"deadbeef  mh-linux-x86_64.zip
+";
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(kp.sign(msg).as_ref());
+
+        assert!(verify_ed25519_signature(msg, &sig_b64, &pub_b64).is_ok());
+        assert!(verify_ed25519_signature(b"tampered", &sig_b64, &pub_b64).is_err());
+        assert!(
+            verify_ed25519_signature(msg, &sig_b64, DEFAULT_RELEASE_ED25519_PUBKEY_B64).is_err()
+        );
     }
 }

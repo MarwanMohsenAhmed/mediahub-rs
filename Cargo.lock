@@ -751,7 +751,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mh-cache"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "mh-types",
  "sha2",
@@ -761,9 +761,10 @@ dependencies = [
 
 [[package]]
 name = "mh-cli"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "clap",
  "libc",
  "mh-cache",
@@ -772,6 +773,7 @@ dependencies = [
  "mh-net",
  "mh-plugin-youtube",
  "mh-types",
+ "ring",
  "serde_json",
  "sha2",
  "tokio",
@@ -782,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "mh-core"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "async-trait",
  "mh-types",
@@ -793,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "mh-dl"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -809,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "mh-launcher"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "clap",
  "mh-plugin-youtube",
@@ -819,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "mh-net"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "async-trait",
  "mh-cache",
@@ -832,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "mh-plugin-youtube"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "async-trait",
  "mh-core",
@@ -846,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "mh-types"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "async-trait",
  "serde",
