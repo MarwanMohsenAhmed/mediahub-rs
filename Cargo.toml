@@ -6,6 +6,7 @@ members = [
     "crates/mh-cache",
     "crates/mh-core",
     "crates/mh-dl",
+    "crates/mh-mux",
     "plugins/mh-plugin-youtube",
     "apps/mh-cli",
     "apps/mh-launcher",
@@ -40,6 +41,7 @@ mh-net = { path = "crates/mh-net" }
 mh-cache = { path = "crates/mh-cache" }
 mh-core = { path = "crates/mh-core" }
 mh-dl = { path = "crates/mh-dl" }
+mh-mux = { path = "crates/mh-mux" }
 mh-plugin-youtube = { path = "plugins/mh-plugin-youtube" }
 
 [workspace.lints.clippy]

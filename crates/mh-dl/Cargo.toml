@@ -12,6 +12,7 @@ aes = "0.9"
 async-trait.workspace = true
 futures-util.workspace = true
 mh-core.workspace = true
+mh-mux.workspace = true
 mh-net.workspace = true
 mh-types.workspace = true
 reqwest.workspace = true

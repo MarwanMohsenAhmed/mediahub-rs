@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::downloader::io::replace_file_atomic;
 
@@ -287,9 +287,31 @@ pub fn choose_mux_extension_with_pref(
     let a = audio_container.to_ascii_lowercase();
     if v == "mp4" && (a == "m4a" || a == "mp4") {
         "mp4"
+    } else if v == "webm" && a == "webm" {
+        "webm"
     } else {
         "mkv"
     }
+}
+
+fn can_native_webm_merge(
+    video_path: &Path,
+    audio_path: &Path,
+    output_path: &Path,
+    extras: &MuxExtras,
+) -> bool {
+    let ext = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+    };
+    ext(output_path).as_deref() == Some("webm")
+        && ext(video_path).as_deref() == Some("webm")
+        && ext(audio_path).as_deref() == Some("webm")
+        && extras.chapters.is_empty()
+        && extras.subtitles.is_empty()
+        && extras.audio_codec == AudioCodecChoice::Copy
+        && extras.section.is_none()
 }
 
 /// Returns the target file extension for an audio-only download given `source_ext`
@@ -332,6 +354,36 @@ pub async fn mux_video_audio_with_extras(
     extras: &MuxExtras,
     duration_secs: Option<u64>,
 ) -> PluginResult<()> {
+    if can_native_webm_merge(video_path, audio_path, output_path, extras) {
+        let native_tmp = make_atomic_mux_tmp_path(output_path);
+        let mut native_guard = TempFilesGuard::new(vec![native_tmp.clone()]);
+        let video = video_path.to_path_buf();
+        let audio = audio_path.to_path_buf();
+        let tmp = native_tmp.clone();
+        let res = tokio::task::spawn_blocking(move || mh_mux::merge_webm(&video, &audio, &tmp))
+            .await
+            .map_err(|err| PluginError::Other(format!("native WebM mux task failed: {err}")))?;
+        match res {
+            Ok(()) => {
+                if let Err(err) = replace_file_atomic(&native_tmp, output_path).await {
+                    let _ = fs::remove_file(&native_tmp).await;
+                    return Err(PluginError::Other(format!(
+                        "failed committing native-muxed output {} to {}: {err}",
+                        native_tmp.display(),
+                        output_path.display()
+                    )));
+                }
+                native_guard.disarm();
+                return Ok(());
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "native WebM copy-merge unavailable for these inputs; falling back to ffmpeg"
+                );
+            }
+        }
+    }
     let tmp_path = make_atomic_mux_tmp_path(output_path);
     let effective_chapters = clip_chapters_for_section(&extras.chapters, extras.section);
     let ffmeta_path =
@@ -970,6 +1022,10 @@ mod tests {
         assert_eq!(
             choose_mux_extension_with_pref("webm", "webm", MergeFormat::Mp4),
             "mp4"
+        );
+        assert_eq!(
+            choose_mux_extension_with_pref("webm", "webm", MergeFormat::Auto),
+            "webm"
         );
         assert_eq!(
             choose_mux_extension_with_pref("mp4", "m4a", MergeFormat::Mkv),
