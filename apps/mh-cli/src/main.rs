@@ -327,10 +327,40 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             plugin,
             continuation,
             limit,
+            sort,
+            upload_date,
+            duration,
+            kind,
+            features,
         } => {
-            let mut page = dispatcher
-                .search(&plugin, &query, continuation.as_deref())
-                .await?;
+            let mut page = if plugin == "youtube" {
+                let options = mh_plugin_youtube::search::SearchOptions {
+                    sort: mh_plugin_youtube::search::SearchSort::parse(&sort)?,
+                    filters: mh_plugin_youtube::search::SearchFilters {
+                        upload_date: mh_plugin_youtube::search::UploadDateFilter::parse(
+                            &upload_date,
+                        )?,
+                        duration: mh_plugin_youtube::search::DurationFilter::parse(&duration)?,
+                        kind: mh_plugin_youtube::search::KindFilter::parse(&kind)?,
+                        features: mh_plugin_youtube::search::SearchFeature::parse_list(&features)?,
+                    },
+                    limit: Some(limit),
+                    continuation: continuation.clone(),
+                };
+                mh_plugin_youtube::search::search_youtube_with_options(
+                    &query,
+                    &options,
+                    &locale,
+                    host.as_ref(),
+                )
+                .await?
+            } else {
+                let mut page = dispatcher
+                    .search(&plugin, &query, continuation.as_deref())
+                    .await?;
+                page.items.truncate(limit);
+                page
+            };
             page.items.truncate(limit);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&page)?);

@@ -101,6 +101,21 @@ pub enum Commands {
         /// Maximum number of cards to return (honored in both text and --json modes).
         #[arg(long, default_value_t = 15)]
         limit: usize,
+        /// Sort results: relevance (default), date, views, or rating.
+        #[arg(long, default_value = "relevance", value_name = "SORT")]
+        sort: String,
+        /// Filter by upload date: any, hour, today, week, month, or year.
+        #[arg(long, default_value = "any", value_name = "FILTER")]
+        upload_date: String,
+        /// Filter by duration: any, short (<4 min), medium (4-20 min), or long (>20 min).
+        #[arg(long, default_value = "any", value_name = "FILTER")]
+        duration: String,
+        /// Filter by result type: any, video, channel, playlist, or movie.
+        #[arg(long = "type", default_value = "any", value_name = "TYPE")]
+        kind: String,
+        /// Comma-separated feature filters: hd, subtitles, cc, live, purchased, 4k, 360, vr180, 3d, hdr, location.
+        #[arg(long, default_value = "", value_name = "LIST")]
+        features: String,
     },
     /// Browse a channel or playlist URL with optional continuation pagination.
     #[command(
