@@ -29,7 +29,7 @@ pub(crate) async fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Resu
         let dst_owned = dst.to_path_buf();
         tokio::task::spawn_blocking(move || replace_file_windows(&src_owned, &dst_owned))
             .await
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))?
+            .map_err(|err| std::io::Error::other(err.to_string()))?
     }
     #[cfg(not(windows))]
     {
