@@ -273,6 +273,9 @@ pub enum Commands {
         /// Custom URL for the remote clients_matrix.json file (implies client matrix sync unless --check-only).
         #[arg(long, value_name = "URL")]
         matrix_url: Option<String>,
+        /// Allow syncing an unsigned remote client matrix (not recommended; signature verification is required by default).
+        #[arg(long)]
+        allow_unsigned_clients: bool,
     },
     /// Inspect registered site plugins and their capabilities (offline).
     Plugins {

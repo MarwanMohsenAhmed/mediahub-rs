@@ -66,6 +66,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -101,6 +102,27 @@ jobs:
           with open("artifacts/SHA256SUMS.txt.sig", "w") as out:
               out.write(base64.b64encode(sig).decode("ascii") + "\n")
           PY
+      - name: Sign clients_matrix.json (Ed25519)
+        if: env.RELEASE_ED25519_PKCS8_B64 != ''
+        env:
+          RELEASE_ED25519_PKCS8_B64: ${{ secrets.RELEASE_ED25519_PKCS8_B64 }}
+        shell: bash
+        run: |
+          python3 - << 'PY'
+          import base64, os, subprocess, tempfile
+          key_der = base64.b64decode(os.environ["RELEASE_ED25519_PKCS8_B64"])
+          with tempfile.NamedTemporaryFile(delete=False) as kf:
+              kf.write(key_der)
+              kf_path = kf.name
+          sig = subprocess.check_output([
+              "openssl", "pkeyutl", "-sign", "-rawin",
+              "-inkey", kf_path, "-keyform", "DER",
+              "-in", "clients_matrix.json"
+          ])
+          os.unlink(kf_path)
+          with open("artifacts/clients_matrix.json.sig", "w") as out:
+              out.write(base64.b64encode(sig).decode("ascii") + "\n")
+          PY
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -108,5 +130,7 @@ jobs:
             artifacts/mh-*.zip
             artifacts/SHA256SUMS.txt
             artifacts/SHA256SUMS.txt.sig
+            clients_matrix.json
+            artifacts/clients_matrix.json.sig
           fail_on_unmatched_files: false
           prerelease: ${{ contains(github.ref_name, '-') }}

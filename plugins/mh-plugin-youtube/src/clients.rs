@@ -432,11 +432,7 @@ fn validate_client_profile(
     Ok(())
 }
 
-/// Downloads and validates a remote [`ClientMatrix`] JSON document over HTTP(S).
-pub async fn fetch_remote_client_matrix(
-    url: &str,
-    host: &dyn HostServices,
-) -> PluginResult<ClientMatrix> {
+fn validate_client_matrix_url(url: &str) -> PluginResult<&str> {
     let trimmed = url.trim();
     let is_https = trimmed.starts_with("https://");
     let is_local_http = trimmed.starts_with("http://127.0.0.1")
@@ -447,6 +443,16 @@ pub async fn fetch_remote_client_matrix(
             "client matrix URL must use https:// (plaintext http:// is only allowed for localhost): '{trimmed}'"
         )));
     }
+    Ok(trimmed)
+}
+
+/// Downloads the raw bytes of a remote client matrix JSON document over HTTP(S)
+/// without parsing or verifying it, so callers can verify a detached signature first.
+pub async fn fetch_remote_client_matrix_body(
+    url: &str,
+    host: &dyn HostServices,
+) -> PluginResult<String> {
+    let trimmed = validate_client_matrix_url(url)?;
     let req = HttpRequest::get(trimmed)
         .with_cookies(false)
         .with_header(
@@ -465,7 +471,56 @@ pub async fn fetch_remote_client_matrix(
             retryable: resp.status >= 500 || resp.status == 429,
         });
     }
-    let body = resp.text()?;
+    resp.text()
+}
+
+/// Fetches the detached base64 Ed25519 signature (`<matrix-url>.sig`) for a remote
+/// client matrix. Returns `Ok(None)` when the signature file does not exist (HTTP 404).
+pub async fn fetch_remote_client_matrix_signature(
+    url: &str,
+    host: &dyn HostServices,
+) -> PluginResult<Option<String>> {
+    let trimmed = validate_client_matrix_url(url)?;
+    let sig_url = format!("{}.sig", trimmed.trim_end_matches('/'));
+    let req = HttpRequest::get(&sig_url)
+        .with_cookies(false)
+        .with_header(
+            "user-agent",
+            format!("mediahub-rs/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .with_header("accept", "text/plain");
+    let resp = host.http(req).await?;
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(PluginError::Network {
+            message: format!(
+                "remote client matrix signature returned HTTP {} from {sig_url}",
+                resp.status
+            ),
+            status: Some(resp.status),
+            retryable: resp.status >= 500 || resp.status == 429,
+        });
+    }
+    let text = resp.text()?;
+    let trimmed_sig = text.trim();
+    if trimmed_sig.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed_sig.to_string()))
+}
+
+/// Downloads and validates a remote [`ClientMatrix`] JSON document over HTTP(S).
+///
+/// This helper does **not** verify a signature; use
+/// [`fetch_remote_client_matrix_body`] + [`fetch_remote_client_matrix_signature`]
+/// with Ed25519 verification (as `mh update` does) before trusting a remote matrix.
+pub async fn fetch_remote_client_matrix(
+    url: &str,
+    host: &dyn HostServices,
+) -> PluginResult<ClientMatrix> {
+    let body = fetch_remote_client_matrix_body(url, host).await?;
     ClientMatrix::parse_and_validate(&body)
 }
 

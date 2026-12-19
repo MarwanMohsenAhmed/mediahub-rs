@@ -8,7 +8,8 @@
 
 use base64::Engine as _;
 use mh_plugin_youtube::clients::{
-    fetch_remote_client_matrix, ClientMatrix, DEFAULT_CLIENT_MATRIX_URL,
+    fetch_remote_client_matrix_body, fetch_remote_client_matrix_signature, ClientMatrix,
+    DEFAULT_CLIENT_MATRIX_URL,
 };
 use mh_types::{HostServices, HttpRequest, PluginError, PluginResult};
 use ring::signature::{UnparsedPublicKey, ED25519};
@@ -22,6 +23,44 @@ const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 /// Pinned release Ed25519 public key (32 bytes, base64-encoded).
 /// Overridable via `MEDIAHUB_UPDATE_PUBKEY` for custom/test builds.
 const DEFAULT_RELEASE_ED25519_PUBKEY_B64: &str = "sXrAma4gX5Z/2491VhfRWN8yQgV9zYa+OB82hwEw2AQ=";
+
+/// Pinned Ed25519 public key for the remote YouTube client matrix signature.
+/// Defaults to the release signing key; overridable via `MEDIAHUB_CLIENTS_PUBKEY`.
+const DEFAULT_CLIENTS_ED25519_PUBKEY_B64: &str = DEFAULT_RELEASE_ED25519_PUBKEY_B64;
+
+fn clients_matrix_pubkey() -> String {
+    std::env::var("MEDIAHUB_CLIENTS_PUBKEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_CLIENTS_ED25519_PUBKEY_B64.to_string())
+}
+
+/// Downloads a remote client matrix and verifies its detached Ed25519 signature
+/// (`<url>.sig`) before parsing it.
+///
+/// When the signature file is missing (HTTP 404), syncing is refused unless
+/// `allow_unsigned` is `true`.
+pub async fn fetch_signed_client_matrix(
+    url: &str,
+    host: &dyn HostServices,
+    pubkey_b64: &str,
+    allow_unsigned: bool,
+) -> PluginResult<ClientMatrix> {
+    let body = fetch_remote_client_matrix_body(url, host).await?;
+    match fetch_remote_client_matrix_signature(url, host).await? {
+        Some(sig_b64) => {
+            verify_ed25519_signature(body.as_bytes(), &sig_b64, pubkey_b64)?;
+        }
+        None if !allow_unsigned => {
+            return Err(PluginError::Other(
+                "remote client matrix has no Ed25519 signature (<url>.sig); refusing to sync unsigned content. Pass --allow-unsigned-clients to override.".to_string(),
+            ));
+        }
+        None => {}
+    }
+    ClientMatrix::parse_and_validate(&body)
+}
 
 use std::cmp::Ordering;
 use std::io::Read;
@@ -396,7 +435,9 @@ pub fn verify_ed25519_signature(
         .map_err(|e| PluginError::Other(format!("invalid Ed25519 signature encoding: {e}")))?;
     let key = UnparsedPublicKey::new(&ED25519, &pubkey_bytes);
     key.verify(message, &sig_bytes).map_err(|_| {
-        PluginError::Other("Ed25519 signature verification failed; refusing update".to_string())
+        PluginError::Other(
+            "Ed25519 signature verification failed; refusing untrusted content".to_string(),
+        )
     })
 }
 
@@ -542,6 +583,7 @@ pub async fn run_update(
     matrix_url: Option<&str>,
     apply: bool,
     json_mode: bool,
+    allow_unsigned_clients: bool,
 ) -> PluginResult<()> {
     let should_check_release = !clients_only;
     let should_sync_clients = (clients_only || sync_clients || matrix_url.is_some()) && !check_only;
@@ -689,7 +731,9 @@ pub async fn run_update(
     let mut matrix_json = Value::Null;
     if should_sync_clients {
         let url = matrix_url.unwrap_or(DEFAULT_CLIENT_MATRIX_URL);
-        let matrix = fetch_remote_client_matrix(url, host).await?;
+        let matrix =
+            fetch_signed_client_matrix(url, host, &clients_matrix_pubkey(), allow_unsigned_clients)
+                .await?;
         let dest = ClientMatrix::cache_path(cache_dir);
         matrix.save_to_path(&dest).await?;
         if !json_mode {
@@ -702,6 +746,7 @@ pub async fn run_update(
         }
         matrix_json = json!({
             "source_url": url,
+            "signed": true,
             "saved_path": dest.display().to_string(),
             "schema_version": matrix.schema_version,
             "updated_at": matrix.updated_at,
@@ -852,5 +897,104 @@ mod tests {
         assert!(
             verify_ed25519_signature(msg, &sig_b64, DEFAULT_RELEASE_ED25519_PUBKEY_B64).is_err()
         );
+    }
+
+    struct MatrixHost {
+        body: String,
+        sig: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostServices for MatrixHost {
+        async fn http(&self, req: HttpRequest) -> PluginResult<mh_types::HttpResponse> {
+            let (status, body) = if req.url.ends_with(".sig") {
+                match &self.sig {
+                    Some(sig) => (200u16, sig.clone().into_bytes()),
+                    None => (404u16, Vec::new()),
+                }
+            } else {
+                (200u16, self.body.clone().into_bytes())
+            };
+            Ok(mh_types::HttpResponse {
+                status,
+                headers: std::collections::BTreeMap::new(),
+                multi_headers: std::collections::BTreeMap::new(),
+                body,
+                final_url: req.url,
+            })
+        }
+
+        async fn cache_get(&self, _key: &str) -> PluginResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        async fn cache_set(&self, _key: &str, _value: &[u8], _ttl_secs: u64) -> PluginResult<()> {
+            Ok(())
+        }
+    }
+
+    fn test_matrix_body() -> String {
+        let mut matrix = ClientMatrix::builtin();
+        matrix.updated_at = Some("2026-12-19".to_string());
+        serde_json::to_string(&matrix).unwrap()
+    }
+
+    fn test_keypair() -> (String, ring::signature::Ed25519KeyPair) {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+        (pub_b64, kp)
+    }
+
+    #[tokio::test]
+    async fn signed_client_matrix_accepts_valid_signature_and_rejects_tampering(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let body = test_matrix_body();
+        let (pub_b64, kp) = test_keypair();
+        let sig_b64 =
+            base64::engine::general_purpose::STANDARD.encode(kp.sign(body.as_bytes()).as_ref());
+        let url = "https://example.com/clients_matrix.json";
+
+        // Valid signature over canonical body succeeds.
+        let host = MatrixHost {
+            body: body.clone(),
+            sig: Some(format!("{sig_b64}\n")),
+        };
+        let matrix = fetch_signed_client_matrix(url, &host, &pub_b64, false).await?;
+        assert_eq!(matrix.updated_at.as_deref(), Some("2026-12-19"));
+
+        // Tampered body is rejected even though the signature is valid for the original.
+        let tampered = body.replace("2026-12-19", "2099-01-01");
+        let host = MatrixHost {
+            body: tampered,
+            sig: Some(sig_b64.clone()),
+        };
+        assert!(fetch_signed_client_matrix(url, &host, &pub_b64, false)
+            .await
+            .is_err());
+
+        // Wrong public key is rejected.
+        let (other_pub, _) = test_keypair();
+        let host = MatrixHost {
+            body: body.clone(),
+            sig: Some(sig_b64.clone()),
+        };
+        assert!(fetch_signed_client_matrix(url, &host, &other_pub, false)
+            .await
+            .is_err());
+
+        // Missing signature is refused by default, allowed only with explicit opt-in.
+        let host = MatrixHost {
+            body: body.clone(),
+            sig: None,
+        };
+        assert!(fetch_signed_client_matrix(url, &host, &pub_b64, false)
+            .await
+            .is_err());
+        let matrix = fetch_signed_client_matrix(url, &host, &pub_b64, true).await?;
+        assert_eq!(matrix.player_clients.len(), 4);
+        Ok(())
     }
 }
