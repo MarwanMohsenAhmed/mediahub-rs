@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Async-Tokio-000000?style=for-the-badge&amp;logo=tokio&amp;logoColor=white" alt="Tokio" />
   <img src="https://img.shields.io/badge/TLS-Rustls%20(No%20OpenSSL)-22c55e?style=for-the-badge&amp;logo=letsencrypt&amp;logoColor=white" alt="Rustls" />
-  <img src="https://img.shields.io/badge/Tests-127%2F127%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="127/127 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-164%2F164%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="164/164 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="MIT License" />
 </p>
 
@@ -52,10 +52,10 @@
 
 | Cold Start (`p50`, Linux) | Info Latency (`p50`) | Release Binary | Beta Gauntlet Score | Test Suite |
 | :---: | :---: | :---: | :---: | :---: |
-| **`3.5 ms`** | **`1.58 s`** | **`5.19 MiB`** | **`98 / 100`** | **`127 / 127`** |
-| `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` | zero hard fails | passing · zero hard fails |
+| **`3.5 ms`** | **`1.58 s`** | **`8.82 MiB`** | **`98 / 100`** | **`164 / 164`** |
+| `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` + bundled SQLite | zero hard fails | passing · zero hard fails |
 
-Cold start, binary size, and info latency numbers were measured on Linux x86_64. Windows release builds are larger (~6.9 MiB) and process startup is slower (~30 ms) because of PE loading and Defender scanning.
+Cold start and info latency were measured on Linux x86_64. Release binary size (`8.82 MiB`) is the Windows x86_64 build (now includes bundled SQLite for browser-cookie import); Windows process startup is also slower (~30 ms) because of PE loading and Defender scanning.
 
 </div>
 
@@ -66,7 +66,9 @@ Cold start, binary size, and info latency numbers were measured on Linux x86_64.
 >
 > **Beta (`v0.2.0-beta.2`)** builds on `v0.2.0-beta.1` (`--batch-file` downloads, `mh update` self-update with SHA256SUMS + `.old` rollback and rate-limit/cache degradation, human-friendly errors, `--weak-pc` low-memory mode, and a hot-updatable YouTube client matrix) as the Neon audit hardening release. **Beta Final Gauntlet: 98/100** (gate ≥88, zero hard fails; daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10) — see [`benchmarks/beta-final-gauntlet/REPORT.md`](benchmarks/beta-final-gauntlet/REPORT.md). Not covered yet: real Termux device, live-stream recording, members/age-gated cookies, live PO-token provider, ASR 4-language download.
 >
-> **Reliability architecture hardening (post-beta.2, on `main`).** Download resume is now keyed on a stable content identity (`MediaFormat::resume_key` + `.part.meta` v3) instead of the signed URL, so a 403/410 URL refresh or CDN host rotation preserves the chunk bitmap and byte offset; data is flushed before the bitmap marks a chunk complete; single-stream downloads retry from the persisted offset. All streaming requests (ranges, single-stream, HLS playlists/fragments, subtitles) go through one validated `NetClient::stream_get` policy enforcing initial-URL SSRF checks, per-source cookie scoping (subtitles included), and bounded response bodies. Media/API URLs are redacted in logs (no `expire`/`sig`/`ip`/`pot` query strings). Test suite: 127/127.
+> **Reliability architecture hardening (post-beta.2, on `main`).** Download resume is now keyed on a stable content identity (`MediaFormat::resume_key` + `.part.meta` v3) instead of the signed URL, so a 403/410 URL refresh or CDN host rotation preserves the chunk bitmap and byte offset; data is flushed before the bitmap marks a chunk complete; single-stream downloads retry from the persisted offset. All streaming requests (ranges, single-stream, HLS playlists/fragments, subtitles) go through one validated `NetClient::stream_get` policy enforcing initial-URL SSRF checks, per-source cookie scoping (subtitles included), and bounded response bodies. Media/API URLs are redacted in logs (no `expire`/`sig`/`ip`/`pot` query strings).
+>
+> **yt-dlp compatibility additions (on `main`).** `-f` accepts yt-dlp selector expressions (`bestvideo[height<=720]+bestaudio/best`, filters, `all`, `id+id`) and `-S/--format-sort`; `--cookies-from-browser chrome|edge|brave|firefox[:profile]` imports browser cookies (Firefox SQLite + Chromium Windows DPAPI v10; v20 App-Bound skipped with an actionable error); `mh search` supports `--sort`, `--upload-date`, `--duration`, `--type`, `--features` with multi-page pagination honoring `--limit` and enriched cards (views/duration/channel/live/Shorts); encrypted HLS `AES-128-CBC` streams decrypt natively (SAMPLE-AES stays typed `Unavailable`); output templates (`-o "%(title)s [%(id)s].%(ext)s"`), `--print`, `--simulate`/`--skip-download`, `--write-info-json`, `--restrict-filenames`, `--windows-filenames`, `--trim-filenames`. Test suite: 164/164.
 
 ---
 
@@ -144,8 +146,8 @@ Cold start, binary size, and info latency numbers were measured on Linux x86_64.
 | **1** | **Site Coverage** | **YouTube only** currently (other sites arrive once the plugin contract stabilizes). |
 | **2** | **JS Decipher & SABR** | **No JS signature decipherer or SABR yet**: videos/formats that only serve `signatureCipher` or SABR return a typed `DecipherRequired` / `SabrRequired` error rather than failing silently. |
 | **3** | **PO-Token Generation** | **No built-in PO-token generator**: on heavily flagged datacenter/VPN IPs, YouTube may require a Proof-of-Origin token (`PoTokenRequired`). `mh` ships a pluggable `PoTokenProvider` (static `--po-token` and `bgutil`-compatible HTTP provider); a real provider is still required on flagged IPs. |
-| **4** | **Restricted Content** | **Age-restricted / private / members-only videos** require Netscape cookies (`--cookies cookies.txt`, used only on cookie-capable clients). |
-| **5** | **Live & Encrypted HLS** | **Live HLS downloads finite playlist windows** (not continuous indefinite DVR recording), and `#EXT-X-KEY` encrypted playlists return a typed `Unavailable` error. |
+| **4** | **Restricted Content** | **Age-restricted / private / members-only videos** require cookies (`--cookies cookies.txt` or `--cookies-from-browser chrome|edge|brave|firefox[:profile]`, used only on cookie-capable clients). |
+| **5** | **Live & Encrypted HLS** | **Live HLS downloads finite playlist windows** (not continuous indefinite DVR recording). `#EXT-X-KEY:METHOD=AES-128` streams are decrypted natively; `SAMPLE-AES`/other methods return a typed `Unavailable` error. |
 | **6** | **Adaptive Muxing** | **`ffmpeg` required in `PATH`** for adaptive video+audio muxing (`best`, `1080p`, `720p`, etc.); progressive and audio-only streams work without `ffmpeg`. |
 | **7** | **Frozen Components** | **Desktop Launcher GUI & WASM plugin host are frozen** until Phase 1 exit gates are re-verified on a fresh harsh test. |
 
@@ -290,6 +292,16 @@ mh update --apply
 
 # Interrupted downloads resume automatically from .part + .part.meta (disable with --no-resume)
 mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 1080p -j 4 -o downloads
+
+# yt-dlp-style selectors, sort, templates, automate/inspect modes
+mh download dQw4w9WgXcQ -f "bestvideo[height<=720]+bestaudio/best" -S res,fps -o downloads
+mh download dQw4w9WgXcQ -o "clips/%(uploader)s/%(title)s [%(id)s].%(ext)s"
+mh download dQw4w9WgXcQ --simulate --print "%(id)s | %(title)s | %(duration_string)s" -f 251
+mh download dQw4w9WgXcQ audio --write-info-json --restrict-filenames -o downloads
+
+# Search filters/sort + paginated limits; import cookies straight from a browser profile
+mh search "lofi hip hop" --limit 30 --sort date --type video --duration long --features hd,subtitles
+mh --cookies-from-browser chrome:Default download dQw4w9WgXcQ 1080p -o downloads
 ```
 
 ---
@@ -310,7 +322,7 @@ mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 1080p -j 4 -o download
 | Alpha Harsh Rubric | 82 | **89** | 88 | 86 *(+Deno 83)* | not re-run |
 | Original Harsh Protocol (trend only: `44 → 78 → 85 → 84`) | 85 | — | 84 | 70 *(~76 +Deno)* | not re-run |
 
-Zero hard fails for `mh` in every Alpha.3 run and in the Beta Final Gauntlet (no silent corruption, no stdout pollution, no panic, no hang, no path traversal). Alpha.3 beats `yt-dlp` no-JS on all three Alpha rubrics. The Alpha.4 candidate's full three-harness rerun was aborted on a rate-limited network (ASR timedtext HTTP 429, info p50 gate not met in that environment), so Alpha.3 remains the last verified score on the older rubrics; Beta was scored on the new **Beta Final Gauntlet** rubric (daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10; gate ≥88, zero hard fails; measured at `cbdfc16` with 93/93 pre-run tests). The rubrics are **not** interchangeable. Post-`cbdfc16` reliability fixes bring the test suite to 127/127; the live gauntlet was not re-run after those fixes.
+Zero hard fails for `mh` in every Alpha.3 run and in the Beta Final Gauntlet (no silent corruption, no stdout pollution, no panic, no hang, no path traversal). Alpha.3 beats `yt-dlp` no-JS on all three Alpha rubrics. The Alpha.4 candidate's full three-harness rerun was aborted on a rate-limited network (ASR timedtext HTTP 429, info p50 gate not met in that environment), so Alpha.3 remains the last verified score on the older rubrics; Beta was scored on the new **Beta Final Gauntlet** rubric (daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10; gate ≥88, zero hard fails; measured at `cbdfc16` with 93/93 pre-run tests). The rubrics are **not** interchangeable. Post-`cbdfc16` reliability fixes bring the test suite to 164/164; the live gauntlet was not re-run after those fixes.
 
 ### Alpha Harsh Rubric Detail (Alpha.1 Run) — `mh` Alpha.1 **82** vs `yt-dlp` no-JS **86** / +Deno **83**
 
