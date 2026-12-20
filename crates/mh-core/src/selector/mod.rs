@@ -4,6 +4,12 @@
 //! multi-audio default-language & non-DRC prioritization, and HLS fallback.
 
 use mh_types::{MediaFormat, PluginError, PluginResult};
+
+mod expression;
+pub use expression::{
+    default_selector, select_with_expression, validate_selector, FormatSelection, SelectorError,
+    SortKey, SortKeySpec, SortSpec, DEFAULT_SELECTOR,
+};
 use std::collections::BTreeSet;
 
 /// User-facing audio codec preference used when ranking candidate audio streams.

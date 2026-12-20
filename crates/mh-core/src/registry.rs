@@ -2,7 +2,8 @@
 
 use crate::router::{normalize_browse_url, normalize_input_url, DomainRouter};
 use mh_types::{
-    ExtractResult, FeedPage, HostServices, PluginError, PluginManifest, PluginResult, SitePlugin,
+    ExtractResult, FeedPage, HostServices, PluginError, PluginManifest, PluginResult,
+    SearchQueryOptions, SitePlugin,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -107,6 +108,38 @@ impl Dispatcher {
         }
         debug!(plugin_id, query, "dispatching search");
         plugin.search(query, continuation, self.host.as_ref()).await
+    }
+
+    /// Searches a specific plugin by ID with structured sort/filter options.
+    pub async fn search_with_options(
+        &self,
+        plugin_id: &str,
+        query: &str,
+        options: &SearchQueryOptions,
+    ) -> PluginResult<FeedPage> {
+        let plugin = self
+            .registry
+            .get(plugin_id)
+            .ok_or_else(|| PluginError::NotFound(format!("plugin '{plugin_id}' not found")))?;
+        if !plugin.manifest().capabilities.search {
+            return Err(PluginError::Other(format!(
+                "plugin '{plugin_id}' does not support search"
+            )));
+        }
+        debug!(plugin_id, query, "dispatching search_with_options");
+        plugin
+            .search_with_options(query, options, self.host.as_ref())
+            .await
+    }
+
+    /// Lazily probes secondary/fallback format sources via the item's owning plugin.
+    pub async fn probe_secondary_formats(&self, result: &mut ExtractResult) -> PluginResult<usize> {
+        let Some(plugin) = self.registry.get(&result.item.plugin_id) else {
+            return Ok(0);
+        };
+        plugin
+            .probe_secondary_formats(result, self.host.as_ref())
+            .await
     }
 
     /// Browses a channel or playlist URL/ID using the matching plugin.

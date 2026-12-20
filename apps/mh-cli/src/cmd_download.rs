@@ -11,9 +11,6 @@ use mh_dl::{
     AudioCodecChoice, DownloadPhase, DownloadProgress, Downloader, EmbedSubtitle, MergeFormat,
     MuxExtras, RefreshedStream, TimeSection, UrlRefresher,
 };
-use mh_net::NetHost;
-use mh_plugin_youtube::clients::{ClientMatrix, LocaleConfig};
-use mh_plugin_youtube::po_token::PoTokenProvider;
 use mh_types::{MediaCardKind, PluginError, PluginResult};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -43,8 +40,6 @@ pub struct DownloadParams {
     pub audio_codec_pref: AudioCodecPref,
     pub video_codec_pref: VideoCodecPref,
     pub section: Option<TimeSection>,
-    pub locale: LocaleConfig,
-    pub client_matrix: Arc<ClientMatrix>,
     pub output: PathBuf,
     /// Optional yt-dlp-style output filename template (when `--output` contains `%(`).
     pub output_template: Option<String>,
@@ -96,10 +91,6 @@ fn selection_into_stream(selection: mh_core::FormatSelection) -> PluginResult<Se
 /// mid-download so expired signed `googlevideo.com` URLs resume seamlessly from `.part`.
 struct DispatcherUrlRefresher {
     dispatcher: Arc<Dispatcher>,
-    host: Arc<NetHost>,
-    po_provider: Arc<dyn PoTokenProvider>,
-    locale: LocaleConfig,
-    client_matrix: Arc<ClientMatrix>,
     url: String,
 }
 
@@ -121,28 +112,8 @@ impl UrlRefresher for DispatcherUrlRefresher {
         }
 
         // If the format originally came from a lazy secondary probe (e.g. progressive itag 18),
-        // re-probe secondary clients to refresh that exact format ID as well.
-        if fresh.item.plugin_id == "youtube" {
-            let tried: Vec<String> = fresh
-                .item
-                .formats
-                .iter()
-                .map(|f| f.provenance.client_name.clone())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let (extra_formats, _) =
-                mh_plugin_youtube::player::probe_secondary_formats_with_matrix(
-                    &fresh.item.id,
-                    &tried,
-                    self.host.as_ref(),
-                    Some(self.po_provider.as_ref()),
-                    &self.locale,
-                    &self.client_matrix,
-                )
-                .await;
-            fresh.item.formats.extend(extra_formats);
-            mh_plugin_youtube::player::disambiguate_format_ids(&mut fresh.item.formats);
+        // ask the owning plugin through Dispatcher to probe secondary sources.
+        if self.dispatcher.probe_secondary_formats(&mut fresh).await? > 0 {
             if let Some(found) = fresh
                 .item
                 .formats
@@ -169,8 +140,6 @@ impl UrlRefresher for DispatcherUrlRefresher {
 pub async fn download_single_video(
     dispatcher: &Arc<Dispatcher>,
     downloader: &Downloader,
-    host: &Arc<NetHost>,
-    po_provider: &Arc<dyn PoTokenProvider>,
     url: &str,
     params: &DownloadParams,
     archive: &HashSet<String>,
@@ -224,35 +193,9 @@ pub async fn download_single_video(
             params.video_codec_pref,
         ) {
             Ok(sel) => sel,
-            Err(first_err)
-                if should_probe_secondary_formats(
-                    &result.item.plugin_id,
-                    &params.preset,
-                    &first_err,
-                ) =>
-            {
-                let tried: Vec<String> = result
-                    .item
-                    .formats
-                    .iter()
-                    .map(|f| f.provenance.client_name.clone())
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .collect();
-                let (extra_formats, mut probe_warnings) =
-                    mh_plugin_youtube::player::probe_secondary_formats_with_matrix(
-                        &result.item.id,
-                        &tried,
-                        host.as_ref(),
-                        Some(po_provider.as_ref()),
-                        &params.locale,
-                        &params.client_matrix,
-                    )
-                    .await;
-                result.warnings.append(&mut probe_warnings);
-                if !extra_formats.is_empty() {
-                    result.item.formats.extend(extra_formats);
-                    mh_plugin_youtube::player::disambiguate_format_ids(&mut result.item.formats);
+            Err(first_err) if should_probe_secondary_formats(&params.preset, &first_err) => {
+                let added = dispatcher.probe_secondary_formats(&mut result).await?;
+                if added > 0 {
                     select_formats_with_prefs(
                         &result.item.formats,
                         params.preset.clone(),
@@ -438,10 +381,6 @@ pub async fn download_single_video(
 
     let refresher: Arc<dyn UrlRefresher> = Arc::new(DispatcherUrlRefresher {
         dispatcher: Arc::clone(dispatcher),
-        host: Arc::clone(host),
-        po_provider: Arc::clone(po_provider),
-        locale: params.locale.clone(),
-        client_matrix: Arc::clone(&params.client_matrix),
         url: result.item.url.clone(),
     });
 
@@ -587,13 +526,8 @@ async fn write_info_json_sidecar(
     Ok(sidecar)
 }
 
-fn should_probe_secondary_formats(
-    plugin_id: &str,
-    preset: &FormatPreset,
-    err: &PluginError,
-) -> bool {
-    plugin_id == "youtube"
-        && matches!(err, PluginError::Unavailable { .. })
+fn should_probe_secondary_formats(preset: &FormatPreset, err: &PluginError) -> bool {
+    matches!(err, PluginError::Unavailable { .. })
         && matches!(
             preset,
             FormatPreset::Progressive | FormatPreset::FormatId(_) | FormatPreset::FormatPair { .. }
@@ -606,8 +540,6 @@ fn should_probe_secondary_formats(
 pub async fn run_batch_file_download(
     dispatcher: &Arc<Dispatcher>,
     downloader: &Downloader,
-    host: &Arc<NetHost>,
-    po_provider: &Arc<dyn PoTokenProvider>,
     batch_path: &Path,
     extra_url: Option<&str>,
     params: &DownloadParams,
@@ -647,8 +579,6 @@ pub async fn run_batch_file_download(
             match run_batch_download(
                 dispatcher,
                 downloader,
-                host,
-                po_provider,
                 entry,
                 params,
                 playlist_items,
@@ -701,17 +631,7 @@ pub async fn run_batch_file_download(
             continue;
         }
 
-        match download_single_video(
-            dispatcher,
-            downloader,
-            host,
-            po_provider,
-            entry,
-            params,
-            &archive,
-        )
-        .await
-        {
+        match download_single_video(dispatcher, downloader, entry, params, &archive).await {
             Ok(outcome) => {
                 if outcome.status == "skipped" {
                     skipped += 1;
@@ -826,8 +746,6 @@ fn emit_batch_file_json_if_needed(
 pub async fn run_batch_download(
     dispatcher: &Arc<Dispatcher>,
     downloader: &Downloader,
-    host: &Arc<NetHost>,
-    po_provider: &Arc<dyn PoTokenProvider>,
     playlist_url: &str,
     params: &DownloadParams,
     playlist_items: Option<&str>,
@@ -917,17 +835,7 @@ pub async fn run_batch_download(
             card.title,
             card.id
         );
-        match download_single_video(
-            dispatcher,
-            downloader,
-            host,
-            po_provider,
-            &card.url,
-            params,
-            &archive,
-        )
-        .await
-        {
+        match download_single_video(dispatcher, downloader, &card.url, params, &archive).await {
             Ok(outcome) => {
                 if outcome.status == "skipped" {
                     skipped += 1;
@@ -1031,20 +939,7 @@ mod tests {
     use super::*;
     use mh_core::PluginRegistry;
     use mh_dl::DownloadOptions;
-    use mh_net::{NetClient, NetConfig};
-    struct EmptyPoTokenProvider;
-
-    #[async_trait]
-    impl PoTokenProvider for EmptyPoTokenProvider {
-        async fn get_po_token(
-            &self,
-            _video_id: &str,
-            _visitor_data: Option<&str>,
-            _host: &dyn HostServices,
-        ) -> Option<String> {
-            None
-        }
-    }
+    use mh_net::{NetClient, NetConfig, NetHost};
     use mh_types::{
         Capabilities, ExtractResult, FeedPage, FormatProvenance, HostServices, MediaCard,
         MediaFormat, MediaItem, PluginManifest, SitePlugin,
@@ -1084,8 +979,6 @@ mod tests {
             audio_codec_pref: AudioCodecPref::Auto,
             video_codec_pref: VideoCodecPref::Auto,
             section: None,
-            locale: LocaleConfig::default(),
-            client_matrix: Arc::new(ClientMatrix::default()),
             output,
             write_subs: false,
             write_auto_subs: false,
@@ -1261,12 +1154,7 @@ mod tests {
         }
     }
 
-    type TestHarness = (
-        Arc<Dispatcher>,
-        Downloader,
-        Arc<NetHost>,
-        Arc<dyn PoTokenProvider>,
-    );
+    type TestHarness = (Arc<Dispatcher>, Downloader, Arc<NetHost>);
 
     fn make_harness(plugin: Arc<StubPlugin>) -> PluginResult<TestHarness> {
         let net = NetClient::new(NetConfig {
@@ -1281,8 +1169,7 @@ mod tests {
             Arc::clone(&host) as Arc<dyn HostServices>,
         ));
         let downloader = Downloader::new(net, DownloadOptions::default());
-        let po_provider: Arc<dyn PoTokenProvider> = Arc::new(EmptyPoTokenProvider);
-        Ok((dispatcher, downloader, host, po_provider))
+        Ok((dispatcher, downloader, host))
     }
 
     /// Spawns a tiny local HTTP/1.1 server serving `payload` for valid MP4 downloads.
@@ -1326,46 +1213,33 @@ mod tests {
             reason: "no progressive".into(),
         };
         assert!(should_probe_secondary_formats(
-            "youtube",
             &FormatPreset::Progressive,
             &unavailable
         ));
         assert!(should_probe_secondary_formats(
-            "youtube",
             &FormatPreset::FormatId("18".into()),
             &unavailable
         ));
         assert!(should_probe_secondary_formats(
-            "youtube",
             &FormatPreset::FormatPair {
                 video_id: "137".into(),
                 audio_id: "140".into(),
             },
             &unavailable
         ));
-
         assert!(!should_probe_secondary_formats(
-            "stub",
-            &FormatPreset::Progressive,
-            &unavailable
-        ));
-        assert!(!should_probe_secondary_formats(
-            "youtube",
             &FormatPreset::Best,
             &unavailable
         ));
         assert!(!should_probe_secondary_formats(
-            "youtube",
             &FormatPreset::AudioOnly,
             &unavailable
         ));
         assert!(!should_probe_secondary_formats(
-            "youtube",
             &FormatPreset::MaxHeight(720),
             &unavailable
         ));
         assert!(!should_probe_secondary_formats(
-            "youtube",
             &FormatPreset::Progressive,
             &PluginError::NotFound("missing".into())
         ));
@@ -1404,15 +1278,8 @@ mod tests {
             })),
         );
         let plugin = Arc::new(StubPlugin::new(items, HashMap::new()));
-        let (dispatcher, _downloader, host, po_provider) = make_harness(plugin)?;
-        let refresher = DispatcherUrlRefresher {
-            dispatcher,
-            host,
-            po_provider,
-            locale: LocaleConfig::default(),
-            client_matrix: Arc::new(ClientMatrix::default()),
-            url,
-        };
+        let (dispatcher, _downloader, _host) = make_harness(plugin)?;
+        let refresher = DispatcherUrlRefresher { dispatcher, url };
 
         let found = refresher.refresh("18").await?;
         assert_eq!(found.url, "http://127.0.0.1:9/v.mp4");
@@ -1440,22 +1307,14 @@ mod tests {
             })),
         );
         let plugin = Arc::new(StubPlugin::new(items, HashMap::new()));
-        let (dispatcher, downloader, host, po_provider) = make_harness(plugin)?;
+        let (dispatcher, downloader, _host) = make_harness(plugin)?;
         let params = test_params(dir.clone());
 
         // Archived entry is skipped immediately without writing files.
         let mut archive = HashSet::new();
         archive.insert(archive_entry_key("stub", "abc12345678"));
-        let skipped = download_single_video(
-            &dispatcher,
-            &downloader,
-            &host,
-            &po_provider,
-            &video_url,
-            &params,
-            &archive,
-        )
-        .await?;
+        let skipped =
+            download_single_video(&dispatcher, &downloader, &video_url, &params, &archive).await?;
         assert_eq!(skipped.status, "skipped");
         assert!(skipped.path.is_none());
         assert_eq!(skipped.bytes, 0);
@@ -1464,8 +1323,6 @@ mod tests {
         let ok = download_single_video(
             &dispatcher,
             &downloader,
-            &host,
-            &po_provider,
             &video_url,
             &params,
             &HashSet::new(),
@@ -1506,22 +1363,15 @@ mod tests {
             })),
         );
         let plugin = Arc::new(StubPlugin::new(items, HashMap::new()));
-        let (dispatcher, downloader, host, po_provider) = make_harness(plugin)?;
+        let (dispatcher, downloader, _host) = make_harness(plugin)?;
 
         // --simulate / --print: no files written.
         let mut sim = test_params(dir.clone());
         sim.simulate = true;
         sim.print_template = Some("%(id)s".to_string());
-        let outcome = download_single_video(
-            &dispatcher,
-            &downloader,
-            &host,
-            &po_provider,
-            &video_url,
-            &sim,
-            &HashSet::new(),
-        )
-        .await?;
+        let outcome =
+            download_single_video(&dispatcher, &downloader, &video_url, &sim, &HashSet::new())
+                .await?;
         assert_eq!(outcome.status, "simulated");
         assert!(outcome.path.is_none());
         assert!(tokio::fs::read_dir(&dir)
@@ -1541,8 +1391,6 @@ mod tests {
         let outcome = download_single_video(
             &dispatcher,
             &downloader,
-            &host,
-            &po_provider,
             &video_url,
             &params,
             &HashSet::new(),
@@ -1588,20 +1436,8 @@ mod tests {
 
         // Empty playlist -> NotFound.
         let empty_plugin = Arc::new(StubPlugin::new(HashMap::new(), HashMap::new()));
-        let (d, dl, h, po) = make_harness(empty_plugin)?;
-        let res = run_batch_download(
-            &d,
-            &dl,
-            &h,
-            &po,
-            playlist_url,
-            &params,
-            None,
-            None,
-            false,
-            None,
-        )
-        .await;
+        let (d, dl, _h) = make_harness(empty_plugin)?;
+        let res = run_batch_download(&d, &dl, playlist_url, &params, None, None, false, None).await;
         assert!(matches!(res, Err(PluginError::NotFound(_))));
 
         // Multi-page playlist with non-Video card, archived card, good card, and failing card.
@@ -1638,15 +1474,13 @@ mod tests {
             },
         );
         let plugin = Arc::new(StubPlugin::new(items, pages));
-        let (d, dl, h, po) = make_harness(Arc::clone(&plugin))?;
+        let (d, dl, _h) = make_harness(Arc::clone(&plugin))?;
         let archive_path = dir.join("archive.txt");
 
         // ignore_errors=false stops on fail1.
         let err = run_batch_download(
             &d,
             &dl,
-            &h,
-            &po,
             playlist_url,
             &params,
             None,
@@ -1664,8 +1498,6 @@ mod tests {
         let ok = run_batch_download(
             &d,
             &dl,
-            &h,
-            &po,
             playlist_url,
             &params,
             None,
@@ -1692,20 +1524,9 @@ mod tests {
             },
         );
         let disk_plugin = Arc::new(StubPlugin::new(disk_items, disk_pages));
-        let (d, dl, h, po) = make_harness(disk_plugin)?;
-        let disk_err = run_batch_download(
-            &d,
-            &dl,
-            &h,
-            &po,
-            playlist_url,
-            &params,
-            None,
-            None,
-            true,
-            None,
-        )
-        .await;
+        let (d, dl, _h) = make_harness(disk_plugin)?;
+        let disk_err =
+            run_batch_download(&d, &dl, playlist_url, &params, None, None, true, None).await;
         assert!(matches!(disk_err, Err(PluginError::DiskLimit { .. })));
 
         server.abort();
@@ -1724,22 +1545,10 @@ mod tests {
         // Empty batch file -> Other error.
         let empty_file = dir.join("empty.txt");
         tokio::fs::write(&empty_file, "# only comments\n\n").await?;
-        let (d, dl, h, po) =
-            make_harness(Arc::new(StubPlugin::new(HashMap::new(), HashMap::new())))?;
-        let empty_err = run_batch_file_download(
-            &d,
-            &dl,
-            &h,
-            &po,
-            &empty_file,
-            None,
-            &params,
-            None,
-            None,
-            false,
-            None,
-        )
-        .await;
+        let (d, dl, _h) = make_harness(Arc::new(StubPlugin::new(HashMap::new(), HashMap::new())))?;
+        let empty_err =
+            run_batch_file_download(&d, &dl, &empty_file, None, &params, None, None, false, None)
+                .await;
         assert!(matches!(empty_err, Err(PluginError::Other(_))));
 
         // Mixed batch file with extra_url prepended and limit=2.
@@ -1761,14 +1570,12 @@ mod tests {
             "https://stub.test/watch?v=fail1".to_string(),
             StubExtract::Unavailable("nope"),
         );
-        let (d, dl, h, po) = make_harness(Arc::new(StubPlugin::new(items, HashMap::new())))?;
+        let (d, dl, _h) = make_harness(Arc::new(StubPlugin::new(items, HashMap::new())))?;
         let archive_path = dir.join("batch-archive.txt");
 
         let ok = run_batch_file_download(
             &d,
             &dl,
-            &h,
-            &po,
             &batch_file,
             Some("https://stub.test/watch?v=extra1"),
             &params,
@@ -1788,8 +1595,6 @@ mod tests {
         let all_fail = run_batch_file_download(
             &d,
             &dl,
-            &h,
-            &po,
             &all_fail_file,
             None,
             &params,
@@ -1809,11 +1614,10 @@ mod tests {
         );
         let disk_file = dir.join("disk.txt");
         tokio::fs::write(&disk_file, "https://stub.test/watch?v=disk1\n").await?;
-        let (d, dl, h, po) = make_harness(Arc::new(StubPlugin::new(disk_items, HashMap::new())))?;
-        let disk_err = run_batch_file_download(
-            &d, &dl, &h, &po, &disk_file, None, &params, None, None, true, None,
-        )
-        .await;
+        let (d, dl, _h) = make_harness(Arc::new(StubPlugin::new(disk_items, HashMap::new())))?;
+        let disk_err =
+            run_batch_file_download(&d, &dl, &disk_file, None, &params, None, None, true, None)
+                .await;
         assert!(matches!(disk_err, Err(PluginError::DiskLimit { .. })));
 
         server.abort();

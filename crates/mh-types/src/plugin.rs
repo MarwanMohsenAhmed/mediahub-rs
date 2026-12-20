@@ -174,6 +174,18 @@ pub trait HostServices: Send + Sync {
     async fn cache_set(&self, key: &str, value: &[u8], ttl_secs: u64) -> PluginResult<()>;
 }
 
+/// Plugin-agnostic search options passed through [`SitePlugin::search_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchQueryOptions {
+    pub sort: Option<String>,
+    pub upload_date: Option<String>,
+    pub duration: Option<String>,
+    pub kind: Option<String>,
+    pub features: Vec<String>,
+    pub limit: Option<usize>,
+    pub continuation: Option<String>,
+}
+
 /// Trait implemented by every site extractor plugin in MediaHub.
 #[async_trait]
 pub trait SitePlugin: Send + Sync {
@@ -191,6 +203,36 @@ pub trait SitePlugin: Send + Sync {
         continuation: Option<&str>,
         host: &dyn HostServices,
     ) -> PluginResult<FeedPage>;
+
+    /// Searches the site with structured sort/filter options.
+    ///
+    /// Plugins that do not support structured filters inherit the default
+    /// implementation which delegates to [`SitePlugin::search`].
+    async fn search_with_options(
+        &self,
+        query: &str,
+        options: &SearchQueryOptions,
+        host: &dyn HostServices,
+    ) -> PluginResult<FeedPage> {
+        let mut page = self
+            .search(query, options.continuation.as_deref(), host)
+            .await?;
+        if let Some(limit) = options.limit {
+            page.items.truncate(limit);
+        }
+        Ok(page)
+    }
+
+    /// Lazily probes secondary/fallback extraction sources for an already-extracted
+    /// item (e.g. progressive formats from secondary clients) and merges any new
+    /// formats/warnings into `result`. Returns the number of newly added formats.
+    async fn probe_secondary_formats(
+        &self,
+        _result: &mut ExtractResult,
+        _host: &dyn HostServices,
+    ) -> PluginResult<usize> {
+        Ok(0)
+    }
 
     /// Browses a channel, playlist, or feed URL/identifier with optional pagination.
     async fn browse(

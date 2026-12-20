@@ -14,4 +14,6 @@ pub use media::{
     Chapter, ExtractResult, FeedPage, FormatProvenance, MediaCard, MediaCardKind, MediaFormat,
     MediaItem, SubtitleTrack, Thumbnail,
 };
-pub use plugin::{HostServices, HttpMethod, HttpRequest, HttpResponse, SitePlugin};
+pub use plugin::{
+    HostServices, HttpMethod, HttpRequest, HttpResponse, SearchQueryOptions, SitePlugin,
+};
