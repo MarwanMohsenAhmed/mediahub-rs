@@ -157,9 +157,9 @@ impl BgutilHttpProvider {
             PoTokenContext::Gvs => "gvs",
         };
         let has_visitor = visitor_data.map(str::trim).is_some_and(|s| !s.is_empty());
-        // Avoid caching Player tokens under a video ID fallback when visitorData failed to load.
-        let should_cache = !(context == PoTokenContext::Player && !has_visitor);
-        let cache_key = format!("yt:pot:v2:{context_tag}:{}:{binding}", self.base_url);
+        // Avoid caching GVS tokens under a video ID fallback when visitorData failed to load.
+        let should_cache = !(context == PoTokenContext::Gvs && !has_visitor);
+        let cache_key = format!("yt:pot:v3:{context_tag}:{}:{binding}", self.base_url);
         if !bypass_cache && should_cache {
             if let Ok(Some(bytes)) = host.cache_get(&cache_key).await {
                 if let Ok(cached) = String::from_utf8(bytes) {
@@ -317,8 +317,9 @@ fn redact_endpoint_url(raw: &str) -> String {
         .unwrap_or_else(|_| "<invalid-url>".to_string())
 }
 
-/// Picks the `content_binding` bgutil-compatible providers expect: player tokens bind to
-/// `visitorData` (falling back to the video ID), GVS tokens bind to the video ID.
+/// Picks the `content_binding` bgutil-compatible providers expect per YouTube/BotGuard
+/// protocol: `Player` tokens bind to `video_id`, while `Gvs` tokens bind to `visitorData`
+/// (falling back to `video_id` only if `visitorData` is unavailable).
 fn content_binding<'a>(
     context: PoTokenContext,
     video_id: &'a str,
@@ -330,8 +331,8 @@ fn content_binding<'a>(
     };
     let visitor = visitor_data.map(str::trim).filter(|s| !s.is_empty());
     match context {
-        PoTokenContext::Player => visitor.or(vid).unwrap_or("default"),
-        PoTokenContext::Gvs => vid.or(visitor).unwrap_or("default"),
+        PoTokenContext::Player => vid.or(visitor).unwrap_or("default"),
+        PoTokenContext::Gvs => visitor.or(vid).unwrap_or("default"),
     }
 }
 
@@ -524,8 +525,12 @@ mod tests {
     async fn bgutil_http_provider_fetches_and_caches_po_token() {
         let host = MockHost::new(false);
         let provider = BgutilHttpProvider::new("http://127.0.0.1:4416");
-        let tok1 = provider.get_po_token("dQw4w9WgXcQ", None, &host).await;
-        let tok2 = provider.get_po_token("dQw4w9WgXcQ", None, &host).await;
+        let tok1 = provider
+            .get_po_token("dQw4w9WgXcQ", Some("visitor_123"), &host)
+            .await;
+        let tok2 = provider
+            .get_po_token("dQw4w9WgXcQ", Some("visitor_123"), &host)
+            .await;
         assert_eq!(tok1.as_deref(), Some("MnR_bgutil_test_token_123"));
         assert_eq!(tok2.as_deref(), Some("MnR_bgutil_test_token_123"));
         assert_eq!(
@@ -544,7 +549,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bgutil_provider_binds_player_to_visitor_data_and_gvs_to_video_id() {
+    async fn bgutil_provider_binds_player_to_video_id_and_gvs_to_visitor_data() {
         let host = MockHost::new(false);
         let provider = BgutilHttpProvider::new("http://127.0.0.1:4416");
         let player1 = provider
@@ -591,13 +596,13 @@ mod tests {
         let bodies = host.bodies.lock().await.clone();
         assert_eq!(bodies.len(), 2);
         assert!(
-            bodies[0].contains("\"content_binding\":\"visitor_123\""),
-            "player request should bind visitorData: {}",
+            bodies[0].contains("\"content_binding\":\"dQw4w9WgXcQ\""),
+            "player request should bind video id: {}",
             bodies[0]
         );
         assert!(
-            bodies[1].contains("\"content_binding\":\"dQw4w9WgXcQ\""),
-            "gvs request should bind video id: {}",
+            bodies[1].contains("\"content_binding\":\"visitor_123\""),
+            "gvs request should bind visitorData: {}",
             bodies[1]
         );
     }
@@ -606,17 +611,17 @@ mod tests {
     fn content_binding_selects_context_specific_identifiers() {
         assert_eq!(
             content_binding(PoTokenContext::Player, "vid", Some("visitor")),
-            "visitor"
-        );
-        assert_eq!(content_binding(PoTokenContext::Player, "vid", None), "vid");
-        assert_eq!(
-            content_binding(PoTokenContext::Gvs, "vid", Some("visitor")),
             "vid"
         );
         assert_eq!(
-            content_binding(PoTokenContext::Gvs, "", Some("visitor")),
+            content_binding(PoTokenContext::Player, "", Some("visitor")),
             "visitor"
         );
+        assert_eq!(
+            content_binding(PoTokenContext::Gvs, "vid", Some("visitor")),
+            "visitor"
+        );
+        assert_eq!(content_binding(PoTokenContext::Gvs, "vid", None), "vid");
     }
 
     #[tokio::test]
@@ -646,21 +651,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bgutil_player_does_not_cache_without_visitor_data() {
+    async fn bgutil_gvs_does_not_cache_without_visitor_data() {
         let host = MockHost::new(false);
         let provider = BgutilHttpProvider::new("http://127.0.0.1:4416");
         let first = provider
-            .get_po_token_for(PoTokenContext::Player, "dQw4w9WgXcQ", None, &host)
+            .get_po_token_for(PoTokenContext::Gvs, "dQw4w9WgXcQ", None, &host)
             .await;
         let second = provider
-            .get_po_token_for(PoTokenContext::Player, "dQw4w9WgXcQ", None, &host)
+            .get_po_token_for(PoTokenContext::Gvs, "dQw4w9WgXcQ", None, &host)
             .await;
         assert!(first.is_some());
         assert!(second.is_some());
         assert_eq!(
             host.http_calls.load(Ordering::Relaxed),
             2,
-            "missing visitorData must not poison Player cache under video_id"
+            "missing visitorData must not poison GVS cache under video_id"
         );
     }
 
