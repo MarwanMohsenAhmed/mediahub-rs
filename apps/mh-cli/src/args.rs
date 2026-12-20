@@ -365,6 +365,10 @@ fn is_value_taking_option(flag: &str) -> bool {
     matches!(
         flag,
         "--cookies"
+            | "--cookies-from-browser"
+            | "--proxy"
+            | "--socket-timeout"
+            | "--retries"
             | "--cache-dir"
             | "--client-matrix"
             | "--po-token"
@@ -375,23 +379,35 @@ fn is_value_taking_option(flag: &str) -> bool {
             | "--batch-file"
             | "-f"
             | "--format"
+            | "-S"
+            | "--format-sort"
             | "--audio-lang"
             | "--merge-format"
             | "--audio-codec"
             | "--download-sections"
             | "-o"
             | "--output"
+            | "--print"
+            | "--trim-filenames"
             | "-j"
             | "--concurrency"
             | "--ffmpeg"
             | "--sub-langs"
             | "--sub-format"
             | "--sleep-subtitles"
+            | "--limit-rate"
+            | "--sleep-interval"
+            | "--live-duration"
             | "--playlist-items"
             | "--limit"
             | "--download-archive"
             | "--plugin"
             | "--continuation"
+            | "--sort"
+            | "--upload-date"
+            | "--duration"
+            | "--type"
+            | "--features"
             | "--matrix-url"
     )
 }
@@ -540,5 +556,50 @@ mod tests {
 
         let help = norm(&["mh", "info", "--help"]);
         assert_eq!(help[2], "--help");
+    }
+
+    #[test]
+    fn value_taking_options_stay_in_sync_with_clap_command() {
+        use clap::CommandFactory;
+        fn check_cmd(cmd: &clap::Command) {
+            for arg in cmd.get_arguments() {
+                if arg.is_positional() {
+                    continue;
+                }
+                let takes_value = arg
+                    .get_num_args()
+                    .map(|r| r.max_values() > 0)
+                    .unwrap_or(false)
+                    && !matches!(
+                        arg.get_action(),
+                        clap::ArgAction::SetTrue
+                            | clap::ArgAction::SetFalse
+                            | clap::ArgAction::Count
+                            | clap::ArgAction::Help
+                            | clap::ArgAction::Version
+                    );
+                if !takes_value {
+                    continue;
+                }
+                if let Some(long) = arg.get_long() {
+                    let flag = format!("--{long}");
+                    assert!(
+                        is_value_taking_option(&flag),
+                        "missing value-taking long flag {flag} in is_value_taking_option"
+                    );
+                }
+                if let Some(short) = arg.get_short() {
+                    let flag = format!("-{short}");
+                    assert!(
+                        is_value_taking_option(&flag),
+                        "missing value-taking short flag {flag} in is_value_taking_option"
+                    );
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                check_cmd(sub);
+            }
+        }
+        check_cmd(&Cli::command());
     }
 }

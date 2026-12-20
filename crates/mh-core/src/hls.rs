@@ -122,7 +122,7 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
     let mut last_byte_range_end: u64 = 0;
 
     for raw_line in content.lines() {
-        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() {
             continue;
         }
@@ -352,19 +352,19 @@ fn parse_resolution(raw: &str) -> Option<(u32, u32)> {
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
-/// Parses a 128-bit HLS `IV` hex string (e.g. `0x000102...0f`).
+/// Parses a 128-bit HLS `IV` hex string (e.g. `0x000102...0f` or short `0x1`, left-padded per RFC 8216).
 fn parse_iv_hex(raw: &str) -> Option<[u8; 16]> {
-    let hex = raw
-        .trim()
+    let trimmed = raw.trim();
+    let hex = trimmed
         .strip_prefix("0x")
-        .or_else(|| raw.trim().strip_prefix("0X"))
-        .unwrap_or_else(|| raw.trim());
-    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    if hex.is_empty() || hex.len() > 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
+    let padded = format!("{hex:0>32}");
     let mut out = [0u8; 16];
     for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        *slot = u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
 }

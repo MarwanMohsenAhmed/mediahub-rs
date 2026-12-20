@@ -742,12 +742,13 @@ fn parse_numeric_value(raw: &str) -> Result<f64, SelectorError> {
     let parsed: f64 = num_part.trim().parse().map_err(|_| {
         SelectorError::InvalidValue(format!("invalid numeric filter value '{trimmed}'"))
     })?;
-    if !parsed.is_finite() {
+    let scaled = parsed * multiplier;
+    if !parsed.is_finite() || !scaled.is_finite() {
         return Err(SelectorError::InvalidValue(format!(
             "numeric filter value '{trimmed}' is not finite"
         )));
     }
-    Ok(parsed * multiplier)
+    Ok(scaled)
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,30 +1015,37 @@ fn compare_option_f64(a: Option<f64>, b: Option<f64>, descending: bool) -> Order
 }
 
 fn default_compare(a: &MediaFormat, b: &MediaFormat) -> Ordering {
-    let vcodec_cmp = if a.has_video && b.has_video {
-        compare_option_f64(
-            vcodec_score(a.video_codec.as_deref()),
-            vcodec_score(b.video_codec.as_deref()),
-            true,
-        )
-    } else {
-        Ordering::Equal
-    };
-    let acodec_cmp = if a.has_audio && b.has_audio {
-        compare_option_f64(
-            acodec_score(a.audio_codec.as_deref()),
-            acodec_score(b.audio_codec.as_deref()),
-            true,
-        )
-    } else {
-        Ordering::Equal
-    };
+    // Total strict weak ordering: resolution -> fps -> video codec -> audio codec -> bitrate -> size.
+    // Always compare total Option<f64> scores (never gated on `a.has_video && b.has_video`) so
+    // mixed video/audio/combined lists can never form an ordering cycle.
     let res_cmp = compare_option_f64(
         resolution(a).map(f64::from),
         resolution(b).map(f64::from),
         true,
     );
-    let fps_cmp = compare_option_f64(a.fps.map(f64::from), b.fps.map(f64::from), true);
+    let fps_cmp = compare_option_f64(
+        a.fps.filter(|v| v.is_finite()).map(f64::from),
+        b.fps.filter(|v| v.is_finite()).map(f64::from),
+        true,
+    );
+    let vcodec_cmp = compare_option_f64(
+        a.has_video
+            .then(|| vcodec_score(a.video_codec.as_deref()))
+            .flatten(),
+        b.has_video
+            .then(|| vcodec_score(b.video_codec.as_deref()))
+            .flatten(),
+        true,
+    );
+    let acodec_cmp = compare_option_f64(
+        a.has_audio
+            .then(|| acodec_score(a.audio_codec.as_deref()))
+            .flatten(),
+        b.has_audio
+            .then(|| acodec_score(b.audio_codec.as_deref()))
+            .flatten(),
+        true,
+    );
     let br_cmp = compare_option_f64(
         a.bitrate_bps.map(|v| v as f64),
         b.bitrate_bps.map(|v| v as f64),
@@ -1048,10 +1056,10 @@ fn default_compare(a: &MediaFormat, b: &MediaFormat) -> Ordering {
         b.content_length.map(|v| v as f64),
         true,
     );
-    vcodec_cmp
-        .then(acodec_cmp)
-        .then(res_cmp)
+    res_cmp
         .then(fps_cmp)
+        .then(vcodec_cmp)
+        .then(acodec_cmp)
         .then(br_cmp)
         .then(size_cmp)
         .then_with(|| a.format_id.cmp(&b.format_id))

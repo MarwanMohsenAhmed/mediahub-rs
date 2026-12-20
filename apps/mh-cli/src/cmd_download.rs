@@ -336,11 +336,9 @@ pub async fn download_single_video(
         });
     }
 
-    if params.sleep_interval_secs > 0.0 {
-        tokio::time::sleep(std::time::Duration::from_secs_f64(
-            params.sleep_interval_secs,
-        ))
-        .await;
+    if params.sleep_interval_secs.is_finite() && params.sleep_interval_secs > 0.0 {
+        let secs = params.sleep_interval_secs.min(86_400.0);
+        tokio::time::sleep(std::time::Duration::from_secs_f64(secs)).await;
     }
 
     // Download subtitles first if requested (or when `--embed-subs` is active) so they can
@@ -726,7 +724,7 @@ pub async fn run_batch_file_download(
                             outcome.id
                         );
                     }
-                } else {
+                } else if outcome.status == "succeeded" {
                     succeeded += 1;
                     if let Some(arch_p) = archive_path {
                         let key = archive_entry_key("youtube", &outcome.id);
@@ -739,6 +737,8 @@ pub async fn run_batch_file_download(
                             println!("Saved: {}", p.display());
                         }
                     }
+                } else {
+                    skipped += 1;
                 }
                 let mut val = outcome.to_json();
                 if let Some(obj) = val.as_object_mut() {
@@ -931,7 +931,7 @@ pub async fn run_batch_download(
             Ok(outcome) => {
                 if outcome.status == "skipped" {
                     skipped += 1;
-                } else {
+                } else if outcome.status == "succeeded" {
                     succeeded += 1;
                     if let Some(arch_p) = archive_path {
                         let key = archive_entry_key("youtube", &outcome.id);
@@ -944,6 +944,8 @@ pub async fn run_batch_download(
                             println!("Saved: {}", p.display());
                         }
                     }
+                } else {
+                    skipped += 1;
                 }
                 let mut val = outcome.to_json();
                 if let Some(obj) = val.as_object_mut() {

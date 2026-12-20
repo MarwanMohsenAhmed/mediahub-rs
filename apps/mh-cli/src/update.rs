@@ -41,25 +41,29 @@ fn clients_matrix_pubkey() -> String {
 ///
 /// When the signature file is missing (HTTP 404), syncing is refused unless
 /// `allow_unsigned` is `true`.
+/// Downloads, optionally verifies detached Ed25519 signature (`<url>.sig`), and parses a
+/// remote client matrix. Returns `(matrix, signature_verified)`.
 pub async fn fetch_signed_client_matrix(
     url: &str,
     host: &dyn HostServices,
     pubkey_b64: &str,
     allow_unsigned: bool,
-) -> PluginResult<ClientMatrix> {
+) -> PluginResult<(ClientMatrix, bool)> {
     let body = fetch_remote_client_matrix_body(url, host).await?;
-    match fetch_remote_client_matrix_signature(url, host).await? {
+    let signed = match fetch_remote_client_matrix_signature(url, host).await? {
         Some(sig_b64) => {
             verify_ed25519_signature(body.as_bytes(), &sig_b64, pubkey_b64)?;
+            true
         }
         None if !allow_unsigned => {
             return Err(PluginError::Other(
                 "remote client matrix has no Ed25519 signature (<url>.sig); refusing to sync unsigned content. Pass --allow-unsigned-clients to override.".to_string(),
             ));
         }
-        None => {}
-    }
-    ClientMatrix::parse_and_validate(&body)
+        None => false,
+    };
+    let matrix = ClientMatrix::parse_and_validate(&body)?;
+    Ok((matrix, signed))
 }
 
 use std::cmp::Ordering;
@@ -226,16 +230,18 @@ pub fn select_release_asset<'a>(
         "windows" => &["windows", "win64", "pc-windows"],
         "macos" => &["macos", "darwin", "apple"],
         "android" => &["android", "termux"],
-        _ => &["linux", "unknown-linux"],
+        "linux" => &["linux", "unknown-linux"],
+        _ => return None,
     };
-    let arch_tokens: &[&str] = match target_arch {
-        "aarch64" => &["aarch64", "arm64"],
-        "arm" => &["armv7", "arm"],
-        "x86" => &["i686", "x86", "win32"],
-        _ => &["x86_64", "amd64", "x64", "win64"],
+    let (arch_tokens, arch_exclude): (&[&str], &[&str]) = match target_arch {
+        "aarch64" => (&["aarch64", "arm64"], &[]),
+        "arm" => (&["armv7", "armhf", "arm"], &["arm64", "aarch64"]),
+        "x86" => (&["i686", "x86", "win32"], &["x86_64"]),
+        "x86_64" => (&["x86_64", "amd64", "x64", "win64"], &[]),
+        _ => return None,
     };
 
-    // Ignore checksum/signature sidecars when choosing a binary archive.
+    // Ignore checksum/signature/metadata sidecars when choosing a binary archive.
     let binaries: Vec<&ReleaseAsset> = assets
         .iter()
         .filter(|a| {
@@ -244,21 +250,17 @@ pub fn select_release_asset<'a>(
                 && !lower.ends_with(".sha512")
                 && !lower.ends_with(".sig")
                 && !lower.ends_with(".asc")
+                && !lower.ends_with(".txt")
+                && !lower.ends_with(".json")
         })
         .collect();
 
-    // First pass: match both OS and architecture.
-    if let Some(found) = binaries.iter().copied().find(|a| {
-        let lower = a.name.to_ascii_lowercase();
-        os_tokens.iter().any(|t| lower.contains(t)) && arch_tokens.iter().any(|t| lower.contains(t))
-    }) {
-        return Some(found);
-    }
-
-    // Second pass: match OS only (e.g. single-arch release asset).
+    // Match BOTH OS and architecture so e.g. Intel macOS never downloads an aarch64 binary.
     binaries.iter().copied().find(|a| {
         let lower = a.name.to_ascii_lowercase();
         os_tokens.iter().any(|t| lower.contains(t))
+            && arch_tokens.iter().any(|t| lower.contains(t))
+            && !arch_exclude.iter().any(|t| lower.contains(t))
     })
 }
 
@@ -459,13 +461,24 @@ pub fn swap_current_exe(new_bytes: &[u8]) -> PluginResult<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755));
     }
-    let _ = std::fs::remove_file(&old_path);
-    std::fs::rename(&exe, &old_path)
-        .map_err(|e| PluginError::Other(format!("backing up current exe: {e}")))?;
+    if old_path.exists() {
+        // Keep previous backup if backup rename fails; use a staging name when replacing.
+        let _ = std::fs::remove_file(&old_path);
+    }
+    if let Err(e) = std::fs::rename(&exe, &old_path) {
+        let _ = std::fs::remove_file(&new_path);
+        return Err(PluginError::Other(format!("backing up current exe: {e}")));
+    }
     if let Err(e) = std::fs::rename(&new_path, &exe) {
-        let _ = std::fs::rename(&old_path, &exe);
+        let _ = std::fs::remove_file(&new_path);
+        let rollback = std::fs::rename(&old_path, &exe);
+        let suffix = if rollback.is_ok() {
+            "rolled back"
+        } else {
+            "ROLLBACK FAILED - restore manually from .old"
+        };
         return Err(PluginError::Other(format!(
-            "installing new exe (rolled back): {e}"
+            "installing new exe ({suffix}): {e}"
         )));
     }
     Ok(old_path)
@@ -517,20 +530,27 @@ async fn apply_update(
             .with_cookies(false)
             .with_header("user-agent", format!("mediahub-rs/{CURRENT_VERSION}")))
     };
+    // Fetch and verify SHA256SUMS.txt + signature BEFORE downloading the release zip.
     let sums_resp = host.http(fetch_asset(&sums_asset.download_url)?).await?;
-    let sig_resp = host.http(fetch_asset(&sig_asset.download_url)?).await?;
-    let asset_resp = host.http(fetch_asset(&asset.download_url)?).await?;
-    if !(200..300).contains(&sums_resp.status)
-        || !(200..300).contains(&sig_resp.status)
-        || !(200..300).contains(&asset_resp.status)
-    {
+    if !(200..300).contains(&sums_resp.status) {
         return Err(PluginError::Network {
             message: format!(
-                "downloading update asset failed (HTTP {}/{}/{})",
-                asset_resp.status, sums_resp.status, sig_resp.status
+                "downloading SHA256SUMS.txt failed (HTTP {})",
+                sums_resp.status
             ),
-            status: Some(asset_resp.status),
-            retryable: true,
+            status: Some(sums_resp.status),
+            retryable: sums_resp.status >= 500 || sums_resp.status == 429,
+        });
+    }
+    let sig_resp = host.http(fetch_asset(&sig_asset.download_url)?).await?;
+    if !(200..300).contains(&sig_resp.status) {
+        return Err(PluginError::Network {
+            message: format!(
+                "downloading SHA256SUMS.txt.sig failed (HTTP {})",
+                sig_resp.status
+            ),
+            status: Some(sig_resp.status),
+            retryable: sig_resp.status >= 500 || sig_resp.status == 429,
         });
     }
     let pubkey_b64 = std::env::var("MEDIAHUB_UPDATE_PUBKEY")
@@ -539,6 +559,17 @@ async fn apply_update(
         .unwrap_or_else(|| DEFAULT_RELEASE_ED25519_PUBKEY_B64.to_string());
     let sig_b64 = String::from_utf8_lossy(&sig_resp.body);
     verify_ed25519_signature(&sums_resp.body, &sig_b64, &pubkey_b64)?;
+    let asset_resp = host.http(fetch_asset(&asset.download_url)?).await?;
+    if !(200..300).contains(&asset_resp.status) {
+        return Err(PluginError::Network {
+            message: format!(
+                "downloading update asset '{}' failed (HTTP {})",
+                asset.name, asset_resp.status
+            ),
+            status: Some(asset_resp.status),
+            retryable: asset_resp.status >= 500 || asset_resp.status == 429,
+        });
+    }
     let sums = String::from_utf8_lossy(&sums_resp.body).to_string();
     if !verify_sha256sums(&asset_resp.body, &sums, &asset.name) {
         return Err(PluginError::Other(format!(
@@ -679,14 +710,17 @@ pub async fn run_update(
             if apply {
                 if update_available {
                     let applied = apply_update(host, &info, json_mode).await?;
-                    if json_mode {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&json!({"release": applied}))
-                                .unwrap_or_default()
-                        );
+                    release_json = applied;
+                    if !should_sync_clients {
+                        if json_mode {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({"release": release_json}))
+                                    .unwrap_or_default()
+                            );
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 } else if !json_mode {
                     println!("Already up to date (v{CURRENT_VERSION}).");
                 }
@@ -731,14 +765,15 @@ pub async fn run_update(
     let mut matrix_json = Value::Null;
     if should_sync_clients {
         let url = matrix_url.unwrap_or(DEFAULT_CLIENT_MATRIX_URL);
-        let matrix =
+        let (matrix, signed) =
             fetch_signed_client_matrix(url, host, &clients_matrix_pubkey(), allow_unsigned_clients)
                 .await?;
         let dest = ClientMatrix::cache_path(cache_dir);
         matrix.save_to_path(&dest).await?;
         if !json_mode {
             println!(
-                "Client matrix synced: {} player client(s) ({}) -> {}",
+                "Client matrix synced ({}): {} player client(s) ({}) -> {}",
+                if signed { "signed" } else { "UNSIGNED" },
                 matrix.player_clients.len(),
                 matrix.summary_names(),
                 dest.display()
@@ -746,7 +781,7 @@ pub async fn run_update(
         }
         matrix_json = json!({
             "source_url": url,
-            "signed": true,
+            "signed": signed,
             "saved_path": dest.display().to_string(),
             "schema_version": matrix.schema_version,
             "updated_at": matrix.updated_at,
@@ -962,7 +997,8 @@ mod tests {
             body: body.clone(),
             sig: Some(format!("{sig_b64}\n")),
         };
-        let matrix = fetch_signed_client_matrix(url, &host, &pub_b64, false).await?;
+        let (matrix, signed) = fetch_signed_client_matrix(url, &host, &pub_b64, false).await?;
+        assert!(signed);
         assert_eq!(matrix.updated_at.as_deref(), Some("2026-12-19"));
 
         // Tampered body is rejected even though the signature is valid for the original.
@@ -993,8 +1029,32 @@ mod tests {
         assert!(fetch_signed_client_matrix(url, &host, &pub_b64, false)
             .await
             .is_err());
-        let matrix = fetch_signed_client_matrix(url, &host, &pub_b64, true).await?;
+        let (matrix, signed) = fetch_signed_client_matrix(url, &host, &pub_b64, true).await?;
+        assert!(!signed);
         assert_eq!(matrix.player_clients.len(), 4);
         Ok(())
+    }
+
+    #[test]
+    fn select_release_asset_never_mismatches_arch() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "mh-macos-aarch64.zip".to_string(),
+                download_url: "https://example.com/mac-arm64.zip".to_string(),
+                size_bytes: Some(1),
+            },
+            ReleaseAsset {
+                name: "mh-linux-x86_64.zip".to_string(),
+                download_url: "https://example.com/linux-x64.zip".to_string(),
+                size_bytes: Some(1),
+            },
+        ];
+        assert!(select_release_asset(&assets, "macos", "x86_64").is_none());
+        assert!(select_release_asset(&assets, "linux", "arm").is_none());
+        assert!(select_release_asset(&assets, "linux", "x86").is_none());
+        assert_eq!(
+            select_release_asset(&assets, "macos", "aarch64").map(|a| a.name.as_str()),
+            Some("mh-macos-aarch64.zip")
+        );
     }
 }

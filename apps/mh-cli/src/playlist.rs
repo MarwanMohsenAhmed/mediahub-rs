@@ -165,6 +165,7 @@ pub fn archive_entry_key(plugin_id: &str, item_id: &str) -> String {
 pub async fn load_download_archive(path: &Path) -> PluginResult<HashSet<String>> {
     match tokio::fs::read_to_string(path).await {
         Ok(raw) => Ok(raw
+            .trim_start_matches('\u{feff}')
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -181,6 +182,11 @@ pub async fn append_download_archive(path: &Path, entry: &str) -> PluginResult<(
             .await
             .map_err(mh_types::classify_io_error)?;
     }
+    let needs_leading_newline = match tokio::fs::read(path).await {
+        Ok(bytes) => !bytes.is_empty() && !bytes.ends_with(b"\n"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(mh_types::classify_io_error(err)),
+    };
     use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
@@ -188,10 +194,17 @@ pub async fn append_download_archive(path: &Path, entry: &str) -> PluginResult<(
         .open(path)
         .await
         .map_err(mh_types::classify_io_error)?;
-    file.write_all(format!("{entry}\n").as_bytes())
+    let line = if needs_leading_newline {
+        format!("\n{entry}\n")
+    } else {
+        format!("{entry}\n")
+    };
+    file.write_all(line.as_bytes())
         .await
         .map_err(mh_types::classify_io_error)?;
-    file.flush().await.map_err(mh_types::classify_io_error)?;
+    file.sync_data()
+        .await
+        .map_err(mh_types::classify_io_error)?;
     Ok(())
 }
 

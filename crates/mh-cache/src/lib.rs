@@ -78,8 +78,10 @@ impl DiskCache {
     }
 
     fn shard_for(&self, key_hash: &str) -> &Mutex<()> {
-        let idx = key_hash.as_bytes().first().copied().unwrap_or(0) as usize % LOCK_SHARDS;
-        &self.shards[idx]
+        let h = key_hash.bytes().take(4).fold(0usize, |acc, b| {
+            acc.wrapping_mul(31).wrapping_add(usize::from(b))
+        });
+        &self.shards[h % LOCK_SHARDS]
     }
 
     /// Retrieves a cached value if it exists and has not expired.
@@ -247,8 +249,11 @@ impl DiskCache {
             if ext != Some("cache") {
                 continue;
             }
-            if is_entry_expired(&path, now_ms).await && fs::remove_file(&path).await.is_ok() {
-                removed += 1;
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let _guard = self.shard_for(stem).lock().await;
+                if is_entry_expired(&path, now_ms).await && fs::remove_file(&path).await.is_ok() {
+                    removed += 1;
+                }
             }
         }
         Ok(removed)
@@ -286,10 +291,13 @@ impl DiskCache {
             if remaining_entries <= self.max_entries && total_bytes <= self.max_bytes {
                 break;
             }
-            if fs::remove_file(&path).await.is_ok() {
-                evicted += 1;
-                remaining_entries = remaining_entries.saturating_sub(1);
-                total_bytes = total_bytes.saturating_sub(len);
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let _guard = self.shard_for(stem).lock().await;
+                if fs::remove_file(&path).await.is_ok() {
+                    evicted += 1;
+                    remaining_entries = remaining_entries.saturating_sub(1);
+                    total_bytes = total_bytes.saturating_sub(len);
+                }
             }
         }
         Ok(evicted)

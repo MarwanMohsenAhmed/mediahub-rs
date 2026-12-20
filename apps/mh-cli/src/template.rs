@@ -277,10 +277,21 @@ fn apply_name_options(stem: &str, opts: &SanitizeOptions, _is_plain: bool) -> St
         }
     }
     let trimmed = out.trim_end_matches([' ', '.']);
-    if trimmed.is_empty() {
+    let result = if trimmed.is_empty() {
         "_".to_string()
     } else {
         trimmed.to_string()
+    };
+    let upper_stem = result
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if is_windows_reserved(&upper_stem) {
+        format!("_{result}")
+    } else {
+        result
     }
 }
 

@@ -59,17 +59,22 @@ pub fn normalize_browse_url(raw: &str) -> PluginResult<String> {
             "{trimmed}: invalid browse target"
         )));
     }
-    if !trimmed.contains('/') && !trimmed.contains(':') {
-        if trimmed.starts_with("UC") && trimmed.len() >= 10 {
+    if !trimmed.contains('/') && !trimmed.contains(':') && !trimmed.contains('.') {
+        let is_id_chars = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        if trimmed.starts_with("UC") && trimmed.len() >= 10 && is_id_chars(trimmed) {
             return Ok(format!("https://www.youtube.com/channel/{trimmed}"));
         }
         if let Some(pl) = trimmed.strip_prefix("VL") {
-            if !pl.is_empty() {
+            if pl.len() >= 10 && is_id_chars(pl) {
                 return Ok(format!("https://www.youtube.com/playlist?list={pl}"));
             }
         }
         if (trimmed.starts_with("PL") || trimmed.starts_with("UU") || trimmed.starts_with("OL"))
             && trimmed.len() >= 10
+            && is_id_chars(trimmed)
         {
             return Ok(format!("https://www.youtube.com/playlist?list={trimmed}"));
         }

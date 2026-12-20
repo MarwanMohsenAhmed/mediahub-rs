@@ -683,6 +683,11 @@ fn parse_rate_bps(raw: &str) -> Result<u64, PluginError> {
             "--limit-rate is too small: '{raw}'"
         )));
     }
+    if bps > (u64::MAX as f64) {
+        return Err(PluginError::Other(format!(
+            "--limit-rate is too large: '{raw}'"
+        )));
+    }
     Ok(bps as u64)
 }
 
