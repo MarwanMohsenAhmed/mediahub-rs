@@ -92,8 +92,11 @@ pub struct DownloadOptions {
     /// (`None` derives it from `#EXT-X-TARGETDURATION`, clamped to 1–15 s).
     pub live_poll_interval_ms: Option<u64>,
     /// Optional maximum live recording duration in seconds (`None` records until
-    /// `#EXT-X-ENDLIST` or Ctrl-C).
+    /// `#EXT-X-ENDLIST`, stall timeout, or Ctrl-C).
     pub live_max_duration_secs: Option<u64>,
+    /// Optional stall timeout in seconds for live HLS playlists when no new segments
+    /// arrive across consecutive polls (default: `Some(120)`).
+    pub live_stall_timeout_secs: Option<u64>,
 }
 
 impl Default for DownloadOptions {
@@ -107,6 +110,7 @@ impl Default for DownloadOptions {
             rate_limit_bps: None,
             live_poll_interval_ms: None,
             live_max_duration_secs: None,
+            live_stall_timeout_secs: Some(120),
         }
     }
 }
@@ -485,7 +489,7 @@ impl Downloader {
     ) -> PluginResult<PathBuf> {
         if format.is_hls {
             return self
-                .download_hls_format(format, dest_path, label, progress_tx)
+                .download_hls_format(format, dest_path, label, refresher, progress_tx)
                 .await;
         }
 

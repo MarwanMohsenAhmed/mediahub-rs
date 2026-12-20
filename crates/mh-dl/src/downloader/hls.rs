@@ -25,7 +25,10 @@ use crate::progress::{DownloadPhase, DownloadProgress};
 
 use super::io::{make_meta_path, make_part_path, validate_and_commit_part};
 use super::range::{chunk_backoff, is_retryable_chunk_error};
-use super::{emit_phase, emit_progress, Downloader, RateLimiter, MAX_CHUNK_RETRIES};
+use super::{
+    emit_phase, emit_progress, Downloader, RateLimiter, UrlRefresher, MAX_CHUNK_RETRIES,
+    MAX_URL_REFRESHES,
+};
 
 /// Upper bound for buffering an encrypted fragment in memory before AES-128 decryption.
 const MAX_ENCRYPTED_FRAGMENT_BYTES: usize = 128 * 1024 * 1024;
@@ -67,6 +70,65 @@ fn hls_playlist_fingerprint(urls: &[String], byte_ranges: &[Option<(u64, u64)>])
         }
     }
     format!("{hash:016x}:{}", urls.len())
+}
+
+/// Validates that a response to an explicit `Range: bytes=<offset>-<end>` request
+/// returned HTTP 206 Partial Content and, if `Content-Range` is present, that it matches
+/// the requested `[offset, offset + len - 1]` window.
+fn validate_byte_range_response(
+    status: u16,
+    content_range: Option<&str>,
+    expected: (u64, u64),
+    context: &str,
+) -> PluginResult<()> {
+    let (offset, len) = expected;
+    if len == 0 {
+        return Ok(());
+    }
+    if status != 206 {
+        return Err(PluginError::CorruptDownload {
+            reason: format!(
+                "{context}: server ignored Range header (returned HTTP {status} instead of 206 Partial Content)"
+            ),
+        });
+    }
+    let expected_end = offset.saturating_add(len - 1);
+    if let Some(raw) = content_range {
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("bytes ")
+            .or_else(|| trimmed.strip_prefix("BYTES "))
+            .ok_or_else(|| PluginError::CorruptDownload {
+                reason: format!("{context}: invalid Content-Range header '{raw}'"),
+            })?;
+        let range_part = rest.split('/').next().unwrap_or("");
+        let (start_s, end_s) =
+            range_part
+                .split_once('-')
+                .ok_or_else(|| PluginError::CorruptDownload {
+                    reason: format!("{context}: invalid Content-Range range '{raw}'"),
+                })?;
+        let got_start: u64 = start_s
+            .trim()
+            .parse()
+            .map_err(|_| PluginError::CorruptDownload {
+                reason: format!("{context}: invalid Content-Range start in '{raw}'"),
+            })?;
+        let got_end: u64 = end_s
+            .trim()
+            .parse()
+            .map_err(|_| PluginError::CorruptDownload {
+                reason: format!("{context}: invalid Content-Range end in '{raw}'"),
+            })?;
+        if got_start != offset || got_end != expected_end {
+            return Err(PluginError::CorruptDownload {
+                reason: format!(
+                    "{context}: Content-Range mismatch (expected bytes {offset}-{expected_end}, got {got_start}-{got_end})"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 async fn save_hls_frag_meta(meta_path: &Path, meta: &HlsFragMeta) -> PluginResult<()> {
@@ -159,6 +221,7 @@ impl Downloader {
         format: &MediaFormat,
         dest_path: &Path,
         label: &str,
+        refresher: Option<&Arc<dyn UrlRefresher>>,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
         emit_phase(&progress_tx, label, DownloadPhase::Starting, 0, None);
@@ -291,12 +354,14 @@ impl Downloader {
         if !media.is_endlist {
             return self
                 .download_live_media_playlist(
+                    &format.format_id,
                     media_playlist_url,
                     media,
                     &format.headers,
                     send_cookies,
                     dest_path,
                     label,
+                    refresher,
                     progress_tx,
                 )
                 .await;
@@ -320,12 +385,14 @@ impl Downloader {
     #[allow(clippy::too_many_arguments)]
     async fn download_live_media_playlist(
         &self,
-        playlist_url: String,
+        format_id: &str,
+        mut playlist_url: String,
         initial_media: MediaPlaylist,
         extra_headers: &BTreeMap<String, String>,
-        send_cookies: bool,
+        mut send_cookies: bool,
         dest_path: &Path,
         label: &str,
+        refresher: Option<&Arc<dyn UrlRefresher>>,
         progress_tx: Option<mpsc::Sender<DownloadProgress>>,
     ) -> PluginResult<PathBuf> {
         if let Some(parent) = dest_path.parent() {
@@ -337,13 +404,15 @@ impl Downloader {
         let meta_path = make_meta_path(&part_path);
         let _ = fs::remove_file(&part_path).await;
         let mut out = fs::File::create(&part_path).await?;
-        let request_headers = Self::build_headers(extra_headers)?;
+        let mut request_headers = Self::build_headers(extra_headers)?;
         let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
         let rate_limiter: Option<Arc<RateLimiter>> = self
             .options
             .rate_limit_bps
             .map(|bps| Arc::new(RateLimiter::new(bps)));
         let started_at = Instant::now();
+        let mut last_progress_at = Instant::now();
+        let mut refreshes_used: u32 = 0;
         let mut total_written: u64 = 0;
         let mut last_sequence: Option<u64> = None;
         let mut init_written = false;
@@ -386,9 +455,13 @@ impl Downloader {
                             }
                             None => None,
                         };
+                        let init_range = media
+                            .init_segment_byte_range
+                            .map(|br| (br.offset, br.length));
                         let bytes = self
                             .fetch_live_fragment(
                                 &init_url,
+                                init_range,
                                 crypto,
                                 &request_headers,
                                 send_cookies,
@@ -435,9 +508,11 @@ impl Downloader {
                         }
                         None => None,
                     };
+                    let seg_range = seg.byte_range.map(|br| (br.offset, br.length));
                     let bytes = self
                         .fetch_live_fragment(
                             &seg.url,
+                            seg_range,
                             crypto,
                             &request_headers,
                             send_cookies,
@@ -448,6 +523,7 @@ impl Downloader {
                     out.write_all(&bytes).await?;
                     total_written += bytes.len() as u64;
                     last_sequence = Some(seg.sequence);
+                    last_progress_at = Instant::now();
                     emit_progress(&progress_tx, label, total_written, None, started_at);
                 }
                 out.flush().await?;
@@ -459,6 +535,23 @@ impl Downloader {
                     })
                 {
                     break;
+                }
+                if self.options.live_stall_timeout_secs.is_some_and(|secs| {
+                    last_progress_at.elapsed() >= Duration::from_secs(secs)
+                }) {
+                    if total_written > 0 {
+                        warn!(
+                            url = %RedactedUrl(&playlist_url),
+                            "Live HLS playlist stalled with no new segments; finalizing recording"
+                        );
+                        break;
+                    }
+                    return Err(PluginError::Network {
+                        message: "live HLS playlist stalled before any segments were received"
+                            .to_string(),
+                        status: None,
+                        retryable: true,
+                    });
                 }
 
                 let poll = self.options.live_poll_interval_ms.map(Duration::from_millis).unwrap_or_else(|| {
@@ -495,6 +588,24 @@ impl Downloader {
                             context: "live HLS playlist refresh".to_string(),
                             message: "live playlist became a master playlist".to_string(),
                         });
+                    }
+                    Err(PluginError::Network {
+                        status: Some(status @ (403 | 410)),
+                        ..
+                    }) if refresher.is_some() && refreshes_used < MAX_URL_REFRESHES => {
+                        if let Some(r) = refresher {
+                            refreshes_used += 1;
+                            warn!(
+                                format_id = %format_id,
+                                status,
+                                attempt = refreshes_used,
+                                "Live HLS playlist returned HTTP {status}; refreshing signed URL"
+                            );
+                            let refreshed = r.refresh(format_id).await?;
+                            playlist_url = refreshed.url;
+                            request_headers = Self::build_headers(&refreshed.headers)?;
+                            send_cookies = refreshed.send_cookies;
+                        }
                     }
                     Err(err) if is_retryable_chunk_error(&err) => {
                         warn!(
@@ -535,18 +646,30 @@ impl Downloader {
     async fn fetch_live_fragment(
         &self,
         url: &str,
+        byte_range: Option<(u64, u64)>,
         crypto: Option<hls_crypto::FragmentCrypto>,
         headers: &HeaderMap,
         send_cookies: bool,
         rate_limiter: Option<&RateLimiter>,
         label: &str,
     ) -> PluginResult<Vec<u8>> {
+        let mut req_headers = headers.clone();
+        if let Some((offset, len)) = byte_range {
+            if len > 0 {
+                let end = offset.saturating_add(len - 1);
+                if let Ok(val) =
+                    reqwest::header::HeaderValue::from_str(&format!("bytes={offset}-{end}"))
+                {
+                    req_headers.insert(reqwest::header::RANGE, val);
+                }
+            }
+        }
         let mut attempt: u32 = 0;
         loop {
             let res: PluginResult<Vec<u8>> = async {
                 let resp = self
                     .net
-                    .stream_get(url, headers, send_cookies)?
+                    .stream_get(url, &req_headers, send_cookies)?
                     .send()
                     .await
                     .map_err(|err| PluginError::Network {
@@ -562,7 +685,24 @@ impl Downloader {
                         retryable: status >= 500 || status == 429,
                     });
                 }
+                if let Some(expected) = byte_range {
+                    let cr = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok());
+                    validate_byte_range_response(status, cr, expected, "live HLS fragment")?;
+                }
                 let bytes = mh_net::read_body_bounded(resp, MAX_ENCRYPTED_FRAGMENT_BYTES).await?;
+                if let Some((_, expected_len)) = byte_range {
+                    if expected_len > 0 && bytes.len() as u64 != expected_len {
+                        return Err(PluginError::CorruptDownload {
+                            reason: format!(
+                                "live HLS byte-range fragment length mismatch (expected {expected_len} bytes, got {})",
+                                bytes.len()
+                            ),
+                        });
+                    }
+                }
                 match crypto.as_ref() {
                     Some(crypto) => hls_crypto::decrypt_aes128_cbc(&bytes, &crypto.key, &crypto.iv)
                         .map_err(|reason| PluginError::CorruptDownload {
@@ -680,7 +820,11 @@ impl Downloader {
                 None => None,
             };
             fragment_urls.push(init_url);
-            byte_ranges.push(None);
+            byte_ranges.push(
+                media
+                    .init_segment_byte_range
+                    .map(|br| (br.offset, br.length)),
+            );
             decrypt_plan.push(plan);
         }
 
@@ -925,11 +1069,11 @@ impl Downloader {
                 .map_err(|err| PluginError::Other(format!("semaphore closed: {err}")))?;
             let net = net.clone();
             let mut headers = request_headers.clone();
-            if let Some((offset, len)) = byte_ranges
+            let expected_range = byte_ranges
                 .as_ref()
                 .and_then(|r| r.get(idx).copied())
-                .flatten()
-            {
+                .flatten();
+            if let Some((offset, len)) = expected_range {
                 if len > 0 {
                     let end = offset.saturating_add(len - 1);
                     if let Ok(val) =
@@ -970,6 +1114,18 @@ impl Downloader {
                                 retryable: status >= 500 || status == 429,
                             });
                         }
+                        if let Some(expected) = expected_range {
+                            let cr = resp
+                                .headers()
+                                .get(reqwest::header::CONTENT_RANGE)
+                                .and_then(|v| v.to_str().ok());
+                            validate_byte_range_response(
+                                status,
+                                cr,
+                                expected,
+                                &format!("fragment {idx}"),
+                            )?;
+                        }
                         if let Some(crypto) = decrypt {
                             let mut ciphertext: Vec<u8> = Vec::new();
                             let mut stream = resp.bytes_stream();
@@ -1000,6 +1156,16 @@ impl Downloader {
                                 return Err(PluginError::CorruptDownload {
                                     reason: format!("fragment {idx} returned 0 bytes"),
                                 });
+                            }
+                            if let Some((_, expected_len)) = expected_range {
+                                if expected_len > 0 && ciphertext.len() as u64 != expected_len {
+                                    return Err(PluginError::CorruptDownload {
+                                        reason: format!(
+                                            "fragment {idx} byte-range length mismatch (expected {expected_len} bytes, got {})",
+                                            ciphertext.len()
+                                        ),
+                                    });
+                                }
                             }
                             let plaintext = hls_crypto::decrypt_aes128_cbc(
                                 &ciphertext,
@@ -1048,6 +1214,15 @@ impl Downloader {
                                 return Err(PluginError::CorruptDownload {
                                     reason: format!("fragment {idx} returned 0 bytes"),
                                 });
+                            }
+                            if let Some((_, expected_len)) = expected_range {
+                                if expected_len > 0 && written != expected_len {
+                                    return Err(PluginError::CorruptDownload {
+                                        reason: format!(
+                                            "fragment {idx} byte-range length mismatch (expected {expected_len} bytes, got {written})"
+                                        ),
+                                    });
+                                }
                             }
                         }
                         Ok(())

@@ -74,6 +74,8 @@ pub struct MediaPlaylist {
     pub init_segment_url: Option<String>,
     /// Key active when `#EXT-X-MAP` was declared (init sections are usually unencrypted,
     /// but RFC 8216 allows encryption when a key precedes the map).
+    /// Optional byte range from `#EXT-X-MAP:BYTERANGE="..."`.
+    pub init_segment_byte_range: Option<HlsByteRange>,
     pub init_segment_key: Option<HlsKey>,
     /// Non-`NONE` `#EXT-X-KEY` encryption method (e.g. `"AES-128"`, `"SAMPLE-AES"`), if any
     /// segment in this playlist is encrypted.
@@ -110,6 +112,7 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
     let mut next_sequence: u64 = 0;
     let mut is_endlist = false;
     let mut init_segment_url: Option<String> = None;
+    let mut init_segment_byte_range: Option<HlsByteRange> = None;
     let mut init_segment_key: Option<HlsKey> = None;
     let mut current_key_method: Option<String> = None;
     let mut current_key: Option<HlsKey> = None;
@@ -179,6 +182,9 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
             if let Some(uri) = attrs.get("URI") {
                 if let Ok(resolved) = resolve_uri(&base, uri) {
                     init_segment_url = Some(resolved);
+                    init_segment_byte_range = attrs
+                        .get("BYTERANGE")
+                        .and_then(|br| parse_byte_range(br.trim(), 0));
                     init_segment_key = current_key.clone();
                 }
             }
@@ -304,6 +310,7 @@ pub fn parse_m3u8(content: &str, base_url: &str) -> PluginResult<HlsPlaylist> {
             media_sequence,
             is_endlist,
             init_segment_url,
+            init_segment_byte_range,
             init_segment_key,
             encrypted_method: any_encrypted_method,
             segments,
