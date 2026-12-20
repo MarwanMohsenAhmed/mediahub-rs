@@ -9,10 +9,13 @@ rust-version.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 mh-cache.workspace = true
 mh-types.workspace = true
 reqwest.workspace = true
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true

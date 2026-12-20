@@ -947,4 +947,13 @@ fn resolves_player_js_url_from_assets() {
         super::formats::player_js_url_from_response(&absolute).as_deref(),
         Some("https://www.youtube.com/s/player/x/base.js")
     );
+    let evil_abs = json!({ "assets": { "js": "https://evil.example/base.js" } });
+    assert_eq!(super::formats::player_js_url_from_response(&evil_abs), None);
+    let evil_proto_rel = json!({ "assets": { "js": "//evil.example/base.js" } });
+    assert_eq!(
+        super::formats::player_js_url_from_response(&evil_proto_rel),
+        None
+    );
+    let http_abs = json!({ "assets": { "js": "http://www.youtube.com/s/player/x/base.js" } });
+    assert_eq!(super::formats::player_js_url_from_response(&http_abs), None);
 }

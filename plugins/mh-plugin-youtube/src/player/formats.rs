@@ -276,13 +276,35 @@ pub(crate) fn has_cipher_formats(root: &Value) -> bool {
     false
 }
 
-/// Resolves the player JS URL from the InnerTube player response (`assets.js`).
+/// Resolves the player JS URL from the InnerTube player response (`assets.js`),
+/// restricting absolute URLs to HTTPS on trusted YouTube/Google static hosts.
 pub(crate) fn player_js_url_from_response(root: &Value) -> Option<String> {
     let js = walk_str(root, &["assets", "js"])?.trim();
-    if js.starts_with("https://") || js.starts_with("http://") {
-        Some(js.to_string())
+    let candidate = if js.starts_with("//") {
+        format!("https:{js}")
     } else if js.starts_with('/') {
-        Some(format!("https://www.youtube.com{js}"))
+        format!("https://www.youtube.com{js}")
+    } else if js.starts_with("https://") {
+        js.to_string()
+    } else {
+        return None;
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let allowed = host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "ytimg.com"
+        || host.ends_with(".ytimg.com")
+        || host == "googlevideo.com"
+        || host.ends_with(".googlevideo.com");
+    if allowed {
+        Some(parsed.to_string())
     } else {
         None
     }

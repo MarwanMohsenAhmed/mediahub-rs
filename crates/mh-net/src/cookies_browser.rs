@@ -3,10 +3,11 @@
 //!
 //! Supported decryption:
 //! - Firefox: `cookies.sqlite` values are plaintext (no OS keyring involved).
-//! - Chromium on Windows: `v10` DPAPI-encrypted values (`CryptUnprotectData`), including the
-//!   newer 32-byte `SHA256(host_key)` prefix strip. `v20` App-Bound encrypted rows cannot be
-//!   decrypted without browser elevation and are skipped (with an actionable error if nothing
-//!   could be imported).
+//! - Chromium on Windows: `v10` AES-256-GCM encrypted values using the DPAPI-wrapped master key
+//!   from `Local State` (`os_crypt.encrypted_key`), including the 32-byte `SHA256(host_key)` prefix
+//!   strip (with legacy raw-DPAPI fallback for older Chrome `< 80` rows). `v20` App-Bound encrypted
+//!   rows cannot be decrypted without browser elevation and are skipped (with an actionable error if
+//!   nothing could be imported).
 //! - Chromium on Linux/macOS: plaintext values only; encrypted rows are skipped and reported.
 //!
 //! The database file is copied to a temporary location before reading so a running browser's
@@ -14,6 +15,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mh_types::{PluginError, PluginResult};
@@ -107,20 +109,48 @@ pub fn load_browser_cookies(spec: &str) -> PluginResult<CookieJar> {
 // Shared SQLite helpers
 // ---------------------------------------------------------------------------
 
+static TEMP_DB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard that removes copied temporary cookie database files on drop.
+/// Always place the `Connection` BEFORE this guard (or drop `conn` explicitly before the guard)
+/// so SQLite releases its Windows file handle before deletion.
+struct TempDbGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for TempDbGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn unique_temp_db(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = TEMP_DB_SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "mh-cookies-{tag}-{}-{nanos}.sqlite",
+        "mh-cookies-{tag}-{}-{nanos}-{seq}.sqlite",
         std::process::id()
     ))
 }
 
+#[cfg(unix)]
+fn restrict_file_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_file_mode(_path: &Path) {}
+
 /// Copies a cookie database (plus `-wal`/`-shm` siblings when present) to a temp location and
-/// opens it read-only. Returns `(connection, temp_paths_to_clean)`.
-fn open_copied_db(db_path: &Path) -> PluginResult<(Connection, Vec<PathBuf>)> {
+/// opens it read-only. Returns `(guard, connection)` so dropping the tuple drops `conn` FIRST
+/// (releasing SQLite handles on Windows) before `guard` deletes the temporary files.
+fn open_copied_db(db_path: &Path) -> PluginResult<(TempDbGuard, Connection)> {
     if !db_path.is_file() {
         return Err(PluginError::Other(format!(
             "cookie database not found at {}",
@@ -128,19 +158,23 @@ fn open_copied_db(db_path: &Path) -> PluginResult<(Connection, Vec<PathBuf>)> {
         )));
     }
     let tmp = unique_temp_db("db");
-    let mut created = vec![tmp.clone()];
+    let mut guard = TempDbGuard {
+        paths: vec![tmp.clone()],
+    };
     fs::copy(db_path, &tmp).map_err(|err| {
         PluginError::Other(format!(
             "failed to copy cookie database {}: {err}",
             db_path.display()
         ))
     })?;
+    restrict_file_mode(&tmp);
     for suffix in ["-wal", "-shm"] {
         let sibling = append_suffix(db_path, suffix);
         if sibling.is_file() {
             let dest = append_suffix(&tmp, suffix);
             if fs::copy(&sibling, &dest).is_ok() {
-                created.push(dest);
+                restrict_file_mode(&dest);
+                guard.paths.push(dest);
             }
         }
     }
@@ -154,19 +188,13 @@ fn open_copied_db(db_path: &Path) -> PluginResult<(Connection, Vec<PathBuf>)> {
             db_path.display()
         ))
     })?;
-    Ok((conn, created))
+    Ok((guard, conn))
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
-}
-
-fn cleanup_temp(paths: &[PathBuf]) {
-    for path in paths {
-        let _ = fs::remove_file(path);
-    }
 }
 
 #[cfg(not(windows))]
@@ -294,6 +322,8 @@ fn find_default_firefox_profile(root: &Path) -> PluginResult<PathBuf> {
 
 fn default_from_profiles_ini(base: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(base.join("profiles.ini")).ok()?;
+    let mut in_install_section = false;
+    let mut install_default: Option<PathBuf> = None;
     let mut current_is_default = false;
     let mut current_rel: Option<bool> = None;
     let mut current_path: Option<String> = None;
@@ -308,10 +338,14 @@ fn default_from_profiles_ini(base: &Path) -> Option<PathBuf> {
         None
     };
     for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
         if line.starts_with('[') {
             if let Some(found) = flush(current_is_default, current_rel, current_path.take()) {
-                best = Some(found);
+                best = best.or(Some(found));
             }
+            in_install_section = line.starts_with("[Install");
             current_is_default = false;
             current_rel = None;
             current_path = None;
@@ -319,63 +353,60 @@ fn default_from_profiles_ini(base: &Path) -> Option<PathBuf> {
         }
         if let Some((k, v)) = line.split_once('=') {
             let (k, v) = (k.trim(), v.trim());
-            match k {
-                "Default" => current_is_default = v == "1",
-                "IsRelative" => current_rel = Some(v == "1"),
-                "Path" => current_path = Some(v.to_string()),
-                _ => {}
+            if in_install_section && k.eq_ignore_ascii_case("Default") && !v.is_empty() {
+                install_default = install_default.or_else(|| Some(base.join(v)));
+                continue;
+            }
+            if k.eq_ignore_ascii_case("Default") {
+                current_is_default = v == "1";
+            } else if k.eq_ignore_ascii_case("IsRelative") {
+                current_rel = Some(v == "1");
+            } else if k.eq_ignore_ascii_case("Path") {
+                current_path = Some(v.to_string());
             }
         }
     }
     if let Some(found) = flush(current_is_default, current_rel, current_path) {
-        best = Some(found);
+        best = best.or(Some(found));
     }
-    best
+    install_default.or(best)
 }
 
 fn load_firefox_db(db_path: &Path) -> PluginResult<CookieJar> {
-    let (conn, temp) = open_copied_db(db_path)?;
-    let result = (|| -> PluginResult<CookieJar> {
-        let mut stmt = conn
-            .prepare("SELECT host, name, value, path, expiry, isSecure FROM moz_cookies")
-            .map_err(|err| {
-                PluginError::Other(format!(
-                    "failed to query Firefox cookie database {}: {err}",
-                    db_path.display()
-                ))
-            })?;
-        let mut entries = Vec::new();
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })
-            .map_err(|err| PluginError::Other(format!("failed to read Firefox cookies: {err}")))?;
-        for row in rows {
-            let (host, name, value, path, expiry, secure) = row
-                .map_err(|err| PluginError::Other(format!("invalid Firefox cookie row: {err}")))?;
-            let Some(entry) = build_entry(
-                &host,
-                &name,
-                value,
-                &path,
-                normalize_unix(expiry),
-                secure != 0,
-            ) else {
-                continue;
-            };
-            entries.push(entry);
-        }
-        Ok(CookieJar::from_entries(entries))
-    })();
-    cleanup_temp(&temp);
-    result
+    let (_guard, conn) = open_copied_db(db_path)?;
+    let mut stmt = conn
+        .prepare("SELECT host, name, value, path, expiry, isSecure FROM moz_cookies")
+        .map_err(|err| {
+            PluginError::Other(format!(
+                "failed to query Firefox cookie database {}: {err}",
+                db_path.display()
+            ))
+        })?;
+    let mut entries = Vec::new();
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|err| PluginError::Other(format!("failed to read Firefox cookies: {err}")))?;
+    for row in rows {
+        let (host, name, value, path, expiry, secure) =
+            row.map_err(|err| PluginError::Other(format!("invalid Firefox cookie row: {err}")))?;
+        let Some(expires) = normalize_unix(expiry) else {
+            continue;
+        };
+        let Some(entry) = build_entry(&host, &name, value, &path, expires, secure != 0) else {
+            continue;
+        };
+        entries.push(entry);
+    }
+    Ok(CookieJar::from_entries(entries))
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +420,16 @@ fn chromium_user_data_dirs(kind: BrowserKind) -> Vec<PathBuf> {
         let Some(local) = local else {
             return Vec::new();
         };
+        if kind == BrowserKind::Opera {
+            // Opera Stable stores its profile under %APPDATA% (Roaming) on Windows.
+            return std::env::var_os("APPDATA")
+                .map(|base| {
+                    vec![PathBuf::from(base)
+                        .join("Opera Software")
+                        .join("Opera Stable")]
+                })
+                .unwrap_or_default();
+        }
         let rel = match kind {
             BrowserKind::Chrome => Some(Path::new("Google").join("Chrome").join("User Data")),
             BrowserKind::Chromium => Some(Path::new("Chromium").join("User Data")),
@@ -399,8 +440,7 @@ fn chromium_user_data_dirs(kind: BrowserKind) -> Vec<PathBuf> {
                     .join("User Data"),
             ),
             BrowserKind::Vivaldi => Some(Path::new("Vivaldi").join("User Data")),
-            BrowserKind::Opera => Some(Path::new("Opera Software").join("Opera Stable")),
-            BrowserKind::Firefox => None,
+            BrowserKind::Opera | BrowserKind::Firefox => None,
         };
         rel.map(|r| vec![local.join(r)]).unwrap_or_default()
     }
@@ -489,81 +529,135 @@ fn load_chromium(kind: BrowserKind, profile: Option<&str>) -> PluginResult<Cooki
 }
 
 fn load_chromium_db(db_path: &Path) -> PluginResult<CookieJar> {
-    let (conn, temp) = open_copied_db(db_path)?;
-    let result = (|| -> PluginResult<CookieJar> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure FROM cookies",
-            )
-            .map_err(|err| {
-                PluginError::Other(format!(
-                    "failed to query Chromium cookie database {}: {err}",
-                    db_path.display()
-                ))
-            })?;
-        let mut entries = Vec::new();
-        let mut skipped_encrypted = 0usize;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })
-            .map_err(|err| PluginError::Other(format!("failed to read Chromium cookies: {err}")))?;
-        for row in rows {
-            let (host, name, value, encrypted, path, expires_utc, secure) = row
-                .map_err(|err| PluginError::Other(format!("invalid Chromium cookie row: {err}")))?;
-            let plaintext = if !value.is_empty() {
-                Some(value)
-            } else {
-                match decrypt_chromium_value(&host, &encrypted) {
-                    Some(v) => Some(v),
-                    None => {
-                        if !encrypted.is_empty() {
-                            skipped_encrypted += 1;
-                        }
-                        None
+    let (_guard, conn) = open_copied_db(db_path)?;
+    #[cfg(windows)]
+    let master_key = load_chromium_master_key(db_path);
+    #[cfg(not(windows))]
+    let master_key: Option<[u8; 32]> = None;
+    let mut stmt = conn
+        .prepare(
+            "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure FROM cookies",
+        )
+        .map_err(|err| {
+            PluginError::Other(format!(
+                "failed to query Chromium cookie database {}: {err}",
+                db_path.display()
+            ))
+        })?;
+    let mut entries = Vec::new();
+    let mut skipped_encrypted = 0usize;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })
+        .map_err(|err| PluginError::Other(format!("failed to read Chromium cookies: {err}")))?;
+    for row in rows {
+        let (host, name, value, encrypted, path, expires_utc, secure) =
+            row.map_err(|err| PluginError::Other(format!("invalid Chromium cookie row: {err}")))?;
+        let plaintext = if !value.is_empty() {
+            Some(value)
+        } else {
+            match decrypt_chromium_value(&host, &encrypted, master_key.as_ref()) {
+                Some(v) => Some(v),
+                None => {
+                    if !encrypted.is_empty() {
+                        skipped_encrypted += 1;
                     }
+                    None
                 }
-            };
-            let Some(plaintext) = plaintext else {
-                continue;
-            };
-            let Some(entry) = build_entry(
-                &host,
-                &name,
-                plaintext,
-                &path,
-                normalize_chromium_expiry(expires_utc),
-                secure != 0,
-            ) else {
-                continue;
-            };
-            entries.push(entry);
-        }
-        if entries.is_empty() && skipped_encrypted > 0 {
-            return Err(PluginError::Unavailable {
-                reason: format!(
-                    "found {skipped_encrypted} encrypted Chromium cookie(s) that this build cannot decrypt (Chrome v20 App-Bound encryption). Close the browser and use an exported cookies.txt file instead."
-                ),
-            });
-        }
-        Ok(CookieJar::from_entries(entries))
-    })();
-    cleanup_temp(&temp);
-    result
+            }
+        };
+        let Some(plaintext) = plaintext else {
+            continue;
+        };
+        let Some(expires) = normalize_chromium_expiry(expires_utc) else {
+            continue;
+        };
+        let Some(entry) = build_entry(&host, &name, plaintext, &path, expires, secure != 0) else {
+            continue;
+        };
+        entries.push(entry);
+    }
+    if entries.is_empty() && skipped_encrypted > 0 {
+        return Err(PluginError::Unavailable {
+            reason: format!(
+                "found {skipped_encrypted} encrypted Chromium cookie(s) that this build cannot decrypt (e.g. Chrome v20 App-Bound encryption or missing Local State key). Close the browser and use an exported cookies.txt file instead."
+            ),
+        });
+    }
+    Ok(CookieJar::from_entries(entries))
 }
 
-fn decrypt_chromium_value(host_key: &str, encrypted: &[u8]) -> Option<String> {
-    if encrypted.is_empty() {
+#[cfg(windows)]
+fn load_chromium_master_key(db_path: &Path) -> Option<[u8; 32]> {
+    use base64::Engine;
+    // Walk up from `<User Data>/<Profile>/Network/Cookies` or `<Profile>/Cookies` to locate Local State.
+    let mut candidates = Vec::new();
+    let mut cur = db_path.parent();
+    for _ in 0..4 {
+        let Some(dir) = cur else {
+            break;
+        };
+        candidates.push(dir.join("Local State"));
+        cur = dir.parent();
+    }
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(b64) = json
+            .get("os_crypt")
+            .and_then(|v| v.get("encrypted_key"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+            continue;
+        };
+        let Some(wrapped) = decoded.strip_prefix(b"DPAPI") else {
+            continue;
+        };
+        let Ok(key_bytes) = dpapi::unprotect(wrapped) else {
+            continue;
+        };
+        if let Ok(key) = <[u8; 32]>::try_from(key_bytes.as_slice()) {
+            return Some(key);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn decrypt_aes_256_gcm(key: &[u8; 32], payload: &[u8]) -> Option<Vec<u8>> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    if payload.len() < 12 + 16 {
         return None;
     }
+    let nonce = Nonce::try_assume_unique_for_key(&payload[..12]).ok()?;
+    let mut buf = payload[12..].to_vec();
+    let unbound = UnboundKey::new(&AES_256_GCM, key).ok()?;
+    let opening = LessSafeKey::new(unbound);
+    let plain = opening.open_in_place(nonce, Aad::empty(), &mut buf).ok()?;
+    Some(plain.to_vec())
+}
+
+fn decrypt_chromium_value(
+    host_key: &str,
+    encrypted: &[u8],
+    master_key: Option<&[u8; 32]>,
+) -> Option<String> {
     if encrypted.len() < 3 {
         return None;
     }
@@ -573,8 +667,10 @@ fn decrypt_chromium_value(host_key: &str, encrypted: &[u8]) -> Option<String> {
         b"v10" => {
             #[cfg(windows)]
             {
-                let mut plain = dpapi::unprotect(payload).ok()?;
-                if plain.len() > 32 {
+                let mut plain = master_key
+                    .and_then(|key| decrypt_aes_256_gcm(key, payload))
+                    .or_else(|| dpapi::unprotect(payload).ok())?;
+                if plain.len() >= 32 {
                     let digest = Sha256::digest(host_key.as_bytes());
                     if plain[..32] == digest[..] {
                         plain.drain(..32);
@@ -584,8 +680,7 @@ fn decrypt_chromium_value(host_key: &str, encrypted: &[u8]) -> Option<String> {
             }
             #[cfg(not(windows))]
             {
-                let _ = host_key;
-                let _ = payload;
+                let _ = (host_key, payload, master_key);
                 None
             }
         }
@@ -631,25 +726,30 @@ fn build_entry(
     })
 }
 
-fn normalize_unix(expiry: i64) -> u64 {
-    if expiry <= 0 {
-        0
+/// Returns `Some(0)` for session cookies (`expiry == 0`), `None` for negative/invalid expiries.
+fn normalize_unix(expiry: i64) -> Option<u64> {
+    if expiry < 0 {
+        None
     } else {
-        expiry as u64
+        Some(expiry as u64)
     }
 }
 
 /// Converts a Chromium timestamp (microseconds since 1601-01-01) to Unix seconds.
-fn normalize_chromium_expiry(expires_utc: i64) -> u64 {
+/// Returns `Some(0)` for session cookies (`expires_utc == 0`), `None` for negative/pre-1970 values.
+fn normalize_chromium_expiry(expires_utc: i64) -> Option<u64> {
     const WINDOWS_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
-    if expires_utc <= 0 {
-        return 0;
+    if expires_utc == 0 {
+        return Some(0);
+    }
+    if expires_utc < 0 {
+        return None;
     }
     let secs = expires_utc / 1_000_000 - WINDOWS_EPOCH_OFFSET_SECS;
     if secs <= 0 {
-        0
+        None
     } else {
-        secs as u64
+        Some(secs as u64)
     }
 }
 
@@ -686,6 +786,10 @@ mod dpapi {
             dw_flags: u32,
             p_data_out: *mut DataBlob,
         ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
@@ -695,8 +799,10 @@ mod dpapi {
         if data.is_empty() {
             return Err("empty DPAPI input".to_string());
         }
+        let cb_data =
+            u32::try_from(data.len()).map_err(|_| "DPAPI input exceeds u32::MAX".to_string())?;
         let input = DataBlob {
-            cb_data: data.len() as u32,
+            cb_data,
             pb_data: data.as_ptr() as *mut u8,
         };
         let mut output = DataBlob {
@@ -704,7 +810,7 @@ mod dpapi {
             pb_data: ptr::null_mut(),
         };
         // SAFETY: pointers reference live local buffers for the duration of the call; the
-        // returned output blob is copied out and released with LocalFree immediately.
+        // returned output blob is null-checked, copied out, and released with LocalFree.
         let ok = unsafe {
             CryptUnprotectData(
                 &input,
@@ -722,7 +828,10 @@ mod dpapi {
                 std::io::Error::last_os_error()
             ));
         }
-        // SAFETY: on success DPAPI allocated output.pb_data with output.cb_data bytes.
+        if output.pb_data.is_null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: on success DPAPI allocated non-null output.pb_data with output.cb_data bytes.
         let bytes = unsafe {
             let slice = std::slice::from_raw_parts(output.pb_data, output.cb_data as usize);
             let copied = slice.to_vec();
@@ -734,8 +843,10 @@ mod dpapi {
 
     #[cfg(test)]
     pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+        let cb_data =
+            u32::try_from(data.len()).map_err(|_| "DPAPI input exceeds u32::MAX".to_string())?;
         let input = DataBlob {
-            cb_data: data.len() as u32,
+            cb_data,
             pb_data: data.as_ptr() as *mut u8,
         };
         let mut output = DataBlob {
@@ -743,7 +854,7 @@ mod dpapi {
             pb_data: ptr::null_mut(),
         };
         // SAFETY: pointers reference live local buffers for the duration of the call; the
-        // returned output blob is copied out and released with LocalFree immediately.
+        // returned output blob is null-checked, copied out, and released with LocalFree.
         let ok = unsafe {
             CryptProtectData(
                 &input,
@@ -761,7 +872,10 @@ mod dpapi {
                 std::io::Error::last_os_error()
             ));
         }
-        // SAFETY: on success DPAPI allocated output.pb_data with output.cb_data bytes.
+        if output.pb_data.is_null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: on success DPAPI allocated non-null output.pb_data with output.cb_data bytes.
         let bytes = unsafe {
             let slice = std::slice::from_raw_parts(output.pb_data, output.cb_data as usize);
             let copied = slice.to_vec();
@@ -844,9 +958,9 @@ mod tests {
     fn chromium_expiry_conversion() {
         let unix = 1_700_000_000i64;
         let chrome_micros = (unix + 11_644_473_600) * 1_000_000;
-        assert_eq!(normalize_chromium_expiry(chrome_micros), unix as u64);
-        assert_eq!(normalize_chromium_expiry(0), 0);
-        assert_eq!(normalize_chromium_expiry(1), 0);
+        assert_eq!(normalize_chromium_expiry(chrome_micros), Some(unix as u64));
+        assert_eq!(normalize_chromium_expiry(0), Some(0));
+        assert_eq!(normalize_chromium_expiry(1), None);
     }
 
     #[test]
@@ -941,6 +1055,89 @@ mod tests {
         assert_eq!(
             jar.header_for_url(&url).as_deref(),
             Some("SAPISID=secret-cookie")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn chromium_windows_v10_aes_gcm_local_state_decrypts() {
+        use base64::Engine;
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+
+        let dir = temp_dir("chrome-aes-gcm");
+        let profile_dir = dir.join("Default");
+        let net_dir = profile_dir.join("Network");
+        fs::create_dir_all(&net_dir).unwrap();
+        let db = net_dir.join("Cookies");
+
+        // Create a real DPAPI-wrapped master key inside Local State.
+        let key = [0x42u8; 32];
+        let mut wrapped = b"DPAPI".to_vec();
+        wrapped.extend_from_slice(&dpapi::protect(&key).unwrap());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(wrapped);
+        fs::write(
+            dir.join("Local State"),
+            serde_json::json!({ "os_crypt": { "encrypted_key": b64 } }).to_string(),
+        )
+        .unwrap();
+
+        let host = ".youtube.com";
+        let mut plain = Sha256::digest(host.as_bytes()).to_vec();
+        plain.extend_from_slice(b"aes-gcm-cookie-value");
+        let nonce_bytes = [0x11u8; 12];
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let unbound = UnboundKey::new(&AES_256_GCM, &key).unwrap();
+        let sealing = LessSafeKey::new(unbound);
+        sealing
+            .seal_in_place_append_tag(nonce, Aad::empty(), &mut plain)
+            .unwrap();
+        let mut encrypted = b"v10".to_vec();
+        encrypted.extend_from_slice(&nonce_bytes);
+        encrypted.extend_from_slice(&plain);
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cookies (
+                    host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB,
+                    path TEXT, expires_utc INTEGER, is_secure INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cookies VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![host, "LOGIN_INFO", "", encrypted, "/", 0i64, 1i64],
+            )
+            .unwrap();
+        }
+        let jar = load_chromium_db(&db).unwrap();
+        let url = Url::parse("https://www.youtube.com/").unwrap();
+        assert_eq!(
+            jar.header_for_url(&url).as_deref(),
+            Some("LOGIN_INFO=aes-gcm-cookie-value")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_db_guard_deletes_copied_file_after_connection_drop() {
+        let dir = temp_dir("guard-drop");
+        let db = dir.join("cookies.sqlite");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
+        }
+        let copied_path = {
+            let (guard, _conn) = open_copied_db(&db).unwrap();
+            let path = guard.paths[0].clone();
+            assert!(path.exists());
+            path
+        };
+        assert!(
+            !copied_path.exists(),
+            "temp cookie DB must be removed after connection drops: {}",
+            copied_path.display()
         );
         let _ = fs::remove_dir_all(&dir);
     }

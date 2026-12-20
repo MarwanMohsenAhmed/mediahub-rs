@@ -434,14 +434,24 @@ fn validate_client_profile(
 
 fn validate_client_matrix_url(url: &str) -> PluginResult<&str> {
     let trimmed = url.trim();
-    let is_https = trimmed.starts_with("https://");
-    let is_local_http = trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]");
-    if !(is_https || is_local_http) {
-        return Err(PluginError::InvalidUrl(format!(
-            "client matrix URL must use https:// (plaintext http:// is only allowed for localhost): '{trimmed}'"
-        )));
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| PluginError::InvalidUrl(format!("invalid client matrix URL: '{trimmed}'")))?;
+    let valid = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    };
+    if !valid {
+        return Err(PluginError::InvalidUrl(
+            "client matrix URL must use https:// (plaintext http:// is only allowed for loopback hosts)".to_string(),
+        ));
     }
     Ok(trimmed)
 }
@@ -712,5 +722,17 @@ mod tests {
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
         Ok(())
+    }
+
+    #[test]
+    fn validate_client_matrix_url_blocks_prefix_bypasses() {
+        assert!(validate_client_matrix_url("https://example.com/matrix.json").is_ok());
+        assert!(validate_client_matrix_url("http://127.0.0.1:8080/matrix.json").is_ok());
+        assert!(validate_client_matrix_url("http://localhost:8080/matrix.json").is_ok());
+        assert!(validate_client_matrix_url("http://[::1]:8080/matrix.json").is_ok());
+        assert!(validate_client_matrix_url("http://localhost.evil.com/matrix.json").is_err());
+        assert!(validate_client_matrix_url("http://127.0.0.1.nip.io/matrix.json").is_err());
+        assert!(validate_client_matrix_url("http://localhost@evil.com/matrix.json").is_err());
+        assert!(validate_client_matrix_url("http://example.com/matrix.json").is_err());
     }
 }

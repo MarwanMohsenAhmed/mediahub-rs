@@ -69,9 +69,11 @@ impl HttpRequest {
         })
     }
 
-    /// Inserts or replaces an HTTP header on this request.
+    /// Inserts or replaces an HTTP header on this request (case-insensitive key replacement).
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.insert(name.into(), value.into());
+        let key = name.into().to_ascii_lowercase();
+        self.headers.retain(|k, _| !k.eq_ignore_ascii_case(&key));
+        self.headers.insert(key, value.into());
         self
     }
 

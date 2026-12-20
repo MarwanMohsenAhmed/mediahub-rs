@@ -491,7 +491,7 @@ async fn maybe_load_decipher_solver(
     }
     let js_url = formats::player_js_url_from_response(root)?;
     let req = HttpRequest::get(js_url)
-        .with_cookies(client.supports_cookies)
+        .with_cookies(false)
         .with_header("user-agent", client.user_agent.as_ref());
     let resp = match host.http(req).await {
         Ok(resp) if (200..300).contains(&resp.status) => resp,
@@ -511,10 +511,14 @@ async fn maybe_load_decipher_solver(
             return None;
         }
     };
-    match decipher::DecipherSolver::from_player_js(&js) {
-        Ok(solver) => Some(solver),
-        Err(err) => {
+    match tokio::task::spawn_blocking(move || decipher::DecipherSolver::from_player_js(&js)).await {
+        Ok(Ok(solver)) => Some(solver),
+        Ok(Err(err)) => {
             warn!(client = %client.name, error = %err, "embedded JS decipher solver unavailable");
+            None
+        }
+        Err(err) => {
+            warn!(client = %client.name, error = %err, "embedded JS decipher solver task failed");
             None
         }
     }

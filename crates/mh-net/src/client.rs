@@ -110,18 +110,19 @@ pub fn validate_request_url(url: &Url, block_private_ips: bool) -> PluginResult<
         if is_always_blocked_host(&host) {
             return Err(PluginError::InvalidUrl(format!(
                 "blocked link-local/metadata host in URL: {}",
-                url
+                RedactedUrl(url.as_str())
             )));
         }
         if block_private_ips && is_private_or_loopback_host(&host) {
             return Err(PluginError::InvalidUrl(format!(
                 "blocked private/loopback host in URL: {}",
-                url
+                RedactedUrl(url.as_str())
             )));
         }
     } else {
         return Err(PluginError::InvalidUrl(format!(
-            "URL is missing host: {url}"
+            "URL is missing host: {}",
+            RedactedUrl(url.as_str())
         )));
     }
     Ok(())
@@ -130,9 +131,19 @@ pub fn validate_request_url(url: &Url, block_private_ips: bool) -> PluginResult<
 fn is_always_blocked_host(host: &Host<&str>) -> bool {
     match host {
         Host::Ipv4(ip) => is_link_local_or_unspecified_v4(*ip),
-        Host::Ipv6(ip) => is_link_local_or_unspecified_v6(*ip),
+        Host::Ipv6(ip) => {
+            is_link_local_or_unspecified_v6(*ip)
+                || ip
+                    .to_ipv4_mapped()
+                    .map(is_link_local_or_unspecified_v4)
+                    .unwrap_or(false)
+                || ip
+                    .to_ipv4()
+                    .map(is_link_local_or_unspecified_v4)
+                    .unwrap_or(false)
+        }
         Host::Domain(d) => {
-            let lower = d.to_ascii_lowercase();
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
             lower == "metadata.google.internal" || lower == "metadata"
         }
     }
@@ -140,37 +151,21 @@ fn is_always_blocked_host(host: &Host<&str>) -> bool {
 
 fn is_private_or_loopback_host(host: &Host<&str>) -> bool {
     match host {
-        Host::Ipv4(ip) => {
-            ip.is_loopback()
-                || ip.is_private()
-                || is_link_local_or_unspecified_v4(*ip)
-                || is_cgnat_v4(*ip)
-        }
-        Host::Ipv6(ip) => {
-            ip.is_loopback()
-                || is_link_local_or_unspecified_v6(*ip)
-                || is_unique_local_v6(*ip)
-                || ip
-                    .to_ipv4_mapped()
-                    .map(|v4| {
-                        v4.is_loopback()
-                            || v4.is_private()
-                            || is_link_local_or_unspecified_v4(v4)
-                            || is_cgnat_v4(v4)
-                    })
-                    .unwrap_or(false)
-        }
+        Host::Ipv4(ip) => is_non_public_ip(IpAddr::V4(*ip)),
+        Host::Ipv6(ip) => is_non_public_ip(IpAddr::V6(*ip)),
         Host::Domain(d) => {
-            let lower = d.to_ascii_lowercase();
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
             lower == "localhost"
                 || lower.ends_with(".localhost")
                 || lower == "metadata.google.internal"
+                || lower == "metadata"
         }
     }
 }
 
 fn is_link_local_or_unspecified_v4(ip: Ipv4Addr) -> bool {
-    ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()
+    let octets = ip.octets();
+    ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || octets[0] == 0
 }
 
 fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
@@ -187,24 +182,97 @@ fn is_unique_local_v6(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
-/// Checks if an IP address is private/loopback/link-local.
+/// Checks if an IP address is private, loopback, link-local, multicast, or special-purpose.
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
+                || v4.is_multicast()
                 || is_link_local_or_unspecified_v4(v4)
                 || is_cgnat_v4(v4)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
         }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
             v6.is_loopback()
+                || v6.is_multicast()
                 || is_link_local_or_unspecified_v6(v6)
                 || is_unique_local_v6(v6)
+                || (s[0] & 0xffc0) == 0xfec0 // site-local
+                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64
+                || s[0] == 0x2002 // 6to4
+                || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo
                 || v6
                     .to_ipv4_mapped()
                     .map(|v4| is_non_public_ip(IpAddr::V4(v4)))
                     .unwrap_or(false)
+                || v6
+                    .to_ipv4()
+                    .map(|v4| is_non_public_ip(IpAddr::V4(v4)))
+                    .unwrap_or(false)
         }
+    }
+}
+
+/// Custom DNS resolver rejecting always-blocked link-local/metadata IPs (and private/loopback IPs
+/// when `block_private_ips` is enabled) to defend against DNS rebinding.
+struct SafeDnsResolver {
+    block_private_ips: bool,
+}
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let block_private = self.block_private_ips;
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut allowed = Vec::new();
+            for addr in addrs {
+                let ip = addr.ip();
+                let always_blocked = match ip {
+                    IpAddr::V4(v4) => is_link_local_or_unspecified_v4(v4),
+                    IpAddr::V6(v6) => {
+                        is_link_local_or_unspecified_v6(v6)
+                            || v6
+                                .to_ipv4_mapped()
+                                .map(is_link_local_or_unspecified_v4)
+                                .unwrap_or(false)
+                            || v6
+                                .to_ipv4()
+                                .map(is_link_local_or_unspecified_v4)
+                                .unwrap_or(false)
+                    }
+                };
+                if always_blocked {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "blocked link-local/unspecified DNS resolution result",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if block_private && is_non_public_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "blocked private/loopback DNS resolution result",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                allowed.push(addr);
+            }
+            if allowed.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "DNS lookup returned no addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -217,9 +285,20 @@ fn safe_redirect_policy(block_private_ips: bool) -> Policy {
         if let Err(err) = validate_request_url(next, block_private_ips) {
             return attempt.error(err.to_string());
         }
-        // Prevent cross-zone SSRF: a public origin must never redirect to a private/loopback host.
-        if let Some(first) = attempt.previous().first() {
-            let origin_private = first
+        if let Some(prev) = attempt.previous().last() {
+            // Block HTTPS -> HTTP downgrade redirects.
+            if prev.scheme().eq_ignore_ascii_case("https")
+                && next.scheme().eq_ignore_ascii_case("http")
+            {
+                let msg = format!(
+                    "blocked insecure HTTPS-to-HTTP redirect from {} to {}",
+                    RedactedUrl(prev.as_str()),
+                    RedactedUrl(next.as_str())
+                );
+                return attempt.error(msg);
+            }
+            // Prevent cross-zone SSRF on every hop (blocks private -> public -> private too).
+            let prev_private = prev
                 .host()
                 .map(|h| is_private_or_loopback_host(&h))
                 .unwrap_or(false);
@@ -227,10 +306,11 @@ fn safe_redirect_policy(block_private_ips: bool) -> Policy {
                 .host()
                 .map(|h| is_private_or_loopback_host(&h))
                 .unwrap_or(false);
-            if !origin_private && next_private {
+            if !prev_private && next_private {
                 let msg = format!(
                     "blocked cross-zone redirect from {} to private/loopback host {}",
-                    first, next
+                    RedactedUrl(prev.as_str()),
+                    RedactedUrl(next.as_str())
                 );
                 return attempt.error(msg);
             }
@@ -283,14 +363,21 @@ impl NetClient {
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
             {
-                let proxy = reqwest::Proxy::all(proxy_url).map_err(|err| {
-                    PluginError::InvalidUrl(format!(
-                        "invalid proxy URL '{proxy_url}': {err} (HTTP/HTTPS proxies are supported)"
-                    ))
-                })?;
+                let no_proxy = reqwest::NoProxy::from_string("localhost,127.0.0.1,::1");
+                let proxy = reqwest::Proxy::all(proxy_url)
+                    .map(|p| p.no_proxy(no_proxy))
+                    .map_err(|_| {
+                        PluginError::InvalidUrl(format!(
+                            "invalid proxy URL '{}' (HTTP/HTTPS proxies are supported)",
+                            RedactedUrl(proxy_url)
+                        ))
+                    })?;
                 builder = builder.proxy(proxy);
             }
             builder
+                .dns_resolver(Arc::new(SafeDnsResolver {
+                    block_private_ips: config.block_private_ips,
+                }))
                 .cookie_store(false)
                 .connect_timeout(config.connect_timeout)
                 .read_timeout(config.read_timeout)
@@ -818,5 +905,37 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let _ = server.join();
         Ok(())
+    }
+
+    #[test]
+    fn blocks_ipv4_mapped_ipv6_and_trailing_dot_ssrf_variants() {
+        let cases = [
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0.0.0.0]/",
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://metadata./",
+            "http://0.1.2.3/",
+        ];
+        for raw in cases {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                validate_request_url(&url, false).is_err(),
+                "expected SSRF block for {raw}"
+            );
+        }
+        let priv_trailing = Url::parse("http://localhost./api").unwrap();
+        assert!(validate_request_url(&priv_trailing, true).is_err());
+    }
+
+    #[test]
+    fn redacts_proxy_credentials_in_error_message() {
+        let err = NetClient::new(NetConfig {
+            proxy: Some("http://alice:supersecret@bad proxy host/".to_string()),
+            ..NetConfig::default()
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("supersecret"), "leaked password: {msg}");
+        assert!(!msg.contains("alice"), "leaked username: {msg}");
     }
 }

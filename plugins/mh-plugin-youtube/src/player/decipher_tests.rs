@@ -158,3 +158,34 @@ var LOOP = function(a) {
         started.elapsed()
     );
 }
+
+#[test]
+fn transform_url_n_and_into_url_preserve_existing_encoding() {
+    let js = r#"
+var N = function(a) {
+  var b = [function(x) { return x.reverse(); }];
+  a = a.split("");
+  a = b[0](a);
+  return a.join("");
+};
+"#;
+    let solver = DecipherSolver::from_player_js(js).expect("solver");
+    let raw =
+        "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18&sig=a%2Fb%3Dc&n=abc#frag";
+    let transformed = solver.transform_url_n(raw).expect("transform");
+    assert_eq!(
+        transformed,
+        "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18&sig=a%2Fb%3Dc&n=cba#frag"
+    );
+    let cipher = SignatureCipher {
+        s: "abc".to_string(),
+        sp: "sig".to_string(),
+        url: "https://rr1---sn-test.googlevideo.com/videoplayback?mime=video%2Fmp4#frag"
+            .to_string(),
+    };
+    let out = cipher.into_url("x/y+z=").expect("into_url");
+    assert_eq!(
+        out,
+        "https://rr1---sn-test.googlevideo.com/videoplayback?mime=video%2Fmp4&sig=x%2Fy%2Bz%3D#frag"
+    );
+}

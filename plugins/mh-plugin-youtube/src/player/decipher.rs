@@ -97,14 +97,35 @@ impl SignatureCipher {
         Ok(Self { s, sp, url })
     }
 
-    /// Returns the URL with the solved signature appended under the `sp` parameter name.
+    /// Returns the URL with the solved signature appended under the `sp` parameter name,
+    /// preserving the exact encoding of all existing query parameters.
     pub fn into_url(self, solved_signature: &str) -> Result<String, DecipherError> {
-        url::Url::parse(&self.url)
+        let parsed = url::Url::parse(&self.url)
             .map_err(|err| DecipherError::InvalidUrl(format!("{}: {err}", self.url)))?;
-        let sep = if self.url.contains('?') { '&' } else { '?' };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(DecipherError::InvalidUrl(format!(
+                "unsupported cipher URL scheme '{}'",
+                parsed.scheme()
+            )));
+        }
+        let encoded_sp: String = url::form_urlencoded::byte_serialize(self.sp.as_bytes()).collect();
+        let encoded_sig: String =
+            url::form_urlencoded::byte_serialize(solved_signature.as_bytes()).collect();
+        let (before_frag, frag_suffix) = match self.url.split_once('#') {
+            Some((head, frag)) => (head, format!("#{frag}")),
+            None => (self.url.as_str(), String::new()),
+        };
+        let sep = if before_frag.contains('?') {
+            if before_frag.ends_with('?') || before_frag.ends_with('&') {
+                ""
+            } else {
+                "&"
+            }
+        } else {
+            "?"
+        };
         Ok(format!(
-            "{}{}{}={}",
-            self.url, sep, self.sp, solved_signature
+            "{before_frag}{sep}{encoded_sp}={encoded_sig}{frag_suffix}"
         ))
     }
 }
@@ -204,39 +225,50 @@ impl DecipherSolver {
         self.transform_url_n(&url)
     }
 
-    /// Applies the `n` throttling transform to a URL's `n` query parameter, if present.
+    /// Applies the `n` throttling transform to a URL's `n` query parameter, if present,
+    /// preserving the exact encoding of all other query parameters.
     pub fn transform_url_n(&self, raw_url: &str) -> Result<String, DecipherError> {
         let parsed = url::Url::parse(raw_url)
             .map_err(|err| DecipherError::InvalidUrl(format!("{raw_url}: {err}")))?;
-        let pairs: Vec<(String, String)> = parsed
+        let n_value = parsed
             .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let Some((_, n_value)) = pairs.iter().find(|(k, _)| k == "n") else {
+            .find(|(k, _)| k == "n")
+            .map(|(_, v)| v.into_owned());
+        let Some(n_value) = n_value else {
             return Ok(raw_url.to_string());
         };
-        let solved_n = self.solve_n(n_value)?;
-        let mut rebuilt = url::Url::parse(raw_url)
-            .map_err(|err| DecipherError::InvalidUrl(format!("{raw_url}: {err}")))?;
-        let query = pairs
-            .iter()
-            .map(|(k, v)| {
-                if k == "n" {
-                    format!("{k}={solved_n}")
+        let solved_n = self.solve_n(&n_value)?;
+        let encoded_n: String = url::form_urlencoded::byte_serialize(solved_n.as_bytes()).collect();
+        let (before_frag, frag_suffix) = match raw_url.split_once('#') {
+            Some((head, frag)) => (head, format!("#{frag}")),
+            None => (raw_url, String::new()),
+        };
+        let Some((base, raw_query)) = before_frag.split_once('?') else {
+            return Ok(raw_url.to_string());
+        };
+        let rebuilt_query = raw_query
+            .split('&')
+            .map(|pair| {
+                let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+                if key == "n" {
+                    format!("n={encoded_n}")
                 } else {
-                    format!("{k}={v}")
+                    pair.to_string()
                 }
             })
             .collect::<Vec<_>>()
             .join("&");
-        rebuilt.set_query(Some(&query));
-        Ok(rebuilt.to_string())
+        Ok(format!("{base}?{rebuilt_query}{frag_suffix}"))
     }
 }
+
+const MAX_STACK_SIZE_BYTES: usize = 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 fn eval_single_arg_function(function_source: &str, input: &str) -> Result<String, DecipherError> {
     let runtime = Runtime::new().map_err(|err| DecipherError::Js(err.to_string()))?;
     runtime.set_memory_limit(MEMORY_LIMIT_BYTES);
+    runtime.set_max_stack_size(MAX_STACK_SIZE_BYTES);
     let deadline = Instant::now() + EXEC_TIMEOUT;
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
     let context = Context::full(&runtime).map_err(|err| DecipherError::Js(err.to_string()))?;
@@ -247,6 +279,9 @@ fn eval_single_arg_function(function_source: &str, input: &str) -> Result<String
     );
     let result = context.with(|ctx| ctx.eval::<String, _>(script));
     match result {
+        Ok(value) if value.len() > MAX_OUTPUT_BYTES => Err(DecipherError::LimitExceeded(format!(
+            "JS output exceeded {MAX_OUTPUT_BYTES} bytes"
+        ))),
         Ok(value) => Ok(value),
         Err(_) if Instant::now() >= deadline => Err(DecipherError::LimitExceeded(
             "JS execution timed out".to_string(),

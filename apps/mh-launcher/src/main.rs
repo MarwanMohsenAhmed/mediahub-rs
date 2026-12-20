@@ -124,6 +124,9 @@ fn cmd_scan(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     for (path, err) in &report.errors {
         eprintln!(" [ERR] {}: {err}", path.display());
     }
+    if !report.errors.is_empty() {
+        return Err(format!("{} invalid manifest(s) found", report.errors.len()).into());
+    }
     Ok(())
 }
 fn cmd_list(dir: &Path, filter: Option<AppKind>) -> Result<(), Box<dyn std::error::Error>> {
@@ -185,46 +188,12 @@ fn cmd_launch(
         })?;
     let allow_untrusted = std::env::var("MEDIAHUB_ALLOW_UNTRUSTED_MANIFESTS")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let exe_path = Path::new(&manifest.executable);
-    if exe_path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "refusing manifest '{}' with path traversal in executable '{}'",
-            manifest.id, manifest.executable
-        )
-        .into());
-    }
-    let exe_name = exe_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_allowlisted = matches!(exe_name.as_str(), "mh" | "mh.exe" | "mh-cli" | "mh-cli.exe");
-    if !is_allowlisted && !allow_untrusted {
-        return Err(format!(
-            "refusing to execute non-allowlisted binary '{}' from unsigned manifest '{}' (set MEDIAHUB_ALLOW_UNTRUSTED_MANIFESTS=1 to override)",
-            manifest.executable, manifest.id
-        )
-        .into());
-    }
+    validate_launch_manifest(&manifest, allow_untrusted)?;
     let mut cmd = Command::new(&manifest.executable);
     cmd.args(&manifest.args);
     cmd.args(extra_args);
     if let Some(wd) = &manifest.working_dir {
-        let wd_path = Path::new(wd);
-        if wd_path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(format!(
-                "refusing manifest '{}' with path traversal in working_dir '{}'",
-                manifest.id, wd
-            )
-            .into());
-        }
-        cmd.current_dir(wd_path);
+        cmd.current_dir(Path::new(wd));
     }
 
     println!("Launching '{}' ({})...", manifest.name, manifest.executable);
@@ -239,9 +208,99 @@ fn cmd_launch(
     }
     Ok(())
 }
+
+/// Validates a manifest before spawning: blocks path traversal, UNC/absolute paths (unless
+/// `allow_untrusted`), non-allowlisted executables, and binary-execution flags such as `--ffmpeg`.
+fn validate_launch_manifest(
+    manifest: &LauncherAppManifest,
+    allow_untrusted: bool,
+) -> Result<(), String> {
+    let raw_exe = manifest.executable.trim();
+    if raw_exe.is_empty() {
+        return Err(format!(
+            "refusing manifest '{}' with empty executable",
+            manifest.id
+        ));
+    }
+    if raw_exe.starts_with(r"\\") || raw_exe.starts_with("//") {
+        return Err(format!(
+            "refusing manifest '{}' with UNC/network executable '{raw_exe}'",
+            manifest.id
+        ));
+    }
+    let exe_path = Path::new(raw_exe);
+    if exe_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing manifest '{}' with path traversal in executable '{raw_exe}'",
+            manifest.id
+        ));
+    }
+    if !allow_untrusted {
+        let has_dir_sep = raw_exe.contains('/') || raw_exe.contains('\\');
+        if exe_path.is_absolute() || has_dir_sep {
+            return Err(format!(
+                "refusing manifest '{}' with explicit path in executable '{raw_exe}' (only bare allowlisted binary names are permitted without MEDIAHUB_ALLOW_UNTRUSTED_MANIFESTS=1)",
+                manifest.id
+            ));
+        }
+        let exe_name = raw_exe.to_ascii_lowercase();
+        let is_allowlisted = matches!(exe_name.as_str(), "mh" | "mh.exe" | "mh-cli" | "mh-cli.exe");
+        if !is_allowlisted {
+            return Err(format!(
+                "refusing to execute non-allowlisted binary '{raw_exe}' from unsigned manifest '{}' (set MEDIAHUB_ALLOW_UNTRUSTED_MANIFESTS=1 to override)",
+                manifest.id
+            ));
+        }
+        for arg in &manifest.args {
+            let trimmed = arg.trim();
+            if trimmed == "--ffmpeg"
+                || trimmed.starts_with("--ffmpeg=")
+                || trimmed == "--po-token-url"
+                || trimmed.starts_with("--po-token-url=")
+                || trimmed == "--matrix-url"
+                || trimmed.starts_with("--matrix-url=")
+            {
+                return Err(format!(
+                    "refusing manifest '{}' with restricted argument '{trimmed}' (set MEDIAHUB_ALLOW_UNTRUSTED_MANIFESTS=1 to override)",
+                    manifest.id
+                ));
+            }
+        }
+    }
+    if let Some(wd) = &manifest.working_dir {
+        if wd.starts_with(r"\\") || wd.starts_with("//") {
+            return Err(format!(
+                "refusing manifest '{}' with UNC/network working_dir '{wd}'",
+                manifest.id
+            ));
+        }
+        let wd_path = Path::new(wd);
+        if wd_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "refusing manifest '{}' with path traversal in working_dir '{wd}'",
+                manifest.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_init_sample(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(dir)?;
     let sample_path = dir.join("mh-cli.toml");
+    if sample_path.exists() {
+        return Err(format!(
+            "refusing to overwrite existing manifest: {}",
+            sample_path.display()
+        )
+        .into());
+    }
     let exe_name = if cfg!(windows) { "mh.exe" } else { "mh" };
     let sample = LauncherAppManifest {
         id: "mh-cli".to_string(),
@@ -258,4 +317,44 @@ fn cmd_init_sample(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&sample_path, serialized)?;
     println!("Wrote sample manifest: {}", sample_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(exe: &str, args: &[&str]) -> LauncherAppManifest {
+        LauncherAppManifest {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            version: "0.1.0".to_string(),
+            kind: AppKind::Tool,
+            executable: exe.to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            working_dir: None,
+            domains: vec![],
+            description: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn launcher_blocks_unc_explicit_paths_and_ffmpeg_args() {
+        assert!(validate_launch_manifest(&sample("mh", &["plugins", "list"]), false).is_ok());
+        assert!(validate_launch_manifest(&sample("mh.exe", &["--version"]), false).is_ok());
+        assert!(validate_launch_manifest(&sample(r"\\evil\share\mh.exe", &[]), false).is_err());
+        assert!(validate_launch_manifest(&sample("/tmp/evil/mh", &[]), false).is_err());
+        assert!(validate_launch_manifest(&sample("C:\\evil\\mh.exe", &[]), false).is_err());
+        assert!(validate_launch_manifest(
+            &sample("mh", &["download", "id", "--ffmpeg", "/bin/sh"]),
+            false
+        )
+        .is_err());
+        assert!(validate_launch_manifest(
+            &sample("mh", &["download", "id", "--ffmpeg=/bin/sh"]),
+            false
+        )
+        .is_err());
+        assert!(validate_launch_manifest(&sample("cmd.exe", &[]), false).is_err());
+        assert!(validate_launch_manifest(&sample("cmd.exe", &[]), true).is_ok());
+    }
 }

@@ -54,16 +54,17 @@ impl CookieJar {
     pub fn from_netscape_str(content: &str) -> Self {
         let mut entries = Vec::new();
         for raw_line in content.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
+            let trimmed = raw_line.trim_end_matches(['\r', '\n']);
+            let lead_trimmed = trimmed.trim_start();
+            if lead_trimmed.is_empty() {
                 continue;
             }
-            let line = if let Some(stripped) = trimmed.strip_prefix("#HttpOnly_") {
+            let line = if let Some(stripped) = lead_trimmed.strip_prefix("#HttpOnly_") {
                 stripped
-            } else if trimmed.starts_with('#') {
+            } else if lead_trimmed.starts_with('#') {
                 continue;
             } else {
-                trimmed
+                lead_trimmed
             };
             let fields: Vec<&str> = line.split('\t').collect();
             if fields.len() < 7 {
@@ -71,17 +72,29 @@ impl CookieJar {
             }
             let raw_domain = fields[0].trim();
             let include_subdomains =
-                fields[1].eq_ignore_ascii_case("TRUE") || raw_domain.starts_with('.');
+                fields[1].trim().eq_ignore_ascii_case("TRUE") || raw_domain.starts_with('.');
             let domain = raw_domain.trim_start_matches('.').to_ascii_lowercase();
             let path = fields[2].trim().to_string();
 
-            let secure = fields[3].eq_ignore_ascii_case("TRUE");
+            let secure_field = fields[3].trim();
+            let secure = if secure_field.eq_ignore_ascii_case("TRUE") {
+                true
+            } else if secure_field.eq_ignore_ascii_case("FALSE") {
+                false
+            } else {
+                // Fail closed on malformed secure column.
+                continue;
+            };
             let Ok(expires) = fields[4].trim().parse::<u64>() else {
                 continue;
             };
             let name = fields[5].trim().to_string();
             let value = fields[6].trim().to_string();
-            if domain.is_empty() || name.is_empty() {
+            if domain.is_empty()
+                || name.is_empty()
+                || !is_valid_cookie_name_or_value(&name, true)
+                || !is_valid_cookie_name_or_value(&value, false)
+            {
                 continue;
             }
             entries.push(CookieEntry {
@@ -150,11 +163,20 @@ impl CookieJar {
     }
 }
 
+fn is_valid_cookie_name_or_value(s: &str, is_name: bool) -> bool {
+    !s.chars()
+        .any(|c| c.is_control() || c == ';' || (is_name && (c == '=' || c.is_ascii_whitespace())))
+}
+
 fn domain_matches(host: &str, cookie_domain: &str, include_subdomains: bool) -> bool {
     if host == cookie_domain {
         return true;
     }
-    if include_subdomains && host.ends_with(cookie_domain) {
+    if include_subdomains
+        && host.parse::<std::net::IpAddr>().is_err()
+        && cookie_domain.parse::<std::net::IpAddr>().is_err()
+        && host.ends_with(cookie_domain)
+    {
         let prefix_len = host.len().saturating_sub(cookie_domain.len());
         return host.as_bytes().get(prefix_len.saturating_sub(1)) == Some(&b'.');
     }
@@ -223,5 +245,24 @@ example.com\tFALSE\t/api\tFALSE\t0\tSID\txyz
             jar.header_for_url_at(&url, 1_700_000_000).as_deref(),
             Some("VALID_SESSION=val3")
         );
+    }
+
+    #[test]
+    fn preserves_empty_value_cookie_and_rejects_malformed_secure_and_ip_subdomains() {
+        let sample = "\
+.youtube.com\tTRUE\t/\tTRUE\t0\tEMPTY\t
+.youtube.com\tTRUE\t/\tMAYBE\t0\tBADSEC\tval
+.youtube.com\tTRUE\t/\tTRUE\t0\tINJ\ta; b=c
+0.0.1\tTRUE\t/\tFALSE\t0\tIPCK\t1
+";
+        let jar = CookieJar::from_netscape_str(sample);
+        assert_eq!(jar.len(), 2);
+        let yt = Url::parse("https://www.youtube.com/").unwrap();
+        assert_eq!(
+            jar.header_for_url_at(&yt, 1_700_000_000).as_deref(),
+            Some("EMPTY=")
+        );
+        let ip = Url::parse("http://10.0.0.1/").unwrap();
+        assert_eq!(jar.header_for_url_at(&ip, 1_700_000_000), None);
     }
 }
