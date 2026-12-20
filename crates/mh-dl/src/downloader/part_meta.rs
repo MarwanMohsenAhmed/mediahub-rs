@@ -35,7 +35,7 @@ impl PartMeta {
         resume_key: Option<String>,
     ) -> Self {
         let safe_chunk = chunk_size.max(1);
-        let count = total_len.div_ceil(safe_chunk) as usize;
+        let count = usize::try_from(total_len.div_ceil(safe_chunk)).unwrap_or(0);
         Self {
             total_len,
             chunk_size: safe_chunk,
@@ -58,11 +58,9 @@ impl PartMeta {
         }
         match (self.resume_key.as_deref(), resume_key) {
             (Some(saved), Some(current)) => saved == current,
-            // One side lacks a content key (format without identity, or legacy v1 meta):
-            // fall back to the length check.
+            // Caller has no content key, or sidecar is a legacy v1 file (no URL fingerprint):
+            // fall back to the length check. Blank-line-3 v3 sidecars are rejected in parse().
             (Some(_), None) | (None, None) => true,
-            // Legacy v2 sidecar carries only a URL-derived fingerprint; trust it only
-            // when the caller also has no content key.
             (None, Some(_)) => self.legacy_fingerprint.is_none(),
         }
     }
@@ -125,11 +123,10 @@ impl PartMeta {
                 let total_len: u64 = lines.next()?.trim().parse().ok()?;
                 let chunk_size: u64 = lines.next()?.trim().parse().ok()?;
                 let key = lines.next()?.trim();
-                let resume_key = if key.is_empty() {
-                    None
-                } else {
-                    Some(key.to_string())
-                };
+                if key.is_empty() {
+                    return None;
+                }
+                let resume_key = Some(key.to_string());
                 let bits = lines.next()?.trim();
                 (total_len, chunk_size, resume_key, None, bits)
             }
@@ -138,7 +135,7 @@ impl PartMeta {
         if total_len == 0 || chunk_size == 0 {
             return None;
         }
-        let expected_count = total_len.div_ceil(chunk_size) as usize;
+        let expected_count = usize::try_from(total_len.div_ceil(chunk_size)).ok()?;
         if bits.len() != expected_count {
             return None;
         }

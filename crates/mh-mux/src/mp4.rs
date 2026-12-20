@@ -39,6 +39,11 @@ const BOX_STCO: [u8; 4] = *b"stco";
 const BOX_CO64: [u8; 4] = *b"co64";
 const BOX_SENC: [u8; 4] = *b"senc";
 const BOX_SAIZ: [u8; 4] = *b"saiz";
+const BOX_SAIO: [u8; 4] = *b"saio";
+const BOX_SINF: [u8; 4] = *b"sinf";
+const BOX_ENCV: [u8; 4] = *b"encv";
+const BOX_ENCA: [u8; 4] = *b"enca";
+const BOX_MVEX: [u8; 4] = *b"mvex";
 
 const HANDLER_VIDEO: [u8; 4] = *b"vide";
 const HANDLER_AUDIO: [u8; 4] = *b"soun";
@@ -74,8 +79,11 @@ struct SourceTrack {
     hdlr: Vec<u8>,
     width_fixed: u32,
     height_fixed: u32,
+    matrix: [u32; 9],
     elst: Vec<ElstEntry>,
 }
+
+const IDENTITY_MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 
 struct SourceInput {
     movie_timescale: u32,
@@ -187,7 +195,7 @@ fn parse_mdhd(payload: &[u8]) -> BoxResult<(u32, u16)> {
             (read_u32(payload, 12)?, read_u16(payload, 20)?)
         }
         1 => {
-            if payload.len() < 40 {
+            if payload.len() < 36 {
                 return Err(MuxError::Malformed("truncated mdhd v1".into()));
             }
             (read_u32(payload, 20)?, read_u16(payload, 32)?)
@@ -200,20 +208,24 @@ fn parse_mdhd(payload: &[u8]) -> BoxResult<(u32, u16)> {
     Ok((timescale, language))
 }
 
-fn parse_tkhd_dimensions(payload: &[u8]) -> BoxResult<(u32, u32)> {
+fn parse_tkhd_geometry(payload: &[u8]) -> BoxResult<(u32, u32, [u32; 9])> {
     if payload.len() < 4 {
         return Err(MuxError::Malformed("truncated tkhd".into()));
     }
     let version = payload[0];
-    let (w_off, h_off) = match version {
-        0 => (76usize, 80usize),
-        1 => (88usize, 92usize),
+    let (matrix_off, w_off, h_off) = match version {
+        0 => (40usize, 76usize, 80usize),
+        1 => (52usize, 88usize, 92usize),
         _ => return Err(MuxError::Unsupported(format!("tkhd version {version}"))),
     };
     if payload.len() < h_off + 4 {
         return Err(MuxError::Malformed("truncated tkhd dimensions".into()));
     }
-    Ok((read_u32(payload, w_off)?, read_u32(payload, h_off)?))
+    let mut matrix = [0u32; 9];
+    for (i, slot) in matrix.iter_mut().enumerate() {
+        *slot = read_u32(payload, matrix_off + i * 4)?;
+    }
+    Ok((read_u32(payload, w_off)?, read_u32(payload, h_off)?, matrix))
 }
 
 fn parse_hdlr_type(payload: &[u8]) -> BoxResult<[u8; 4]> {
@@ -221,6 +233,13 @@ fn parse_hdlr_type(payload: &[u8]) -> BoxResult<[u8; 4]> {
         return Err(MuxError::Malformed("truncated hdlr".into()));
     }
     Ok([payload[8], payload[9], payload[10], payload[11]])
+}
+
+fn checked_table_len(header: usize, count: usize, entry_size: usize) -> BoxResult<usize> {
+    count
+        .checked_mul(entry_size)
+        .and_then(|bytes| header.checked_add(bytes))
+        .ok_or_else(|| MuxError::Malformed("sample table size overflow".into()))
 }
 
 fn parse_elst(payload: &[u8]) -> BoxResult<Vec<ElstEntry>> {
@@ -234,7 +253,7 @@ fn parse_elst(payload: &[u8]) -> BoxResult<Vec<ElstEntry>> {
         1 => 20usize,
         _ => return Err(MuxError::Unsupported(format!("elst version {version}"))),
     };
-    if payload.len() < 8 + count * entry_size {
+    if payload.len() < checked_table_len(8, count, entry_size)? {
         return Err(MuxError::Malformed("truncated elst entries".into()));
     }
     let mut out = Vec::with_capacity(count);
@@ -270,7 +289,7 @@ fn parse_stts(payload: &[u8]) -> BoxResult<(u64, u64)> {
         return Err(MuxError::Malformed("truncated stts".into()));
     }
     let count = read_u32(payload, 4)? as usize;
-    if payload.len() < 8 + count * 8 {
+    if payload.len() < checked_table_len(8, count, 8)? {
         return Err(MuxError::Malformed("truncated stts entries".into()));
     }
     let mut samples = 0u64;
@@ -355,7 +374,7 @@ fn parse_stsc(payload: &[u8]) -> BoxResult<Vec<StscEntry>> {
         return Err(MuxError::Malformed("truncated stsc".into()));
     }
     let count = read_u32(payload, 4)? as usize;
-    if payload.len() < 8 + count * 12 {
+    if payload.len() < checked_table_len(8, count, 12)? {
         return Err(MuxError::Malformed("truncated stsc entries".into()));
     }
     let mut out = Vec::with_capacity(count);
@@ -376,7 +395,7 @@ fn parse_chunk_offsets(stco: Option<&[u8]>, co64: Option<&[u8]>) -> BoxResult<Ve
             return Err(MuxError::Malformed("truncated stco".into()));
         }
         let count = read_u32(payload, 4)? as usize;
-        if payload.len() < 8 + count * 4 {
+        if payload.len() < checked_table_len(8, count, 4)? {
             return Err(MuxError::Malformed("truncated stco entries".into()));
         }
         let mut out = Vec::with_capacity(count);
@@ -390,7 +409,7 @@ fn parse_chunk_offsets(stco: Option<&[u8]>, co64: Option<&[u8]>) -> BoxResult<Ve
             return Err(MuxError::Malformed("truncated co64".into()));
         }
         let count = read_u32(payload, 4)? as usize;
-        if payload.len() < 8 + count * 8 {
+        if payload.len() < checked_table_len(8, count, 8)? {
             return Err(MuxError::Malformed("truncated co64 entries".into()));
         }
         let mut out = Vec::with_capacity(count);
@@ -420,10 +439,15 @@ fn validate_samples(
     if stsc.is_empty() {
         return Err(MuxError::Malformed("empty stsc".into()));
     }
-    for entry in stsc {
+    for (idx, entry) in stsc.iter().enumerate() {
         if entry.first_chunk == 0 || entry.samples_per_chunk == 0 {
             return Err(MuxError::Malformed(
                 "stsc entries must have first_chunk>=1 and samples_per_chunk>=1".into(),
+            ));
+        }
+        if idx > 0 && entry.first_chunk <= stsc[idx - 1].first_chunk {
+            return Err(MuxError::Malformed(
+                "stsc first_chunk values must be strictly increasing".into(),
             ));
         }
         if entry.sample_description_index != 1 {
@@ -495,9 +519,9 @@ fn parse_track(
     }
 
     let tkhd_payload = find_box(&trak_children, &BOX_TKHD);
-    let (width_fixed, height_fixed) = match tkhd_payload {
-        Some(p) => parse_tkhd_dimensions(p)?,
-        None => (0, 0),
+    let (width_fixed, height_fixed, matrix) = match tkhd_payload {
+        Some(p) => parse_tkhd_geometry(p)?,
+        None => (0, 0, IDENTITY_MATRIX),
     };
 
     let mdhd_payload = required_box(&mdia_children, &BOX_MDHD, "mdia")?;
@@ -508,7 +532,7 @@ fn parse_track(
     let stbl = required_box(&minf_children, &BOX_STBL, "minf")?;
     let stbl_children = iter_boxes(stbl)?;
 
-    for encrypted in [&BOX_SENC, &BOX_SAIZ, &BOX_STZ2] {
+    for encrypted in [&BOX_SENC, &BOX_SAIZ, &BOX_SAIO, &BOX_STZ2] {
         if find_box(&stbl_children, encrypted).is_some() {
             return Err(MuxError::Unsupported(format!(
                 "unsupported sample table box {:?}",
@@ -521,6 +545,14 @@ fn parse_track(
     if read_u32(&stsd, 4)? == 0 {
         return Err(MuxError::Unsupported(
             "stsd has no sample description entries".into(),
+        ));
+    }
+    if stsd
+        .windows(4)
+        .any(|w| w == BOX_ENCV || w == BOX_ENCA || w == BOX_SINF)
+    {
+        return Err(MuxError::Unsupported(
+            "encrypted sample description (encv/enca/sinf) is not supported".into(),
         ));
     }
     let stts_payload = required_box(&stbl_children, &BOX_STTS, "stbl")?;
@@ -561,6 +593,7 @@ fn parse_track(
         hdlr: hdlr_payload.to_vec(),
         width_fixed,
         height_fixed,
+        matrix,
         elst,
     }))
 }
@@ -632,6 +665,11 @@ fn open_source(path: &Path, wanted_handler: [u8; 4]) -> BoxResult<SourceInput> {
     }
     let moov = moov.ok_or_else(|| MuxError::Malformed("missing moov box".into()))?;
     let moov_children = iter_boxes(&moov)?;
+    if find_box(&moov_children, &BOX_MVEX).is_some() {
+        return Err(MuxError::Unsupported(
+            "fragmented MP4 (mvex) is not supported".into(),
+        ));
+    }
     let mvhd = required_box(&moov_children, &BOX_MVHD, "moov")?;
     let movie_timescale = parse_mvhd_timescale(mvhd)?;
 
@@ -838,8 +876,8 @@ fn build_trak(track: &OutputTrack<'_>) -> BoxResult<Vec<u8>> {
         tkhd.extend_from_slice(&[0u8; 2]);
     }
     tkhd.extend_from_slice(&[0u8; 2]); // reserved
-                                       // unity matrix
-    for value in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+                                       // Preserve source tkhd matrix (e.g., mobile video rotation).
+    for value in src.matrix {
         push_fullbox_u32(&mut tkhd, value);
     }
     if src.handler == HANDLER_VIDEO {
@@ -1077,24 +1115,37 @@ pub fn merge_mp4(video_path: &Path, audio_path: &Path, output_path: &Path) -> Re
     let (video_offset, audio_offset) = final_offsets;
     debug_assert!(video_offset + video_bytes == audio_offset);
 
-    let file = File::create(output_path)?;
-    let mut out = BufWriter::new(file);
-    out.write_all(&ftyp)?;
-    out.write_all(&moov)?;
-    if mdat_header_len == 8 {
-        let size = u32::try_from(payload_total + 8)
+    let write_res = (|| -> Result<(), MuxError> {
+        let file = File::create(output_path)?;
+        let mut out = BufWriter::new(file);
+        out.write_all(&ftyp)?;
+        out.write_all(&moov)?;
+        if mdat_header_len == 8 {
+            let size = u32::try_from(
+                payload_total
+                    .checked_add(8)
+                    .ok_or_else(|| MuxError::Malformed("mdat size overflow".into()))?,
+            )
             .map_err(|_| MuxError::Malformed("mdat size exceeds 32 bits".into()))?;
-        out.write_all(&size.to_be_bytes())?;
-        out.write_all(b"mdat")?;
-    } else {
-        out.write_all(&1u32.to_be_bytes())?;
-        out.write_all(b"mdat")?;
-        out.write_all(&(payload_total + 16).to_be_bytes())?;
+            out.write_all(&size.to_be_bytes())?;
+            out.write_all(b"mdat")?;
+        } else {
+            let total = payload_total
+                .checked_add(16)
+                .ok_or_else(|| MuxError::Malformed("mdat size overflow".into()))?;
+            out.write_all(&1u32.to_be_bytes())?;
+            out.write_all(b"mdat")?;
+            out.write_all(&total.to_be_bytes())?;
+        }
+        copy_samples(video_path, &video.track.samples, &mut out)?;
+        copy_samples(audio_path, &audio.track.samples, &mut out)?;
+        out.flush()?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(output_path);
     }
-    copy_samples(video_path, &video.track.samples, &mut out)?;
-    copy_samples(audio_path, &audio.track.samples, &mut out)?;
-    out.flush()?;
-    Ok(())
+    write_res
 }
 
 #[cfg(test)]
@@ -1428,5 +1479,21 @@ mod tests {
         let _ = std::fs::remove_file(&audio);
         let _ = std::fs::remove_file(&out);
         Ok(())
+    }
+
+    #[test]
+    fn parses_valid_36_byte_mdhd_v1() {
+        let mut payload = vec![0u8; 36];
+        payload[0] = 1; // version 1
+        payload[20..24].copy_from_slice(&48_000u32.to_be_bytes()); // timescale
+        payload[32..34].copy_from_slice(&0x55C4u16.to_be_bytes()); // language 'und'
+        let (ts, lang) = parse_mdhd(&payload).unwrap();
+        assert_eq!(ts, 48_000);
+        assert_eq!(lang, 0x55C4);
+    }
+
+    #[test]
+    fn checked_table_len_rejects_32bit_overflow() {
+        assert!(checked_table_len(8, usize::MAX / 4, 8).is_err());
     }
 }

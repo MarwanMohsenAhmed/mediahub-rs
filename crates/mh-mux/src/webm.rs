@@ -17,7 +17,10 @@ const ID_INFO: u64 = 0x1549_A966;
 const ID_TRACKS: u64 = 0x1654_AE6B;
 const ID_TRACK_ENTRY: u64 = 0xAE;
 const ID_TRACK_NUMBER: u64 = 0xD7;
+const ID_TRACK_UID: u64 = 0x73C5;
 const ID_TRACK_TYPE: u64 = 0x83;
+const ID_CONTENT_ENCODINGS: u64 = 0x6D80;
+const ID_DOC_TYPE: u64 = 0x4282;
 const ID_CLUSTER: u64 = 0x1F43_B675;
 const ID_TIMECODE: u64 = 0xE7;
 const ID_SIMPLE_BLOCK: u64 = 0xA3;
@@ -120,13 +123,14 @@ fn read_element_size<R: Read>(r: &mut R) -> Result<(u64, bool), MuxError> {
     Ok((value, all_ones))
 }
 
-/// Writes an EBML size vint using the minimal number of bytes.
+/// Writes an EBML size vint using the minimal number of bytes, reserving the
+/// all-ones pattern for "unknown size" per EBML RFC 8794 §6.2.
 fn write_size<W: Write>(w: &mut W, size: u64) -> io::Result<()> {
     for len in 1..=8usize {
         let max = if len == 8 {
-            (1u64 << 56) - 1
+            (1u64 << 56) - 2
         } else {
-            (1u64 << (7 * len)) - 1
+            (1u64 << (7 * len)) - 2
         };
         if size <= max {
             // Marker bit sits at bit `7 * len`; lower bits carry the size.
@@ -179,8 +183,13 @@ fn write_master<W: Write>(w: &mut W, id: u64, children: &[u8]) -> io::Result<()>
     write_element(w, id, children)
 }
 
-fn parse_uint(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+fn parse_uint(bytes: &[u8]) -> Result<u64, MuxError> {
+    if bytes.len() > 8 {
+        return Err(MuxError::Malformed(
+            "EBML unsigned integer exceeds 8 bytes".into(),
+        ));
+    }
+    Ok(bytes.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b)))
 }
 
 /// One top-level child of a master element: `(id, payload)`.
@@ -198,7 +207,11 @@ fn parse_children(payload: &[u8]) -> Result<Vec<RawChild>, MuxError> {
             ));
         }
         let start = cursor.position() as usize;
-        let end = start + size as usize;
+        let size_usize = usize::try_from(size)
+            .map_err(|_| MuxError::Malformed("child element size overflows usize".into()))?;
+        let end = start
+            .checked_add(size_usize)
+            .ok_or_else(|| MuxError::Malformed("child element size overflow".into()))?;
         if end > payload.len() {
             return Err(MuxError::Malformed(
                 "child element size exceeds parent payload".into(),
@@ -234,12 +247,19 @@ struct TrackEntry {
 impl TrackEntry {
     fn serialize(&self, new_number: u64) -> Vec<u8> {
         let mut out = Vec::new();
+        let mut saw_uid = false;
         for (id, payload) in &self.children {
             if *id == ID_TRACK_NUMBER {
                 let _ = write_uint_element(&mut out, ID_TRACK_NUMBER, new_number);
+            } else if *id == ID_TRACK_UID {
+                let _ = write_uint_element(&mut out, ID_TRACK_UID, new_number);
+                saw_uid = true;
             } else {
                 let _ = write_element(&mut out, *id, payload);
             }
+        }
+        if !saw_uid {
+            let _ = write_uint_element(&mut out, ID_TRACK_UID, new_number);
         }
         out
     }
@@ -271,7 +291,24 @@ impl WebmInput {
         if ebml_unknown {
             return Err(MuxError::Malformed("EBML header has unknown size".into()));
         }
-        skip_bytes(&mut reader, ebml_size)?;
+        let ebml_payload = read_payload(&mut reader, ebml_size)?;
+        let mut doc_type: Option<String> = None;
+        for (cid, cpayload) in parse_children(&ebml_payload)? {
+            if cid == ID_DOC_TYPE {
+                doc_type = Some(
+                    String::from_utf8_lossy(&cpayload)
+                        .trim_end_matches('\0')
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(dt) = doc_type.as_deref() {
+            if !dt.eq_ignore_ascii_case("webm") {
+                return Err(MuxError::Unsupported(format!(
+                    "expected WebM DocType, found '{dt}'"
+                )));
+            }
+        }
 
         let segment_id = read_element_id(&mut reader)?;
         if segment_id != ID_SEGMENT {
@@ -296,6 +333,7 @@ impl WebmInput {
                     "no tracks/clusters found before end of Segment".into(),
                 ));
             }
+            let elem_start = reader.stream_position()?;
             let id = match read_element_id(&mut reader) {
                 Ok(id) => id,
                 Err(MuxError::Io(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
@@ -311,9 +349,13 @@ impl WebmInput {
                     "unknown-size top-level Segment child".into(),
                 ));
             }
+            let header_len = reader.stream_position()?.saturating_sub(elem_start);
             if let Some(rem) = segment_remaining.as_mut() {
+                let total = header_len
+                    .checked_add(size)
+                    .ok_or_else(|| MuxError::Malformed("Segment child size overflow".into()))?;
                 *rem = rem
-                    .checked_sub(size)
+                    .checked_sub(total)
                     .ok_or_else(|| MuxError::Malformed("Segment child overruns Segment".into()))?;
             }
 
@@ -322,7 +364,7 @@ impl WebmInput {
                     let payload = read_payload(&mut reader, size)?;
                     for (child_id, child) in parse_children(&payload)? {
                         if child_id == ID_TIMECODE_SCALE {
-                            timecode_scale = parse_uint(&child).max(1);
+                            timecode_scale = parse_uint(&child)?.max(1);
                         }
                     }
                 }
@@ -335,14 +377,22 @@ impl WebmInput {
                         let children = parse_children(&child)?;
                         let mut number = None;
                         let mut ttype = None;
+                        let mut encrypted = false;
                         for (cid, cpayload) in &children {
                             if *cid == ID_TRACK_NUMBER {
-                                number = Some(parse_uint(cpayload));
+                                number = Some(parse_uint(cpayload)?);
                             } else if *cid == ID_TRACK_TYPE {
-                                ttype = Some(parse_uint(cpayload));
+                                ttype = Some(parse_uint(cpayload)?);
+                            } else if *cid == ID_CONTENT_ENCODINGS {
+                                encrypted = true;
                             }
                         }
                         if ttype == Some(wanted_track_type) && track_entry.is_none() {
+                            if encrypted {
+                                return Err(MuxError::Unsupported(
+                                    "encrypted WebM ContentEncodings is not supported".into(),
+                                ));
+                            }
                             let number = number.ok_or_else(|| {
                                 MuxError::Malformed("TrackEntry missing TrackNumber".into())
                             })?;
@@ -390,7 +440,10 @@ impl WebmInput {
 
     fn parse_cluster_children(&mut self, payload: &[u8]) -> Result<(), MuxError> {
         let mut cursor = io::Cursor::new(payload);
-        let mut pending_groups: Vec<(u64, Vec<u8>)> = Vec::new();
+        // Reset cluster timecode per cluster so missing Timecode never inherits the prior cluster.
+        self.cluster_timecode = 0;
+        let mut saw_timecode = false;
+        let mut items: Vec<(u64, Vec<u8>)> = Vec::new();
         while (cursor.position() as usize) < payload.len() {
             let id = read_element_id(&mut cursor)?;
             let (size, unknown) = read_element_size(&mut cursor)?;
@@ -398,31 +451,60 @@ impl WebmInput {
                 return Err(MuxError::Unsupported("unknown-size cluster child".into()));
             }
             let start = cursor.position() as usize;
-            let end = start + size as usize;
+            let size_usize = usize::try_from(size)
+                .map_err(|_| MuxError::Malformed("cluster child size overflows usize".into()))?;
+            let end = start
+                .checked_add(size_usize)
+                .ok_or_else(|| MuxError::Malformed("cluster child size overflow".into()))?;
             if end > payload.len() {
                 return Err(MuxError::Malformed("cluster child exceeds cluster".into()));
             }
             let child_payload = &payload[start..end];
             match id {
                 ID_TIMECODE => {
-                    self.cluster_timecode = parse_uint(child_payload) as i64;
+                    let raw = parse_uint(child_payload)?;
+                    self.cluster_timecode = i64::try_from(raw)
+                        .map_err(|_| MuxError::Malformed("cluster timecode overflow".into()))?;
+                    saw_timecode = true;
                 }
-                ID_SIMPLE_BLOCK => {
-                    if let Some(block) =
-                        self.parse_block(child_payload, BlockKind::Simple, Vec::new())?
-                    {
-                        self.queued_blocks.push_back(block);
+                ID_SIMPLE_BLOCK | ID_BLOCK_GROUP => {
+                    if saw_timecode {
+                        match id {
+                            ID_SIMPLE_BLOCK => {
+                                if let Some(block) =
+                                    self.parse_block(child_payload, BlockKind::Simple, Vec::new())?
+                                {
+                                    self.queued_blocks.push_back(block);
+                                }
+                            }
+                            ID_BLOCK_GROUP => {
+                                self.parse_block_group(child_payload)?;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        items.push((id, child_payload.to_vec()));
                     }
-                }
-                ID_BLOCK_GROUP => {
-                    pending_groups.push((id, child_payload.to_vec()));
                 }
                 _ => {}
             }
             cursor.seek(SeekFrom::Start(end as u64))?;
         }
-        for (_id, group_payload) in pending_groups {
-            self.parse_block_group(&group_payload)?;
+        // Preserve original relative order for any blocks that preceded Timecode.
+        for (id, child_payload) in items {
+            match id {
+                ID_SIMPLE_BLOCK => {
+                    if let Some(block) =
+                        self.parse_block(&child_payload, BlockKind::Simple, Vec::new())?
+                    {
+                        self.queued_blocks.push_back(block);
+                    }
+                }
+                ID_BLOCK_GROUP => {
+                    self.parse_block_group(&child_payload)?;
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -440,7 +522,11 @@ impl WebmInput {
                 ));
             }
             let start = cursor.position() as usize;
-            let end = start + size as usize;
+            let size_usize = usize::try_from(size)
+                .map_err(|_| MuxError::Malformed("BlockGroup child size overflows usize".into()))?;
+            let end = start
+                .checked_add(size_usize)
+                .ok_or_else(|| MuxError::Malformed("BlockGroup child size overflow".into()))?;
             if end > payload.len() {
                 return Err(MuxError::Malformed(
                     "BlockGroup child exceeds BlockGroup".into(),
@@ -450,6 +536,12 @@ impl WebmInput {
             if id == ID_BLOCK {
                 block_payload = Some(child.to_vec());
             } else {
+                // Reject BlockGroup extras that depend on TimecodeScale when input scale != 1ms.
+                if (id == 0x9B || id == 0xFB) && self.timecode_scale != DEFAULT_TIMECODE_SCALE {
+                    return Err(MuxError::Unsupported(
+                        "non-1ms TimecodeScale with BlockDuration/ReferenceBlock".into(),
+                    ));
+                }
                 // Preserve other BlockGroup children verbatim (re-serialized with id/size).
                 let mut elem = Vec::new();
                 write_element(&mut elem, id, child)?;
@@ -492,14 +584,18 @@ impl WebmInput {
         if pos > payload.len() {
             return Err(MuxError::Malformed("truncated block header".into()));
         }
-        let abs_ticks = self.cluster_timecode + i64::from(rel);
+        let abs_ticks = self
+            .cluster_timecode
+            .checked_add(i64::from(rel))
+            .ok_or_else(|| MuxError::Malformed("block timestamp overflow".into()))?;
         if abs_ticks < 0 {
             return Err(MuxError::Malformed("negative block timestamp".into()));
         }
         let abs_ns = (abs_ticks as u128)
             .checked_mul(u128::from(self.timecode_scale))
             .ok_or_else(|| MuxError::Malformed("block timestamp overflow".into()))?;
-        let time_ms = (abs_ns / u128::from(NANOS_PER_MS)) as i64;
+        let time_ms = i64::try_from(abs_ns / u128::from(NANOS_PER_MS))
+            .map_err(|_| MuxError::Malformed("block timestamp exceeds i64 ms".into()))?;
         Ok(Some(Block {
             time_ms,
             flags,
@@ -521,6 +617,7 @@ impl WebmInput {
                 self.eof = true;
                 return Ok(None);
             }
+            let elem_start = self.reader.stream_position()?;
             let id = match read_element_id(&mut self.reader) {
                 Ok(id) => id,
                 Err(MuxError::Io(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
@@ -535,9 +632,13 @@ impl WebmInput {
                     "unknown-size top-level Segment child".into(),
                 ));
             }
+            let header_len = self.reader.stream_position()?.saturating_sub(elem_start);
             if let Some(rem) = self.segment_remaining.as_mut() {
+                let total = header_len
+                    .checked_add(size)
+                    .ok_or_else(|| MuxError::Malformed("Segment child size overflow".into()))?;
                 *rem = rem
-                    .checked_sub(size)
+                    .checked_sub(total)
                     .ok_or_else(|| MuxError::Malformed("Segment child overruns Segment".into()))?;
             }
             if id == ID_CLUSTER {
@@ -574,12 +675,16 @@ fn write_track_vint<W: Write>(w: &mut W, track: u64) -> io::Result<()> {
     write_size(w, track)
 }
 
-fn skip_bytes<R: Read>(r: &mut R, size: u64) -> Result<(), MuxError> {
-    let mut limited = r.take(size);
-    let copied = io::copy(&mut limited, &mut io::sink())?;
-    if copied != size {
+fn skip_bytes<R: Read + Seek>(r: &mut R, size: u64) -> Result<(), MuxError> {
+    let cur = r.stream_position()?;
+    let end = cur
+        .checked_add(size)
+        .ok_or_else(|| MuxError::Malformed("skip offset overflow".into()))?;
+    let file_len = r.seek(SeekFrom::End(0))?;
+    if end > file_len {
         return Err(MuxError::Malformed("unexpected EOF while skipping".into()));
     }
+    r.seek(SeekFrom::Start(end))?;
     Ok(())
 }
 
@@ -589,8 +694,24 @@ fn read_payload<R: Read>(r: &mut R, size: u64) -> Result<Vec<u8>, MuxError> {
             "element payload exceeds 256 MiB limit".into(),
         ));
     }
-    let mut buf = vec![0u8; size as usize];
-    r.read_exact(&mut buf)?;
+    // Read incrementally so a tiny crafted file claiming a 256 MiB element hits EOF
+    // without allocating 256 MiB up front.
+    let mut target = usize::try_from(size)
+        .map_err(|_| MuxError::Unsupported("element payload exceeds usize limit".into()))?;
+    let mut buf = Vec::with_capacity(target.min(64 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    while target > 0 {
+        let want = target.min(chunk.len());
+        let n = r.read(&mut chunk[..want])?;
+        if n == 0 {
+            return Err(MuxError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading EBML element payload",
+            )));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        target -= n;
+    }
     Ok(buf)
 }
 
@@ -619,31 +740,38 @@ pub fn merge_webm(
     let mut next_video = video.next_block()?;
     let mut next_audio = audio.next_block()?;
     loop {
-        let block = match (&next_video, &next_audio) {
+        let (block, new_track) = match (&next_video, &next_audio) {
             (None, None) => break,
-            (Some(v), None) => {
-                let b = v.clone();
+            (Some(_), None) => {
+                let b = next_video
+                    .take()
+                    .ok_or_else(|| MuxError::Malformed("missing video block".into()))?;
                 next_video = video.next_block()?;
                 (b, 1u64)
             }
-            (None, Some(a)) => {
-                let b = a.clone();
+            (None, Some(_)) => {
+                let b = next_audio
+                    .take()
+                    .ok_or_else(|| MuxError::Malformed("missing audio block".into()))?;
                 next_audio = audio.next_block()?;
                 (b, 2u64)
             }
             (Some(v), Some(a)) => {
                 if v.time_ms <= a.time_ms {
-                    let b = v.clone();
+                    let b = next_video
+                        .take()
+                        .ok_or_else(|| MuxError::Malformed("missing video block".into()))?;
                     next_video = video.next_block()?;
                     (b, 1u64)
                 } else {
-                    let b = a.clone();
+                    let b = next_audio
+                        .take()
+                        .ok_or_else(|| MuxError::Malformed("missing audio block".into()))?;
                     next_audio = audio.next_block()?;
                     (b, 2u64)
                 }
             }
         };
-        let (block, new_track) = block;
         cluster.push(&mut out, &block, new_track)?;
     }
     cluster.finish(&mut out)?;
@@ -891,5 +1019,25 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&bad);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn write_size_never_emits_reserved_all_ones_vint() {
+        let mut buf = Vec::new();
+        write_size(&mut buf, 126).unwrap();
+        assert_eq!(buf, vec![0xFE]); // max 1-byte known size
+        buf.clear();
+        write_size(&mut buf, 127).unwrap();
+        assert_eq!(buf, vec![0x40, 0x7F]); // must expand to 2 bytes, NOT 0xFF!
+        let (decoded, unknown) = read_element_size(&mut io::Cursor::new(&buf)).unwrap();
+        assert_eq!(decoded, 127);
+        assert!(!unknown);
+    }
+
+    #[test]
+    fn read_payload_hits_eof_without_preallocating_huge_buffer() {
+        let mut tiny = io::Cursor::new(vec![0xAA; 16]);
+        let err = read_payload(&mut tiny, 256 * 1024 * 1024).unwrap_err();
+        assert!(matches!(err, MuxError::Io(_)));
     }
 }

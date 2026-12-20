@@ -140,7 +140,17 @@ impl RateLimiter {
             };
             *total = total.saturating_add(bytes);
             let secs = *total as f64 / self.rate_bps as f64;
-            self.start + std::time::Duration::from_secs_f64(secs)
+            if !secs.is_finite() || secs <= 0.0 {
+                return;
+            }
+            let clamped = secs.min(86_400.0 * 365.0);
+            let Some(due) = self
+                .start
+                .checked_add(std::time::Duration::from_secs_f64(clamped))
+            else {
+                return;
+            };
+            due
         };
         let now = tokio::time::Instant::now();
         if due > now {
@@ -579,7 +589,7 @@ impl Downloader {
                                         format_id = %format.format_id,
                                         status,
                                         attempt = refreshes_used,
-                                        "stream returned HTTP 403 mid-download; refreshing signed URL and resuming .part"
+                                        "stream returned HTTP {status} mid-download; refreshing signed URL and resuming .part"
                                     );
                                     let refreshed = r.refresh(&format.format_id).await?;
                                     current_url = refreshed.url;

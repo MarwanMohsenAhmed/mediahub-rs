@@ -2,6 +2,7 @@
 //! demuxed `#EXT-X-MEDIA:TYPE=AUDIO` muxing, fMP4 init segment support, RAII
 //! temp-file cleanup on cancellation, incremental disk reclamation, and retries.
 
+use crate::downloader::io::atomic_write_file;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,14 +44,23 @@ fn hls_staging_dir(part_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Deterministic fingerprint of a playlist's fragment URLs (path only, ignoring signed queries).
-fn hls_playlist_fingerprint(urls: &[String]) -> String {
+fn hls_playlist_fingerprint(urls: &[String], byte_ranges: &[Option<(u64, u64)>]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for raw in urls {
-        let key = url::Url::parse(raw)
+    for (idx, raw) in urls.iter().enumerate() {
+        let mut key = url::Url::parse(raw)
             .ok()
-            .map(|parsed| parsed.path().to_string())
+            .map(|parsed| {
+                let mut k = parsed.path().to_string();
+                if let Some(q) = parsed.query() {
+                    k.push('?');
+                    k.push_str(q);
+                }
+                k
+            })
             .unwrap_or_else(|| raw.clone());
+        if let Some(Some((offset, len))) = byte_ranges.get(idx) {
+            key.push_str(&format!("@{offset}+{len}"));
+        }
         for b in key.bytes().chain(std::iter::once(b'|')) {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -63,12 +73,7 @@ async fn save_hls_frag_meta(meta_path: &Path, meta: &HlsFragMeta) -> PluginResul
     let bytes = serde_json::to_vec(meta).map_err(|err| {
         PluginError::Other(format!("failed to serialize HLS fragment meta: {err}"))
     })?;
-    let mut os = meta_path.as_os_str().to_os_string();
-    os.push(format!(".tmp.{}", std::process::id()));
-    let tmp = PathBuf::from(os);
-    fs::write(&tmp, &bytes).await?;
-    fs::rename(&tmp, meta_path).await?;
-    Ok(())
+    atomic_write_file(meta_path, &bytes).await
 }
 
 #[path = "hls_crypto.rs"]
@@ -459,8 +464,14 @@ impl Downloader {
                 let poll = self.options.live_poll_interval_ms.map(Duration::from_millis).unwrap_or_else(|| {
                     Duration::from_secs_f64(media.target_duration.unwrap_or(6.0).clamp(1.0, 15.0))
                 });
-                tokio::time::sleep(poll).await;
-                if cancel.load(Ordering::Relaxed) {
+                let cancelled = tokio::select! {
+                    _ = tokio::time::sleep(poll) => cancel.load(Ordering::Relaxed),
+                    _ = tokio::signal::ctrl_c() => {
+                        cancel.store(true, Ordering::Relaxed);
+                        true
+                    }
+                };
+                if cancelled {
                     break;
                 }
                 match self
@@ -468,6 +479,15 @@ impl Downloader {
                     .await
                 {
                     Ok(HlsPlaylist::Media(next)) => {
+                        // Reset sequence tracking only when an encoder restart rolls the entire
+                        // playlist window strictly behind the last recorded segment.
+                        if let (Some(prev), Some(last_new)) =
+                            (last_sequence, next.segments.last().map(|s| s.sequence))
+                        {
+                            if last_new < prev {
+                                last_sequence = None;
+                            }
+                        }
                         media = next;
                     }
                     Ok(HlsPlaylist::Master(_)) => {
@@ -632,6 +652,8 @@ impl Downloader {
         let request_headers = Self::build_headers(extra_headers)?;
         let is_fmp4 = media.init_segment_url.is_some();
         let mut fragment_urls = Vec::with_capacity(media.segments.len() + usize::from(is_fmp4));
+        let mut byte_ranges: Vec<Option<(u64, u64)>> =
+            Vec::with_capacity(media.segments.len() + usize::from(is_fmp4));
         let mut decrypt_plan: Vec<Option<hls_crypto::FragmentCrypto>> =
             Vec::with_capacity(media.segments.len() + usize::from(is_fmp4));
         let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
@@ -658,6 +680,7 @@ impl Downloader {
                 None => None,
             };
             fragment_urls.push(init_url);
+            byte_ranges.push(None);
             decrypt_plan.push(plan);
         }
 
@@ -683,18 +706,25 @@ impl Downloader {
                 None => None,
             };
             fragment_urls.push(seg.url.clone());
+            byte_ranges.push(seg.byte_range.map(|br| (br.offset, br.length)));
             decrypt_plan.push(plan);
         }
 
         let container_check = if is_fmp4 { "mp4" } else { "hls" };
         let has_any_decrypt = decrypt_plan.iter().any(Option::is_some);
+        let has_any_range = byte_ranges.iter().any(Option::is_some);
         let resume_fingerprint = if self.options.resume {
-            Some(hls_playlist_fingerprint(&fragment_urls))
+            Some(hls_playlist_fingerprint(&fragment_urls, &byte_ranges))
         } else {
             None
         };
         self.download_fragments_with_options(
             &fragment_urls,
+            if has_any_range {
+                Some(byte_ranges.as_slice())
+            } else {
+                None
+            },
             extra_headers,
             send_cookies,
             Some(container_check),
@@ -724,6 +754,7 @@ impl Downloader {
     ) -> PluginResult<PathBuf> {
         self.download_fragments_with_options(
             fragment_urls,
+            None,
             extra_headers,
             false,
             None,
@@ -740,6 +771,7 @@ impl Downloader {
     async fn download_fragments_with_options(
         &self,
         fragment_urls: &[String],
+        byte_ranges: Option<&[Option<(u64, u64)>]>,
         extra_headers: &BTreeMap<String, String>,
         send_cookies: bool,
         container_override: Option<&str>,
@@ -778,6 +810,7 @@ impl Downloader {
 
         self.run_fragments_inner(
             fragment_urls,
+            byte_ranges,
             &frag_paths,
             extra_headers,
             send_cookies,
@@ -798,6 +831,7 @@ impl Downloader {
     async fn run_fragments_inner(
         &self,
         fragment_urls: &[String],
+        byte_ranges: Option<&[Option<(u64, u64)>]>,
         frag_paths: &[PathBuf],
         extra_headers: &BTreeMap<String, String>,
         send_cookies: bool,
@@ -813,6 +847,8 @@ impl Downloader {
     ) -> PluginResult<PathBuf> {
         let decrypt_plan: Option<Vec<Option<hls_crypto::FragmentCrypto>>> =
             decrypt_plan.map(<[Option<hls_crypto::FragmentCrypto>]>::to_vec);
+        let byte_ranges: Option<Vec<Option<(u64, u64)>>> =
+            byte_ranges.map(<[Option<(u64, u64)>]>::to_vec);
         let semaphore = Arc::new(Semaphore::new(self.options.concurrency.max(1)));
         let downloaded_total = Arc::new(AtomicU64::new(0));
         let started_at = Instant::now();
@@ -888,7 +924,21 @@ impl Downloader {
                 .await
                 .map_err(|err| PluginError::Other(format!("semaphore closed: {err}")))?;
             let net = net.clone();
-            let headers = request_headers.clone();
+            let mut headers = request_headers.clone();
+            if let Some((offset, len)) = byte_ranges
+                .as_ref()
+                .and_then(|r| r.get(idx).copied())
+                .flatten()
+            {
+                if len > 0 {
+                    let end = offset.saturating_add(len - 1);
+                    if let Ok(val) =
+                        reqwest::header::HeaderValue::from_str(&format!("bytes={offset}-{end}"))
+                    {
+                        headers.insert(reqwest::header::RANGE, val);
+                    }
+                }
+            }
             let url = url.clone();
             let frag_path = frag_paths[idx].clone();
             let counter = Arc::clone(&downloaded_total);
@@ -961,8 +1011,15 @@ impl Downloader {
                                     "fragment {idx} AES-128-CBC decryption failed: {reason}"
                                 ),
                             })?;
-                            let mut file = fs::File::create(&frag_path).await?;
-                            file.write_all(&plaintext).await?;
+                            let mut file = fs::File::create(&frag_path)
+                                .await
+                                .map_err(mh_types::classify_io_error)?;
+                            file.write_all(&plaintext)
+                                .await
+                                .map_err(mh_types::classify_io_error)?;
+                            file.sync_data()
+                                .await
+                                .map_err(mh_types::classify_io_error)?;
                             file.flush().await?;
                             written = plaintext.len() as u64;
                             counter.fetch_add(written, Ordering::Relaxed);

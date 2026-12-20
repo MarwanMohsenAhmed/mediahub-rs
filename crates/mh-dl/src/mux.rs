@@ -399,6 +399,8 @@ pub async fn mux_video_audio_with_extras(
                 return Ok(());
             }
             Err(err) => {
+                // Drop native_guard immediately so the failed temp file is deleted before ffmpeg runs.
+                drop(native_guard);
                 warn!(
                     error = %err,
                     kind = ?kind,
@@ -756,7 +758,7 @@ fn build_ffmpeg_args(
         args.push("+faststart".to_string());
     }
 
-    args.push(tmp_path.display().to_string());
+    args.push(sanitize_ffmpeg_input_path(tmp_path));
     args
 }
 
@@ -839,15 +841,17 @@ async fn run_ffmpeg_and_commit(
 
     let stderr_handle = child.stderr.take().map(|mut stderr_pipe| {
         tokio::spawn(async move {
+            // Keep the trailing MAX_FFMPEG_STDERR_BYTES so fatal errors at the end are preserved.
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             while let Ok(n) = stderr_pipe.read(&mut chunk).await {
                 if n == 0 {
                     break;
                 }
-                if buf.len() < MAX_FFMPEG_STDERR_BYTES {
-                    let take = (MAX_FFMPEG_STDERR_BYTES - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > MAX_FFMPEG_STDERR_BYTES {
+                    let excess = buf.len() - MAX_FFMPEG_STDERR_BYTES;
+                    buf.drain(..excess);
                 }
             }
             buf
@@ -879,6 +883,7 @@ async fn run_ffmpeg_and_commit(
         if lower.contains("no space left")
             || lower.contains("file too large")
             || lower.contains("disk quota")
+            || lower.contains("not enough space")
         {
             return Err(PluginError::DiskLimit {
                 reason: format!("ffmpeg mux hit disk/file-size limit: {}", stderr.trim()),

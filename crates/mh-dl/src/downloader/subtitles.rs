@@ -13,7 +13,6 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::Value;
 use tokio::fs;
 use tracing::warn;
-use url::Url;
 
 use super::io::{atomic_write_file, sanitize_filename};
 use super::{Downloader, META_TMP_SEQ};
@@ -385,12 +384,21 @@ fn build_sub_path(
     target_fmt: &str,
 ) -> PathBuf {
     let safe_lang = sanitize_filename(track_lang);
-    let file_name = if is_auto && write_subs && manual_langs.contains(lang_key) {
-        format!("{safe_stem}.{safe_lang}.auto.{target_fmt}")
+    let suffix = if is_auto && write_subs && manual_langs.contains(lang_key) {
+        format!(".{safe_lang}.auto.{target_fmt}")
     } else {
-        format!("{safe_stem}.{safe_lang}.{target_fmt}")
+        format!(".{safe_lang}.{target_fmt}")
     };
-    output_dir.join(file_name)
+    let max_stem_bytes = 240usize.saturating_sub(suffix.len());
+    let mut stem = safe_stem;
+    if stem.len() > max_stem_bytes {
+        let mut cut = max_stem_bytes;
+        while cut > 0 && !stem.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        stem = &stem[..cut];
+    }
+    output_dir.join(format!("{stem}{suffix}"))
 }
 
 fn adjust_adaptive_sleep(effective_sleep_ms: &mut u64, base_sleep_ms: u64, saw_429: bool) {
@@ -408,7 +416,16 @@ fn adjust_adaptive_sleep(effective_sleep_ms: &mut u64, base_sleep_ms: u64, saw_4
 
 fn looks_like_webvtt(body: &str) -> bool {
     let trimmed = body.trim_start_matches('\u{feff}').trim_start();
-    trimmed.starts_with("WEBVTT") || trimmed.contains("-->")
+    if trimmed.starts_with("WEBVTT") {
+        return true;
+    }
+    // Require a real timing line (`<ts> --> <ts>`) rather than matching HTML comments (`<!-- -->`).
+    trimmed.lines().any(|line| {
+        let Some((lhs, rhs)) = line.split_once("-->") else {
+            return false;
+        };
+        lhs.contains(':') && rhs.contains(':') && !lhs.contains("<!--") && !rhs.contains("-->")
+    })
 }
 
 /// Parses a numeric `Retry-After` header in seconds, clamped to `1..=30` seconds.
@@ -445,29 +462,31 @@ pub(crate) fn ensure_vtt_query(raw_url: &str) -> String {
     ensure_fmt_query(raw_url, "vtt")
 }
 
-/// Replaces or appends `fmt=<target>` on a YouTube timedtext URL cleanly.
+/// Replaces or appends `fmt=<target>` on a YouTube timedtext URL cleanly while preserving
+/// existing signed query parameter encoding and `#fragment`.
 pub(crate) fn ensure_fmt_query(raw_url: &str, target_fmt: &str) -> String {
-    let Ok(mut parsed) = Url::parse(raw_url) else {
-        return if raw_url.contains('?') {
-            format!("{raw_url}&fmt={target_fmt}")
-        } else {
-            format!("{raw_url}?fmt={target_fmt}")
-        };
+    let (before_frag, frag_suffix) = match raw_url.split_once('#') {
+        Some((head, frag)) => (head, format!("#{frag}")),
+        None => (raw_url, String::new()),
     };
-    let pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("fmt"))
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    {
-        let mut qp = parsed.query_pairs_mut();
-        qp.clear();
-        for (k, v) in pairs {
-            qp.append_pair(&k, &v);
-        }
-        qp.append_pair("fmt", target_fmt);
+    let encoded_fmt: String = url::form_urlencoded::byte_serialize(target_fmt.as_bytes()).collect();
+    if let Some((base, raw_query)) = before_frag.split_once('?') {
+        let mut kept: Vec<&str> = raw_query
+            .split('&')
+            .filter(|pair| {
+                if pair.is_empty() {
+                    return false;
+                }
+                let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+                !key.eq_ignore_ascii_case("fmt")
+            })
+            .collect();
+        let fmt_pair = format!("fmt={encoded_fmt}");
+        kept.push(&fmt_pair);
+        format!("{base}?{}{frag_suffix}", kept.join("&"))
+    } else {
+        format!("{before_frag}?fmt={encoded_fmt}{frag_suffix}")
     }
-    parsed.into()
 }
 
 fn sub_lang_matches(track_lang: &str, requested: &[String]) -> bool {

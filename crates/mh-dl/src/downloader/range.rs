@@ -504,7 +504,7 @@ impl Downloader {
                             if status == 200 {
                                 return Err(RangeRunError::ServerIgnoredRange);
                             }
-                            if status == 403 {
+                            if status == 403 || status == 410 {
                                 return Err(RangeRunError::UrlExpired { status });
                             }
                             if status != 206 {
@@ -660,6 +660,9 @@ impl Downloader {
                 }
             }
         }
+        // Release the shared file handle before returning so callers on Windows can remove/truncate
+        // `.part` immediately on ServerIgnoredRange.
+        drop(shared_part_file);
 
         if let Some(err) = first_err {
             // Only allow single-stream fallback if zero chunks were completed.
@@ -824,7 +827,7 @@ impl Downloader {
             .or_else(|| {
                 resp.content_length().filter(|&len| len > 0).map(|len| {
                     if append {
-                        len + existing_len
+                        len.saturating_add(existing_len)
                     } else {
                         len
                     }
@@ -1095,6 +1098,13 @@ pub(crate) fn validate_single_stream_content_range(
         .map_err(|_| PluginError::CorruptDownload {
             reason: format!("invalid Content-Range total in '{raw}'"),
         })?;
+    if got_end >= got_total {
+        return Err(PluginError::CorruptDownload {
+            reason: format!(
+                "single-stream Content-Range end out of bounds: got bytes {got_start}-{got_end}/{got_total}"
+            ),
+        });
+    }
     if let Some(hint) = total_hint.filter(|&h| h > 0) {
         if got_total != hint {
             return Err(PluginError::CorruptDownload {

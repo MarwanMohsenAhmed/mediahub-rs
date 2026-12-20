@@ -116,9 +116,11 @@ pub(crate) async fn validate_and_commit_part(
     container: &str,
 ) -> PluginResult<()> {
     if let Err(err) = verify_file_integrity(part_path, expected_len, container).await {
-        // Remove corrupt/empty .part so it can never be mistaken for valid media.
-        let _ = fs::remove_file(part_path).await;
-        let _ = fs::remove_file(meta_path).await;
+        // Only remove .part on confirmed integrity corruption; preserve on transient I/O errors.
+        if matches!(err, PluginError::CorruptDownload { .. }) {
+            let _ = fs::remove_file(part_path).await;
+            let _ = fs::remove_file(meta_path).await;
+        }
         return Err(err);
     }
     if let Err(err) = replace_file_atomic(part_path, dest_path).await {
@@ -183,7 +185,7 @@ pub(crate) async fn verify_file_integrity(
     let valid_magic = match ext.as_str() {
         "mp4" | "m4a" | "m4v" | "mov" | "3gp" => is_isobmff_magic(head),
         "webm" | "mkv" => head.len() >= 4 && head[0..4] == [0x1A, 0x45, 0xDF, 0xA3],
-        "ts" | "m2ts" => !head.is_empty() && head[0] == 0x47,
+        "ts" | "m2ts" => is_mpeg_ts_magic(&mut file, head, actual_len).await,
         "hls" => {
             (!head.is_empty() && head[0] == 0x47)
                 || is_isobmff_magic(head)
@@ -201,10 +203,13 @@ pub(crate) async fn verify_file_integrity(
 }
 
 fn is_windows_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
     matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
             | "PRN"
             | "AUX"
             | "NUL"
@@ -232,8 +237,27 @@ fn is_windows_reserved_device_name(name: &str) -> bool {
 fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
+}
+
+async fn is_mpeg_ts_magic(file: &mut fs::File, head: &[u8], actual_len: u64) -> bool {
+    if head.is_empty() || head[0] != 0x47 {
+        return false;
+    }
+    if actual_len <= 188 {
+        return true;
+    }
+    use tokio::io::AsyncSeekExt;
+    if file.seek(std::io::SeekFrom::Start(188)).await.is_err() {
+        return false;
+    }
+    let mut b = [0u8; 1];
+    matches!(file.read_exact(&mut b).await, Ok(1) if b[0] == 0x47)
 }
 
 /// Sanitizes an arbitrary media title into a safe cross-platform filename.
@@ -267,8 +291,14 @@ pub fn sanitize_filename(input: &str) -> String {
         out.push(mapped);
         char_count += 1;
     }
-    let trimmed = out.trim().trim_matches('.');
-    let trimmed = trimmed.trim();
+    let mut trimmed = out.as_str();
+    loop {
+        let next = trimmed.trim().trim_matches('.');
+        if next == trimmed {
+            break;
+        }
+        trimmed = next;
+    }
     if trimmed.is_empty() {
         "mediahub_download".to_string()
     } else if is_windows_reserved_device_name(trimmed) {
