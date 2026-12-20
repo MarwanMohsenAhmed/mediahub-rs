@@ -939,10 +939,13 @@ name = "mh-net"
 version = "0.2.0-beta.2"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "mh-cache",
  "mh-types",
  "reqwest",
+ "ring",
  "rusqlite",
+ "serde_json",
  "sha2",
  "tokio",
  "tracing",
