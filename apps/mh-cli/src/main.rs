@@ -250,6 +250,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         sync_clients,
         matrix_url,
         allow_unsigned_clients,
+        require_signed_clients,
     } = cli.command
     {
         run_update(
@@ -262,6 +263,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             apply,
             cli.json,
             allow_unsigned_clients,
+            require_signed_clients,
         )
         .await?;
         return Ok(());
