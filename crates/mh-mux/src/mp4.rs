@@ -1,10 +1,11 @@
 //! Pure-Rust MP4 copy-merge for a video track from an MP4 and an audio track
 //! from an M4A/MP4, without re-encoding or an external `ffmpeg`.
 //!
-//! Supports non-fragmented ISO-BMFF inputs with standard sample tables
-//! (`stsd`/`stts`/`stsc`/`stsz`/`stco`/`co64`, optional `ctts`/`stss`/`elst`).
-//! Fragmented MP4 (`moof`), encrypted sample tables, or unusual layouts return
-//! [`MuxError::Unsupported`] so callers can fall back to `ffmpeg`.
+//! Supports both non-fragmented ISO-BMFF inputs (`stsd`/`stts`/`stsc`/`stsz`/`stco`/`co64`,
+//! optional `ctts`/`stss`/`elst`) and fragmented MP4 / DASH inputs (`mvex`/`trex` +
+//! `moof`/`traf`/`tfhd`/`trun`), rewriting them into a standard faststart (`ftyp` +
+//! `moov` + `mdat`) MP4. Encrypted inputs (`encv`/`enca`/`sinf`/`senc`/`saiz`/`saio`)
+//! or unusual layouts return [`MuxError::Unsupported`] so callers can fall back to `ffmpeg`.
 
 use crate::webm::MuxError;
 use std::fs::File;
@@ -12,6 +13,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MOOF_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SAMPLES: usize = 5_000_000;
 const OUTPUT_MOVIE_TIMESCALE: u32 = 1_000;
 
@@ -44,6 +46,10 @@ const BOX_SINF: [u8; 4] = *b"sinf";
 const BOX_ENCV: [u8; 4] = *b"encv";
 const BOX_ENCA: [u8; 4] = *b"enca";
 const BOX_MVEX: [u8; 4] = *b"mvex";
+const BOX_TREX: [u8; 4] = *b"trex";
+const BOX_TRAF: [u8; 4] = *b"traf";
+const BOX_TFHD: [u8; 4] = *b"tfhd";
+const BOX_TRUN: [u8; 4] = *b"trun";
 
 const HANDLER_VIDEO: [u8; 4] = *b"vide";
 const HANDLER_AUDIO: [u8; 4] = *b"soun";
@@ -208,24 +214,30 @@ fn parse_mdhd(payload: &[u8]) -> BoxResult<(u32, u16)> {
     Ok((timescale, language))
 }
 
-fn parse_tkhd_geometry(payload: &[u8]) -> BoxResult<(u32, u32, [u32; 9])> {
+fn parse_tkhd_geometry(payload: &[u8]) -> BoxResult<(u32, u32, u32, [u32; 9])> {
     if payload.len() < 4 {
         return Err(MuxError::Malformed("truncated tkhd".into()));
     }
     let version = payload[0];
-    let (matrix_off, w_off, h_off) = match version {
-        0 => (40usize, 76usize, 80usize),
-        1 => (52usize, 88usize, 92usize),
+    let (id_off, matrix_off, w_off, h_off) = match version {
+        0 => (12usize, 40usize, 76usize, 80usize),
+        1 => (20usize, 52usize, 88usize, 92usize),
         _ => return Err(MuxError::Unsupported(format!("tkhd version {version}"))),
     };
     if payload.len() < h_off + 4 {
         return Err(MuxError::Malformed("truncated tkhd dimensions".into()));
     }
+    let track_id = read_u32(payload, id_off)?;
     let mut matrix = [0u32; 9];
     for (i, slot) in matrix.iter_mut().enumerate() {
         *slot = read_u32(payload, matrix_off + i * 4)?;
     }
-    Ok((read_u32(payload, w_off)?, read_u32(payload, h_off)?, matrix))
+    Ok((
+        track_id,
+        read_u32(payload, w_off)?,
+        read_u32(payload, h_off)?,
+        matrix,
+    ))
 }
 
 fn parse_hdlr_type(payload: &[u8]) -> BoxResult<[u8; 4]> {
@@ -501,10 +513,346 @@ fn validate_samples(
     Ok(samples)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TrexDefaults {
+    track_id: u32,
+    default_sample_description_index: u32,
+    default_sample_duration: u32,
+    default_sample_size: u32,
+    default_sample_flags: u32,
+}
+
+fn parse_mvex_trex(mvex_payload: &[u8]) -> BoxResult<Vec<TrexDefaults>> {
+    let mut out = Vec::new();
+    for (typ, payload) in iter_boxes(mvex_payload)? {
+        if typ != BOX_TREX {
+            continue;
+        }
+        if payload.len() < 24 {
+            return Err(MuxError::Malformed("truncated trex box".into()));
+        }
+        out.push(TrexDefaults {
+            track_id: read_u32(payload, 4)?,
+            default_sample_description_index: read_u32(payload, 8)?,
+            default_sample_duration: read_u32(payload, 12)?,
+            default_sample_size: read_u32(payload, 16)?,
+            default_sample_flags: read_u32(payload, 20)?,
+        });
+    }
+    Ok(out)
+}
+
+fn synthesize_stts(durations: &[u32]) -> BoxResult<(Vec<u8>, u64)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut total_duration = 0u64;
+    for &d in durations {
+        total_duration = total_duration
+            .checked_add(u64::from(d))
+            .ok_or_else(|| MuxError::Malformed("fMP4 duration overflow".into()))?;
+        if let Some(last) = runs.last_mut() {
+            if last.1 == d && last.0 < u32::MAX {
+                last.0 += 1;
+                continue;
+            }
+        }
+        runs.push((1, d));
+    }
+    let mut payload = Vec::with_capacity(8 + runs.len() * 8);
+    payload.extend_from_slice(&[0, 0, 0, 0]);
+    push_fullbox_u32(&mut payload, runs.len() as u32);
+    for (count, delta) in runs {
+        push_fullbox_u32(&mut payload, count);
+        push_fullbox_u32(&mut payload, delta);
+    }
+    Ok((payload, total_duration))
+}
+
+fn synthesize_stsz(sizes: &[u32]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(12 + sizes.len() * 4);
+    payload.extend_from_slice(&[0, 0, 0, 0]);
+    push_fullbox_u32(&mut payload, 0); // variable sample sizes
+    push_fullbox_u32(&mut payload, sizes.len() as u32);
+    for &s in sizes {
+        push_fullbox_u32(&mut payload, s);
+    }
+    payload
+}
+
+fn synthesize_ctts(offsets: &[i64]) -> Option<Vec<u8>> {
+    if offsets.is_empty() || offsets.iter().all(|&o| o == 0) {
+        return None;
+    }
+    let has_negative = offsets.iter().any(|&o| o < 0);
+    let mut runs: Vec<(u32, i64)> = Vec::new();
+    for &o in offsets {
+        if let Some(last) = runs.last_mut() {
+            if last.1 == o && last.0 < u32::MAX {
+                last.0 += 1;
+                continue;
+            }
+        }
+        runs.push((1, o));
+    }
+    let mut payload = Vec::with_capacity(8 + runs.len() * 8);
+    payload.extend_from_slice(&[u8::from(has_negative), 0, 0, 0]);
+    push_fullbox_u32(&mut payload, runs.len() as u32);
+    for (count, off) in runs {
+        push_fullbox_u32(&mut payload, count);
+        if has_negative {
+            payload.extend_from_slice(&(off as i32).to_be_bytes());
+        } else {
+            push_fullbox_u32(&mut payload, off as u32);
+        }
+    }
+    Some(payload)
+}
+
+fn synthesize_stss(sync_samples: &[u32], total_samples: usize) -> Option<Vec<u8>> {
+    if sync_samples.is_empty() || sync_samples.len() == total_samples {
+        return None;
+    }
+    let mut payload = Vec::with_capacity(8 + sync_samples.len() * 4);
+    payload.extend_from_slice(&[0, 0, 0, 0]);
+    push_fullbox_u32(&mut payload, sync_samples.len() as u32);
+    for &idx in sync_samples {
+        push_fullbox_u32(&mut payload, idx);
+    }
+    Some(payload)
+}
+
+struct FragmentedSampleTables {
+    samples: Vec<SampleRef>,
+    media_duration: u64,
+    stts: Vec<u8>,
+    stsz: Vec<u8>,
+    ctts: Option<Vec<u8>>,
+    stss: Option<Vec<u8>>,
+}
+
+fn collect_fragmented_samples(
+    track_id: u32,
+    handler: [u8; 4],
+    trex: Option<TrexDefaults>,
+    moofs: &[(u64, Vec<u8>)],
+    file_len: u64,
+) -> BoxResult<FragmentedSampleTables> {
+    let trex = trex.unwrap_or_default();
+    let mut samples = Vec::new();
+    let mut durations = Vec::new();
+    let mut sizes = Vec::new();
+    let mut comp_offsets = Vec::new();
+    let mut any_ctts = false;
+    let mut sync_samples = Vec::new();
+
+    for (moof_offset, moof_payload) in moofs {
+        for (typ, traf_payload) in iter_boxes(moof_payload)? {
+            if typ != BOX_TRAF {
+                continue;
+            }
+            let traf_children = iter_boxes(traf_payload)?;
+            for encrypted in [&BOX_SENC, &BOX_SAIZ, &BOX_SAIO] {
+                if find_box(&traf_children, encrypted).is_some() {
+                    return Err(MuxError::Unsupported(format!(
+                        "encrypted fMP4 fragment box {:?} is not supported",
+                        encrypted
+                    )));
+                }
+            }
+            let tfhd = required_box(&traf_children, &BOX_TFHD, "traf")?;
+            if tfhd.len() < 8 {
+                return Err(MuxError::Malformed("truncated tfhd box".into()));
+            }
+            let tfhd_flags =
+                (u32::from(tfhd[1]) << 16) | (u32::from(tfhd[2]) << 8) | u32::from(tfhd[3]);
+            let traf_track_id = read_u32(tfhd, 4)?;
+            if traf_track_id != track_id {
+                continue;
+            }
+            let mut cur = 8usize;
+            let base_data_offset = if tfhd_flags & 0x0000_0001 != 0 {
+                let off = read_u64(tfhd, cur)?;
+                cur += 8;
+                Some(off)
+            } else {
+                None
+            };
+            let sample_desc_index = if tfhd_flags & 0x0000_0002 != 0 {
+                let idx = read_u32(tfhd, cur)?;
+                cur += 4;
+                idx
+            } else {
+                trex.default_sample_description_index
+            };
+            if sample_desc_index != 0 && sample_desc_index != 1 {
+                return Err(MuxError::Unsupported(format!(
+                    "tfhd references sample description {sample_desc_index} (only 1 is supported)"
+                )));
+            }
+            let default_duration = if tfhd_flags & 0x0000_0008 != 0 {
+                let d = read_u32(tfhd, cur)?;
+                cur += 4;
+                d
+            } else {
+                trex.default_sample_duration
+            };
+            let default_size = if tfhd_flags & 0x0000_0010 != 0 {
+                let s = read_u32(tfhd, cur)?;
+                cur += 4;
+                s
+            } else {
+                trex.default_sample_size
+            };
+            let default_flags = if tfhd_flags & 0x0000_0020 != 0 {
+                let f = read_u32(tfhd, cur)?;
+                cur += 4;
+                f
+            } else {
+                trex.default_sample_flags
+            };
+            let _ = cur;
+
+            let base_offset = base_data_offset.unwrap_or(*moof_offset);
+            let mut running_offset = base_offset;
+
+            for (child_typ, trun) in &traf_children {
+                if *child_typ != BOX_TRUN {
+                    continue;
+                }
+                if trun.len() < 8 {
+                    return Err(MuxError::Malformed("truncated trun box".into()));
+                }
+                let trun_ver = trun[0];
+                let trun_flags =
+                    (u32::from(trun[1]) << 16) | (u32::from(trun[2]) << 8) | u32::from(trun[3]);
+                let sample_count = read_u32(trun, 4)? as usize;
+                if samples.len().saturating_add(sample_count) > MAX_SAMPLES {
+                    return Err(MuxError::Unsupported(format!(
+                        "fMP4 sample count exceeds supported limit {MAX_SAMPLES}"
+                    )));
+                }
+                let mut tcur = 8usize;
+                let mut sample_pos = if trun_flags & 0x0000_0001 != 0 {
+                    let data_off = read_u32(trun, tcur)? as i32;
+                    tcur += 4;
+                    base_offset
+                        .checked_add_signed(i64::from(data_off))
+                        .ok_or_else(|| {
+                            MuxError::Malformed("trun data_offset underflow/overflow".into())
+                        })?
+                } else {
+                    running_offset
+                };
+                let first_sample_flags = if trun_flags & 0x0000_0004 != 0 {
+                    let f = read_u32(trun, tcur)?;
+                    tcur += 4;
+                    Some(f)
+                } else {
+                    None
+                };
+
+                let has_dur = trun_flags & 0x0000_0100 != 0;
+                let has_size = trun_flags & 0x0000_0200 != 0;
+                let has_flags = trun_flags & 0x0000_0400 != 0;
+                let has_ctts = trun_flags & 0x0000_0800 != 0;
+                if has_ctts {
+                    any_ctts = true;
+                }
+
+                for i in 0..sample_count {
+                    let dur = if has_dur {
+                        let d = read_u32(trun, tcur)?;
+                        tcur += 4;
+                        d
+                    } else {
+                        default_duration
+                    };
+                    let size = if has_size {
+                        let s = read_u32(trun, tcur)?;
+                        tcur += 4;
+                        s
+                    } else {
+                        default_size
+                    };
+                    let sflags = if has_flags {
+                        let f = read_u32(trun, tcur)?;
+                        tcur += 4;
+                        f
+                    } else if i == 0 {
+                        first_sample_flags.unwrap_or(default_flags)
+                    } else {
+                        default_flags
+                    };
+                    let ctts_off = if has_ctts {
+                        let raw = read_u32(trun, tcur)?;
+                        tcur += 4;
+                        if trun_ver == 0 {
+                            i64::from(raw)
+                        } else {
+                            i64::from(raw as i32)
+                        }
+                    } else {
+                        0
+                    };
+
+                    let end = sample_pos
+                        .checked_add(u64::from(size))
+                        .ok_or_else(|| MuxError::Malformed("fMP4 sample offset overflow".into()))?;
+                    if end > file_len {
+                        return Err(MuxError::Malformed(
+                            "fMP4 sample data extends beyond end of file".into(),
+                        ));
+                    }
+                    samples.push(SampleRef {
+                        offset: sample_pos,
+                        size,
+                    });
+                    durations.push(dur);
+                    sizes.push(size);
+                    comp_offsets.push(ctts_off);
+                    // ISO-BMFF §8.8.3.1: bit 16 = sample_is_non_sync_sample (0 => sync/keyframe).
+                    if handler == HANDLER_VIDEO && (sflags & 0x0001_0000) == 0 {
+                        sync_samples.push(samples.len() as u32);
+                    }
+                    sample_pos = end;
+                }
+                running_offset = sample_pos;
+            }
+        }
+    }
+
+    if samples.is_empty() {
+        return Err(MuxError::Malformed(
+            "fragmented MP4 contains no samples for target track".into(),
+        ));
+    }
+    let (stts, media_duration) = synthesize_stts(&durations)?;
+    let stsz = synthesize_stsz(&sizes);
+    let ctts = if any_ctts {
+        synthesize_ctts(&comp_offsets)
+    } else {
+        None
+    };
+    let stss = if handler == HANDLER_VIDEO {
+        synthesize_stss(&sync_samples, samples.len())
+    } else {
+        None
+    };
+    Ok(FragmentedSampleTables {
+        samples,
+        media_duration,
+        stts,
+        stsz,
+        ctts,
+        stss,
+    })
+}
+
 fn parse_track(
     trak_payload: &[u8],
     file_len: u64,
     wanted_handler: [u8; 4],
+    trex_list: &[TrexDefaults],
+    moofs: &[(u64, Vec<u8>)],
 ) -> BoxResult<Option<SourceTrack>> {
     let trak_children = iter_boxes(trak_payload)?;
     let mdia = match find_box(&trak_children, &BOX_MDIA) {
@@ -519,9 +867,9 @@ fn parse_track(
     }
 
     let tkhd_payload = find_box(&trak_children, &BOX_TKHD);
-    let (width_fixed, height_fixed, matrix) = match tkhd_payload {
+    let (track_id, width_fixed, height_fixed, matrix) = match tkhd_payload {
         Some(p) => parse_tkhd_geometry(p)?,
-        None => (0, 0, IDENTITY_MATRIX),
+        None => (1, 0, 0, IDENTITY_MATRIX),
     };
 
     let mdhd_payload = required_box(&mdia_children, &BOX_MDHD, "mdia")?;
@@ -555,17 +903,6 @@ fn parse_track(
             "encrypted sample description (encv/enca/sinf) is not supported".into(),
         ));
     }
-    let stts_payload = required_box(&stbl_children, &BOX_STTS, "stbl")?;
-    let (stts_count, media_duration) = parse_stts(stts_payload)?;
-    let stsz_payload = required_box(&stbl_children, &BOX_STSZ, "stbl")?;
-    let sizes = parse_stsz(stsz_payload)?;
-    let stsc_payload = required_box(&stbl_children, &BOX_STSC, "stbl")?;
-    let stsc = parse_stsc(stsc_payload)?;
-    let chunk_offsets = parse_chunk_offsets(
-        find_box(&stbl_children, &BOX_STCO),
-        find_box(&stbl_children, &BOX_CO64),
-    )?;
-    let samples = validate_samples(&sizes, stts_count, &stsc, &chunk_offsets, file_len)?;
 
     let elst = match find_box(&trak_children, &BOX_EDTS) {
         Some(edts_payload) => {
@@ -577,6 +914,41 @@ fn parse_track(
         }
         None => Vec::new(),
     };
+
+    if !moofs.is_empty() {
+        let trex = trex_list.iter().copied().find(|t| t.track_id == track_id);
+        let frag = collect_fragmented_samples(track_id, handler, trex, moofs, file_len)?;
+        return Ok(Some(SourceTrack {
+            handler,
+            timescale,
+            language,
+            media_duration: frag.media_duration,
+            sample_count: frag.samples.len() as u64,
+            samples: frag.samples,
+            stsd,
+            stts: frag.stts,
+            ctts: frag.ctts,
+            stss: frag.stss,
+            stsz: frag.stsz,
+            hdlr: hdlr_payload.to_vec(),
+            width_fixed,
+            height_fixed,
+            matrix,
+            elst,
+        }));
+    }
+
+    let stts_payload = required_box(&stbl_children, &BOX_STTS, "stbl")?;
+    let (stts_count, media_duration) = parse_stts(stts_payload)?;
+    let stsz_payload = required_box(&stbl_children, &BOX_STSZ, "stbl")?;
+    let sizes = parse_stsz(stsz_payload)?;
+    let stsc_payload = required_box(&stbl_children, &BOX_STSC, "stbl")?;
+    let stsc = parse_stsc(stsc_payload)?;
+    let chunk_offsets = parse_chunk_offsets(
+        find_box(&stbl_children, &BOX_STCO),
+        find_box(&stbl_children, &BOX_CO64),
+    )?;
+    let samples = validate_samples(&sizes, stts_count, &stsc, &chunk_offsets, file_len)?;
 
     Ok(Some(SourceTrack {
         handler,
@@ -598,11 +970,18 @@ fn parse_track(
     }))
 }
 
-fn read_top_level_moov(file: &mut File, file_len: u64) -> BoxResult<(bool, bool, Option<Vec<u8>>)> {
+struct TopLevelBoxes {
+    has_ftyp: bool,
+    moov: Option<Vec<u8>>,
+    moofs: Vec<(u64, Vec<u8>)>,
+}
+
+fn read_top_level_boxes(file: &mut File, file_len: u64) -> BoxResult<TopLevelBoxes> {
     let mut pos = 0u64;
     let mut has_ftyp = false;
-    let mut has_moof = false;
     let mut moov = None;
+    let mut moofs = Vec::new();
+    let mut total_moof_bytes = 0u64;
     while pos < file_len {
         if pos + 8 > file_len {
             return Err(MuxError::Malformed("truncated top-level MP4 box".into()));
@@ -634,7 +1013,16 @@ fn read_top_level_moov(file: &mut File, file_len: u64) -> BoxResult<(bool, bool,
         if typ == BOX_FTYP {
             has_ftyp = true;
         } else if typ == BOX_MOOF {
-            has_moof = true;
+            total_moof_bytes = total_moof_bytes.saturating_add(payload_len);
+            if total_moof_bytes > MAX_MOOF_TOTAL_BYTES {
+                return Err(MuxError::Unsupported(format!(
+                    "total moof metadata ({total_moof_bytes} bytes) exceeds cap {MAX_MOOF_TOTAL_BYTES}"
+                )));
+            }
+            file.seek(SeekFrom::Start(payload_start))?;
+            let mut buf = vec![0u8; payload_len as usize];
+            file.read_exact(&mut buf)?;
+            moofs.push((pos, buf));
         } else if typ == BOX_MOOV {
             if payload_len > MAX_MOOV_BYTES {
                 return Err(MuxError::Unsupported(format!(
@@ -648,28 +1036,28 @@ fn read_top_level_moov(file: &mut File, file_len: u64) -> BoxResult<(bool, bool,
         }
         pos += size;
     }
-    Ok((has_ftyp, has_moof, moov))
+    Ok(TopLevelBoxes {
+        has_ftyp,
+        moov,
+        moofs,
+    })
 }
 
 fn open_source(path: &Path, wanted_handler: [u8; 4]) -> BoxResult<SourceInput> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    let (has_ftyp, has_moof, moov) = read_top_level_moov(&mut file, file_len)?;
-    if !has_ftyp {
+    let top = read_top_level_boxes(&mut file, file_len)?;
+    if !top.has_ftyp {
         return Err(MuxError::Unsupported("missing ftyp box".into()));
     }
-    if has_moof {
-        return Err(MuxError::Unsupported(
-            "fragmented MP4 (moof) is not supported".into(),
-        ));
-    }
-    let moov = moov.ok_or_else(|| MuxError::Malformed("missing moov box".into()))?;
+    let moov = top
+        .moov
+        .ok_or_else(|| MuxError::Malformed("missing moov box".into()))?;
     let moov_children = iter_boxes(&moov)?;
-    if find_box(&moov_children, &BOX_MVEX).is_some() {
-        return Err(MuxError::Unsupported(
-            "fragmented MP4 (mvex) is not supported".into(),
-        ));
-    }
+    let trex_list = match find_box(&moov_children, &BOX_MVEX) {
+        Some(mvex) => parse_mvex_trex(mvex)?,
+        None => Vec::new(),
+    };
     let mvhd = required_box(&moov_children, &BOX_MVHD, "moov")?;
     let movie_timescale = parse_mvhd_timescale(mvhd)?;
 
@@ -677,7 +1065,8 @@ fn open_source(path: &Path, wanted_handler: [u8; 4]) -> BoxResult<SourceInput> {
         if *typ != BOX_TRAK {
             continue;
         }
-        if let Some(track) = parse_track(payload, file_len, wanted_handler)? {
+        if let Some(track) = parse_track(payload, file_len, wanted_handler, &trex_list, &top.moofs)?
+        {
             return Ok(SourceInput {
                 movie_timescale,
                 track,
@@ -738,11 +1127,15 @@ fn build_edts(
         .elst
         .iter()
         .map(|entry| ElstEntry {
-            segment_duration: scale_duration(
-                entry.segment_duration,
-                src_movie_timescale,
-                out_movie_timescale,
-            ),
+            segment_duration: if entry.segment_duration == 0 && entry.media_time >= 0 {
+                scale_duration(src.media_duration, src.timescale, out_movie_timescale)
+            } else {
+                scale_duration(
+                    entry.segment_duration,
+                    src_movie_timescale,
+                    out_movie_timescale,
+                )
+            },
             media_time: entry.media_time,
             rate_int: entry.rate_int,
             rate_frac: entry.rate_frac,
@@ -1378,7 +1771,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_mp4_and_fragmented_inputs() {
+    fn rejects_non_mp4_and_missing_moov_inputs() {
         let bad = temp_path("bad", "mp4");
         std::fs::write(&bad, b"not an mp4 file").unwrap();
         let out = temp_path("reject-out", "mp4");
@@ -1386,18 +1779,129 @@ mod tests {
             merge_mp4(&bad, &bad, &out),
             Err(MuxError::Unsupported(_) | MuxError::Malformed(_))
         ));
-        // ftyp + moof causes fragmented rejection.
-        let fragmented = temp_path("frag", "mp4");
+        // ftyp + moof without moov is malformed.
+        let orphan_moof = temp_path("orphan-moof", "mp4");
         let mut bytes = build_ftyp();
         bytes.extend_from_slice(&box_bytes(&BOX_MOOF, &[0u8; 8]));
-        std::fs::write(&fragmented, bytes).unwrap();
+        std::fs::write(&orphan_moof, bytes).unwrap();
         assert!(matches!(
-            merge_mp4(&bad, &fragmented, &out),
+            merge_mp4(&orphan_moof, &orphan_moof, &out),
             Err(MuxError::Unsupported(_) | MuxError::Malformed(_))
         ));
         let _ = std::fs::remove_file(&bad);
-        let _ = std::fs::remove_file(&fragmented);
+        let _ = std::fs::remove_file(&orphan_moof);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn merges_real_ffmpeg_fragmented_mp4_dash_streams() -> Result<(), Box<dyn std::error::Error>> {
+        let ffmpeg_ok = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let ffprobe_ok = std::process::Command::new("ffprobe")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ffmpeg_ok || !ffprobe_ok {
+            return Ok(());
+        }
+        let video = temp_path("fmp4-v", "mp4");
+        let audio = temp_path("fmp4-a", "m4a");
+        let out = temp_path("fmp4-out", "mp4");
+        let run = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .status()?;
+            if !status.success() {
+                return Err(format!("ffmpeg failed: {args:?}").into());
+            }
+            Ok(())
+        };
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=15:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            video.to_str().unwrap(),
+        ])?;
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            audio.to_str().unwrap(),
+        ])?;
+
+        merge_mp4(&video, &audio, &out)?;
+
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type,codec_name",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&out)
+            .output()?;
+        assert!(
+            probe.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        assert!(stdout.contains("codec_name=h264"), "ffprobe: {stdout}");
+        assert!(stdout.contains("codec_name=aac"), "ffprobe: {stdout}");
+        let dur_line = stdout
+            .lines()
+            .find(|l| l.starts_with("duration="))
+            .unwrap_or("");
+        let dur: f64 = dur_line
+            .trim_start_matches("duration=")
+            .parse()
+            .unwrap_or(0.0);
+        assert!(
+            (1.5..=2.5).contains(&dur),
+            "expected ~2.0s duration, got {dur} ({stdout})"
+        );
+
+        // Full decode + seek check with ffmpeg.
+        let decode = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", "1.0", "-i"])
+            .arg(&out)
+            .args(["-f", "null", "-"])
+            .output()?;
+        assert!(
+            decode.status.success(),
+            "ffmpeg decode/seek failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+
+        let _ = std::fs::remove_file(&video);
+        let _ = std::fs::remove_file(&audio);
+        let _ = std::fs::remove_file(&out);
+        Ok(())
     }
 
     #[test]

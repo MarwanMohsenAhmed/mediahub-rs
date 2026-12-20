@@ -27,6 +27,19 @@ const ID_SIMPLE_BLOCK: u64 = 0xA3;
 const ID_BLOCK_GROUP: u64 = 0xA0;
 const ID_BLOCK: u64 = 0xA1;
 const ID_TIMECODE_SCALE: u64 = 0x002A_D7B1;
+const ID_DURATION: u64 = 0x4489;
+const ID_SEEK_HEAD: u64 = 0x114D_9B74;
+const ID_SEEK: u64 = 0x4DBB;
+const ID_SEEK_ID: u64 = 0x53AB;
+const ID_SEEK_POSITION: u64 = 0x53AC;
+const ID_VOID: u64 = 0xEC;
+const ID_CUES: u64 = 0x1C53_BB6B;
+const ID_CUE_POINT: u64 = 0xBB;
+const ID_CUE_TIME: u64 = 0xB3;
+const ID_CUE_TRACK_POSITIONS: u64 = 0xB7;
+const ID_CUE_TRACK: u64 = 0xF7;
+const ID_CUE_CLUSTER_POSITION: u64 = 0xF1;
+const SEEK_HEAD_RESERVE_BYTES: usize = 96;
 
 const TRACK_TYPE_VIDEO: u64 = 1;
 const TRACK_TYPE_AUDIO: u64 = 2;
@@ -183,6 +196,18 @@ fn write_master<W: Write>(w: &mut W, id: u64, children: &[u8]) -> io::Result<()>
     write_element(w, id, children)
 }
 
+fn parse_float(bytes: &[u8]) -> Result<f64, MuxError> {
+    match bytes.len() {
+        4 => Ok(f64::from(f32::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ]))),
+        8 => Ok(f64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])),
+        _ => Err(MuxError::Malformed("invalid EBML float length".into())),
+    }
+}
+
 fn parse_uint(bytes: &[u8]) -> Result<u64, MuxError> {
     if bytes.len() > 8 {
         return Err(MuxError::Malformed(
@@ -269,6 +294,7 @@ struct WebmInput {
     reader: BufReader<File>,
     segment_remaining: Option<u64>,
     timecode_scale: u64,
+    source_duration_ms: Option<f64>,
     track_number: u64,
     track_entry: TrackEntry,
     queued_blocks: VecDeque<Block>,
@@ -324,6 +350,7 @@ impl WebmInput {
         };
 
         let mut timecode_scale = DEFAULT_TIMECODE_SCALE;
+        let mut source_duration_raw: Option<f64> = None;
         let mut track_entry: Option<TrackEntry> = None;
 
         // Parse header elements (Info/Tracks) until the first Cluster.
@@ -365,6 +392,12 @@ impl WebmInput {
                     for (child_id, child) in parse_children(&payload)? {
                         if child_id == ID_TIMECODE_SCALE {
                             timecode_scale = parse_uint(&child)?.max(1);
+                        } else if child_id == ID_DURATION {
+                            if let Ok(d) = parse_float(&child) {
+                                if d.is_finite() && d > 0.0 {
+                                    source_duration_raw = Some(d);
+                                }
+                            }
                         }
                     }
                 }
@@ -409,10 +442,13 @@ impl WebmInput {
                             "first Cluster appeared before Tracks".into(),
                         ));
                     };
+                    let source_duration_ms = source_duration_raw
+                        .map(|d| d * (timecode_scale as f64) / (NANOS_PER_MS as f64));
                     let mut input = Self {
                         reader,
                         segment_remaining,
                         timecode_scale,
+                        source_duration_ms,
                         track_number: entry.original_number,
                         track_entry: entry,
                         queued_blocks: VecDeque::new(),
@@ -732,13 +768,27 @@ pub fn merge_webm(
     // Segment with unknown size (valid WebM; avoids buffering the whole output).
     write_element_id(&mut out, ID_SEGMENT)?;
     out.write_all(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])?;
+    let segment_data_start = out.stream_position()?;
 
-    write_info(&mut out)?;
+    // Reserve fixed space for SeekHead (patched once Cues position is known).
+    let seek_head_file_offset = out.stream_position()?;
+    write_void_exact(&mut out, SEEK_HEAD_RESERVE_BYTES)?;
+
+    let info_rel_pos = out.stream_position()?.saturating_sub(segment_data_start);
+    let duration_value_offset = write_info_with_duration_slot(&mut out)?;
+
+    let tracks_rel_pos = out.stream_position()?.saturating_sub(segment_data_start);
     write_tracks(&mut out, &video.track_entry, &audio.track_entry)?;
 
-    let mut cluster = ClusterWriter::new();
+    let mut cluster = ClusterWriter::new(segment_data_start);
     let mut next_video = video.next_block()?;
     let mut next_audio = audio.next_block()?;
+    let mut max_time_ms: Option<i64> = None;
+    let mut last_video_ms: Option<i64> = None;
+    let mut last_video_delta: i64 = 0;
+    let mut last_audio_ms: Option<i64> = None;
+    let mut last_audio_delta: i64 = 0;
+
     loop {
         let (block, new_track) = match (&next_video, &next_audio) {
             (None, None) => break,
@@ -772,11 +822,116 @@ pub fn merge_webm(
                 }
             }
         };
+        if new_track == 1 {
+            if let Some(prev) = last_video_ms {
+                let d = block.time_ms.saturating_sub(prev);
+                if d > 0 {
+                    last_video_delta = d;
+                }
+            }
+            last_video_ms = Some(block.time_ms);
+        } else {
+            if let Some(prev) = last_audio_ms {
+                let d = block.time_ms.saturating_sub(prev);
+                if d > 0 {
+                    last_audio_delta = d;
+                }
+            }
+            last_audio_ms = Some(block.time_ms);
+        }
+        max_time_ms = Some(max_time_ms.map_or(block.time_ms, |m| m.max(block.time_ms)));
         cluster.push(&mut out, &block, new_track)?;
     }
     cluster.finish(&mut out)?;
+
+    let cues_rel_pos = if !cluster.cues.is_empty() {
+        let pos = out.stream_position()?.saturating_sub(segment_data_start);
+        write_cues(&mut out, &cluster.cues)?;
+        Some(pos)
+    } else {
+        None
+    };
+
+    // Compute final duration in ms (prefer max of source header durations and
+    // observed stream end + last frame duration).
+    let tail_delta = last_video_delta.max(last_audio_delta).clamp(1, 1_000);
+    let computed_ms = max_time_ms.map_or(0.0, |m| (m.max(0) + tail_delta) as f64);
+    let mut final_duration_ms = computed_ms;
+    for src_dur in [video.source_duration_ms, audio.source_duration_ms]
+        .into_iter()
+        .flatten()
+    {
+        if src_dur > final_duration_ms {
+            final_duration_ms = src_dur;
+        }
+    }
+
+    // Patch Duration inside Info in-place.
+    out.flush()?;
+    out.seek(SeekFrom::Start(duration_value_offset))?;
+    out.write_all(&final_duration_ms.to_be_bytes())?;
+
+    // Patch SeekHead at start of Segment pointing to Info, Tracks, and Cues.
+    let seek_head = build_seek_head(info_rel_pos, tracks_rel_pos, cues_rel_pos)?;
+    if seek_head.len() <= SEEK_HEAD_RESERVE_BYTES {
+        let pad = SEEK_HEAD_RESERVE_BYTES - seek_head.len();
+        if pad == 0 || pad >= 2 {
+            out.seek(SeekFrom::Start(seek_head_file_offset))?;
+            out.write_all(&seek_head)?;
+            if pad >= 2 {
+                write_void_exact(&mut out, pad)?;
+            }
+        }
+    }
+
     out.flush()?;
     Ok(())
+}
+
+fn write_void_exact<W: Write>(w: &mut W, total_bytes: usize) -> io::Result<()> {
+    if total_bytes < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "EBML Void requires at least 2 bytes",
+        ));
+    }
+    // ID_VOID is 1 byte (0xEC). For payload <= 126 bytes, size VINT is 1 byte.
+    let payload_len = total_bytes - 2;
+    if payload_len <= 126 {
+        write_element_id(w, ID_VOID)?;
+        write_size(w, payload_len as u64)?;
+        w.write_all(&vec![0u8; payload_len])
+    } else {
+        let payload_len = total_bytes - 3;
+        write_element_id(w, ID_VOID)?;
+        let encoded = 0x4000u16 | (payload_len as u16);
+        w.write_all(&encoded.to_be_bytes())?;
+        w.write_all(&vec![0u8; payload_len])
+    }
+}
+
+fn build_seek_head(
+    info_rel_pos: u64,
+    tracks_rel_pos: u64,
+    cues_rel_pos: Option<u64>,
+) -> io::Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    let mut push_seek = |id: u64, pos: u64| -> io::Result<()> {
+        let mut seek_payload = Vec::new();
+        let mut id_bytes = Vec::new();
+        write_element_id(&mut id_bytes, id)?;
+        write_element(&mut seek_payload, ID_SEEK_ID, &id_bytes)?;
+        write_uint_element(&mut seek_payload, ID_SEEK_POSITION, pos)?;
+        write_master(&mut payload, ID_SEEK, &seek_payload)
+    };
+    push_seek(ID_INFO, info_rel_pos)?;
+    push_seek(ID_TRACKS, tracks_rel_pos)?;
+    if let Some(cues_pos) = cues_rel_pos {
+        push_seek(ID_CUES, cues_pos)?;
+    }
+    let mut elem = Vec::new();
+    write_master(&mut elem, ID_SEEK_HEAD, &payload)?;
+    Ok(elem)
 }
 
 fn write_ebml_header<W: Write>(w: &mut W) -> io::Result<()> {
@@ -791,6 +946,27 @@ fn write_ebml_header<W: Write>(w: &mut W) -> io::Result<()> {
     write_master(w, ID_EBML, &payload)
 }
 
+/// Writes `Info` including an 8-byte `Duration` (`0x4489`) float slot and
+/// returns the absolute file offset of the 8-byte IEEE-754 value for in-place
+/// patching once all clusters are written.
+fn write_info_with_duration_slot<W: Write + Seek>(w: &mut W) -> io::Result<u64> {
+    let mut payload = Vec::new();
+    write_uint_element(&mut payload, ID_TIMECODE_SCALE, DEFAULT_TIMECODE_SCALE)?;
+    write_element_id(&mut payload, ID_DURATION)?;
+    write_size(&mut payload, 8)?;
+    let duration_in_payload = payload.len();
+    payload.extend_from_slice(&0.0f64.to_be_bytes());
+    write_string_element(&mut payload, 0x4D80, "mediahub-rs")?; // MuxingApp
+    write_string_element(&mut payload, 0x5741, "mediahub-rs")?; // WritingApp
+
+    write_element_id(w, ID_INFO)?;
+    write_size(w, payload.len() as u64)?;
+    let payload_file_start = w.stream_position()?;
+    w.write_all(&payload)?;
+    Ok(payload_file_start + duration_in_payload as u64)
+}
+
+#[cfg(test)]
 fn write_info<W: Write>(w: &mut W) -> io::Result<()> {
     let mut payload = Vec::new();
     write_uint_element(&mut payload, ID_TIMECODE_SCALE, DEFAULT_TIMECODE_SCALE)?;
@@ -808,26 +984,67 @@ fn write_tracks<W: Write>(w: &mut W, video: &TrackEntry, audio: &TrackEntry) -> 
     write_master(w, ID_TRACKS, &payload)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CueEntry {
+    time_ms: u64,
+    track: u64,
+    cluster_rel_pos: u64,
+}
+
+fn write_cues<W: Write>(w: &mut W, cues: &[CueEntry]) -> io::Result<()> {
+    let mut payload = Vec::new();
+    for cue in cues {
+        let mut pos_payload = Vec::new();
+        write_uint_element(&mut pos_payload, ID_CUE_TRACK, cue.track)?;
+        write_uint_element(
+            &mut pos_payload,
+            ID_CUE_CLUSTER_POSITION,
+            cue.cluster_rel_pos,
+        )?;
+
+        let mut point_payload = Vec::new();
+        write_uint_element(&mut point_payload, ID_CUE_TIME, cue.time_ms)?;
+        write_master(&mut point_payload, ID_CUE_TRACK_POSITIONS, &pos_payload)?;
+        write_master(&mut payload, ID_CUE_POINT, &point_payload)?;
+    }
+    write_master(w, ID_CUES, &payload)
+}
+
 struct ClusterWriter {
+    segment_data_start: u64,
     payload: Vec<u8>,
     start_ms: Option<i64>,
+    first_video_keyframe_ms: Option<i64>,
+    cues: Vec<CueEntry>,
 }
 
 impl ClusterWriter {
-    fn new() -> Self {
+    fn new(segment_data_start: u64) -> Self {
         Self {
+            segment_data_start,
             payload: Vec::new(),
             start_ms: None,
+            first_video_keyframe_ms: None,
+            cues: Vec::new(),
         }
     }
 
-    fn push<W: Write>(&mut self, out: &mut W, block: &Block, new_track: u64) -> io::Result<()> {
+    fn push<W: Write + Seek>(
+        &mut self,
+        out: &mut W,
+        block: &Block,
+        new_track: u64,
+    ) -> io::Result<()> {
+        let is_video_keyframe = new_track == 1 && (block.flags & 0x80) != 0;
         let needs_new = match self.start_ms {
             None => true,
             Some(start) => {
                 block.time_ms - start > MAX_CLUSTER_SPAN_MS
                     || self.payload.len() > MAX_CLUSTER_BYTES
                     || block.time_ms < start
+                    || (is_video_keyframe
+                        && self.first_video_keyframe_ms.is_some()
+                        && (block.time_ms - start >= 1_000 || self.payload.len() > 64 * 1024))
             }
         };
         if needs_new {
@@ -836,6 +1053,9 @@ impl ClusterWriter {
             let mut ts_payload = Vec::new();
             write_uint_payload(&mut ts_payload, block.time_ms.max(0) as u64)?;
             write_element(&mut self.payload, ID_TIMECODE, &ts_payload)?;
+        }
+        if is_video_keyframe && self.first_video_keyframe_ms.is_none() {
+            self.first_video_keyframe_ms = Some(block.time_ms);
         }
         let start = self.start_ms.unwrap_or(block.time_ms);
         let rel = (block.time_ms - start).clamp(0, i64::from(i16::MAX)) as i16;
@@ -859,12 +1079,31 @@ impl ClusterWriter {
         Ok(())
     }
 
-    fn finish<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        if self.start_ms.is_some() && !self.payload.is_empty() {
-            write_master(out, ID_CLUSTER, &self.payload)?;
+    fn finish<W: Write + Seek>(&mut self, out: &mut W) -> io::Result<()> {
+        if let Some(start) = self.start_ms {
+            if !self.payload.is_empty() {
+                let cluster_rel_pos = out
+                    .stream_position()?
+                    .saturating_sub(self.segment_data_start);
+                if let Some(kf_ms) = self.first_video_keyframe_ms {
+                    self.cues.push(CueEntry {
+                        time_ms: kf_ms.max(0) as u64,
+                        track: 1,
+                        cluster_rel_pos,
+                    });
+                } else if self.cues.is_empty() {
+                    self.cues.push(CueEntry {
+                        time_ms: start.max(0) as u64,
+                        track: 1,
+                        cluster_rel_pos,
+                    });
+                }
+                write_master(out, ID_CLUSTER, &self.payload)?;
+            }
         }
         self.payload.clear();
         self.start_ms = None;
+        self.first_video_keyframe_ms = None;
         Ok(())
     }
 }
@@ -1032,6 +1271,123 @@ mod tests {
         let (decoded, unknown) = read_element_size(&mut io::Cursor::new(&buf)).unwrap();
         assert_eq!(decoded, 127);
         assert!(!unknown);
+    }
+
+    #[test]
+    fn merges_real_ffmpeg_webm_with_duration_cues_and_seek(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ffmpeg_ok = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let ffprobe_ok = std::process::Command::new("ffprobe")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ffmpeg_ok || !ffprobe_ok {
+            return Ok(());
+        }
+        let video = temp_path("real-v");
+        let audio = temp_path("real-a");
+        let out = temp_path("real-out");
+        let run = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .status()?;
+            if !status.success() {
+                return Err(format!("ffmpeg failed: {args:?}").into());
+            }
+            Ok(())
+        };
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=2",
+            "-c:v",
+            "libvpx",
+            "-g",
+            "10",
+            video.to_str().unwrap(),
+        ])?;
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "64k",
+            audio.to_str().unwrap(),
+        ])?;
+
+        merge_webm(&video, &audio, &out)?;
+
+        // Verify Cues element (0x1C53BB6B) and Duration element (0x4489) exist in output.
+        let bytes = std::fs::read(&out)?;
+        assert!(
+            bytes.windows(4).any(|w| w == [0x1C, 0x53, 0xBB, 0x6B]),
+            "merged WebM missing Cues element"
+        );
+        assert!(
+            bytes.windows(2).any(|w| w == [0x44, 0x89]),
+            "merged WebM missing Duration element"
+        );
+
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type,codec_name",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&out)
+            .output()?;
+        assert!(
+            probe.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        let dur_line = stdout
+            .lines()
+            .find(|l| l.starts_with("duration="))
+            .unwrap_or("");
+        let dur: f64 = dur_line
+            .trim_start_matches("duration=")
+            .parse()
+            .unwrap_or(0.0);
+        assert!(
+            (1.5..=2.5).contains(&dur),
+            "expected ~2.0s WebM duration, got {dur} ({stdout})"
+        );
+
+        // Seek to 1.0s and decode cleanly with ffmpeg.
+        let decode = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", "1.0", "-i"])
+            .arg(&out)
+            .args(["-f", "null", "-"])
+            .output()?;
+        assert!(
+            decode.status.success(),
+            "ffmpeg WebM seek/decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+
+        let _ = std::fs::remove_file(&video);
+        let _ = std::fs::remove_file(&audio);
+        let _ = std::fs::remove_file(&out);
+        Ok(())
     }
 
     #[test]
