@@ -718,6 +718,219 @@ async fn resolve_po_tokens_requests_player_and_gvs_contexts() {
     );
 }
 
+struct RecordingPoTokenProvider {
+    refreshes: std::sync::atomic::AtomicUsize,
+}
+
+impl RecordingPoTokenProvider {
+    fn new() -> Self {
+        Self {
+            refreshes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PoTokenProvider for RecordingPoTokenProvider {
+    async fn get_po_token(
+        &self,
+        _video_id: &str,
+        _visitor_data: Option<&str>,
+        _host: &dyn HostServices,
+    ) -> Option<String> {
+        None
+    }
+
+    async fn get_po_token_for(
+        &self,
+        context: PoTokenContext,
+        _video_id: &str,
+        _visitor_data: Option<&str>,
+        _host: &dyn HostServices,
+    ) -> Option<String> {
+        Some(match context {
+            PoTokenContext::Player => "player_tok_v1".to_string(),
+            PoTokenContext::Gvs => "gvs_tok_v1".to_string(),
+        })
+    }
+
+    async fn refresh_po_token_for(
+        &self,
+        context: PoTokenContext,
+        _video_id: &str,
+        visitor_data: Option<&str>,
+        _host: &dyn HostServices,
+    ) -> Option<String> {
+        self.refreshes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(visitor_data, Some("fresh_visitor_2"));
+        Some(match context {
+            PoTokenContext::Player => "player_tok_v2".to_string(),
+            PoTokenContext::Gvs => "gvs_tok_v2".to_string(),
+        })
+    }
+}
+
+struct ExtractionTestHost {
+    player_bodies: tokio::sync::Mutex<Vec<String>>,
+    player_calls: std::sync::atomic::AtomicUsize,
+    fail_all_with_pot: bool,
+}
+
+#[async_trait::async_trait]
+impl HostServices for ExtractionTestHost {
+    async fn http(&self, req: HttpRequest) -> PluginResult<mh_types::HttpResponse> {
+        if req.url.contains("/visitor_id") {
+            return Ok(mh_types::HttpResponse {
+                status: 200,
+                headers: std::collections::BTreeMap::new(),
+                multi_headers: std::collections::BTreeMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "responseContext": { "visitorData": "fresh_visitor_2" }
+                }))
+                .map_err(|err| PluginError::Parse {
+                    context: "visitor_id".to_string(),
+                    message: err.to_string(),
+                })?,
+                final_url: req.url,
+            });
+        }
+        if req.url.contains("/next") {
+            return Ok(mh_types::HttpResponse {
+                status: 200,
+                headers: std::collections::BTreeMap::new(),
+                multi_headers: std::collections::BTreeMap::new(),
+                body: b"{}".to_vec(),
+                final_url: req.url,
+            });
+        }
+        if let Some(body) = req.body.as_deref() {
+            self.player_bodies
+                .lock()
+                .await
+                .push(String::from_utf8_lossy(body).into_owned());
+        }
+        let call = self
+            .player_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let payload = if call == 0 || self.fail_all_with_pot {
+            json!({
+                "playabilityStatus": {
+                    "status": "LOGIN_REQUIRED",
+                    "reason": "Sign in to confirm you're not a bot"
+                }
+            })
+        } else {
+            json!({
+                "playabilityStatus": { "status": "OK" },
+                "videoDetails": {
+                    "videoId": "dQw4w9WgXcQ",
+                    "title": "Test Video",
+                    "lengthSeconds": "10"
+                },
+                "streamingData": {
+                    "formats": [{
+                        "itag": 18,
+                        "url": "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18&expire=999",
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "width": 640,
+                        "height": 360
+                    }]
+                }
+            })
+        };
+        Ok(mh_types::HttpResponse {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            multi_headers: std::collections::BTreeMap::new(),
+            body: serde_json::to_vec(&payload).map_err(|err| PluginError::Parse {
+                context: "player".to_string(),
+                message: err.to_string(),
+            })?,
+            final_url: req.url,
+        })
+    }
+
+    async fn cache_get(&self, _key: &str) -> PluginResult<Option<Vec<u8>>> {
+        Ok(Some(b"initial_visitor_1".to_vec()))
+    }
+
+    async fn cache_set(&self, _key: &str, _value: &[u8], _ttl_secs: u64) -> PluginResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn extract_video_with_clients_splits_tokens_and_refreshes_on_po_token_required() {
+    let host = ExtractionTestHost {
+        player_bodies: tokio::sync::Mutex::new(Vec::new()),
+        player_calls: std::sync::atomic::AtomicUsize::new(0),
+        fail_all_with_pot: false,
+    };
+    let provider = RecordingPoTokenProvider::new();
+    let clients = [crate::clients::VISIONOS, crate::clients::IOS_PRODUCER];
+    let result = extract_video_with_clients(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        &host,
+        Some(&provider),
+        &LocaleConfig::default(),
+        &clients,
+    )
+    .await;
+    assert!(result.is_ok(), "unexpected error: {result:?}");
+    let extracted = match result {
+        Ok(val) => val,
+        Err(_) => return,
+    };
+    assert_eq!(
+        provider
+            .refreshes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "must refresh both Player and Gvs tokens after PoTokenRequired"
+    );
+    let bodies = host.player_bodies.lock().await.clone();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains("\"poToken\":\"player_tok_v1\""));
+    assert!(bodies[1].contains("\"poToken\":\"player_tok_v2\""));
+    let url = &extracted.item.formats[0].url;
+    assert!(
+        url.contains("pot=gvs_tok_v2"),
+        "expected gvs token in {url}"
+    );
+    assert!(
+        !url.contains("player_tok"),
+        "player token leaked into GVS URL"
+    );
+}
+
+#[tokio::test]
+async fn extract_video_with_clients_skips_refresh_on_last_client() {
+    let host = ExtractionTestHost {
+        player_bodies: tokio::sync::Mutex::new(Vec::new()),
+        player_calls: std::sync::atomic::AtomicUsize::new(0),
+        fail_all_with_pot: true,
+    };
+    let provider = RecordingPoTokenProvider::new();
+    let clients = [crate::clients::VISIONOS];
+    let result = extract_video_with_clients(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        &host,
+        Some(&provider),
+        &LocaleConfig::default(),
+        &clients,
+    )
+    .await;
+    assert!(matches!(result, Err(PluginError::PoTokenRequired { .. })));
+    assert_eq!(
+        provider
+            .refreshes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "must not waste refresh calls when no next client remains"
+    );
+}
+
 #[test]
 fn resolves_player_js_url_from_assets() {
     let root = json!({

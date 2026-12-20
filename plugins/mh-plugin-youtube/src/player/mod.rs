@@ -167,30 +167,20 @@ async fn extract_video_with_clients(
                 return Ok(ExtractResult { item, warnings });
             }
             Err(err) => {
-                if matches!(err, PluginError::PoTokenRequired { .. }) && !rebootstrapped {
+                if matches!(err, PluginError::PoTokenRequired { .. })
+                    && !rebootstrapped
+                    && idx + 1 < clients.len()
+                {
                     let _ = host.cache_set(VISITOR_DATA_CACHE_KEY, b"", 0).await;
                     visitor_data = bootstrap_visitor_data(host).await;
                     rebootstrapped = true;
-                    if let Some(provider) = po_provider {
-                        // Tokens are bound to visitorData / session state, so refresh both
-                        // after re-bootstrapping before trying the next client.
-                        player_po_token = provider
-                            .get_po_token_for(
-                                PoTokenContext::Player,
-                                &video_id,
-                                visitor_data.as_deref(),
-                                host,
-                            )
+                    // Tokens are bound to visitorData / session state, so refresh both
+                    // (bypassing cache) before trying the next client.
+                    let (new_player, new_gvs) =
+                        refresh_po_tokens(po_provider, &video_id, visitor_data.as_deref(), host)
                             .await;
-                        gvs_po_token = provider
-                            .get_po_token_for(
-                                PoTokenContext::Gvs,
-                                &video_id,
-                                visitor_data.as_deref(),
-                                host,
-                            )
-                            .await;
-                    }
+                    player_po_token = new_player;
+                    gvs_po_token = new_gvs;
                 }
                 let msg = format!("{}: {err}", client.name);
                 warn!(
@@ -390,13 +380,25 @@ async fn resolve_po_tokens(
     let Some(provider) = provider else {
         return (None, None);
     };
-    let player = provider
-        .get_po_token_for(PoTokenContext::Player, video_id, visitor_data, host)
-        .await;
-    let gvs = provider
-        .get_po_token_for(PoTokenContext::Gvs, video_id, visitor_data, host)
-        .await;
-    (player, gvs)
+    tokio::join!(
+        provider.get_po_token_for(PoTokenContext::Player, video_id, visitor_data, host),
+        provider.get_po_token_for(PoTokenContext::Gvs, video_id, visitor_data, host),
+    )
+}
+
+async fn refresh_po_tokens(
+    provider: Option<&dyn PoTokenProvider>,
+    video_id: &str,
+    visitor_data: Option<&str>,
+    host: &dyn HostServices,
+) -> (Option<String>, Option<String>) {
+    let Some(provider) = provider else {
+        return (None, None);
+    };
+    tokio::join!(
+        provider.refresh_po_token_for(PoTokenContext::Player, video_id, visitor_data, host),
+        provider.refresh_po_token_for(PoTokenContext::Gvs, video_id, visitor_data, host),
+    )
 }
 
 async fn load_or_bootstrap_visitor_data(host: &dyn HostServices) -> Option<String> {

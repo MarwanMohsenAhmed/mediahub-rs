@@ -15,6 +15,9 @@ use url::Url;
 /// Default TTL for cached PO tokens fetched from an external provider (6 hours).
 const PO_TOKEN_CACHE_TTL_SECS: u64 = 6 * 60 * 60;
 
+/// Per-request timeout for external `bgutil`-compatible PO-token providers.
+const BGUTIL_TIMEOUT_SECS: u64 = 5;
+
 /// The two PO-token bindings YouTube expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PoTokenContext {
@@ -47,6 +50,18 @@ pub trait PoTokenProvider: Send + Sync {
     ) -> Option<String> {
         let _ = context;
         self.get_po_token(video_id, visitor_data, host).await
+    }
+
+    /// Fetches a fresh PO token, bypassing any local/provider cache when supported.
+    async fn refresh_po_token_for(
+        &self,
+        context: PoTokenContext,
+        video_id: &str,
+        visitor_data: Option<&str>,
+        host: &dyn HostServices,
+    ) -> Option<String> {
+        self.get_po_token_for(context, video_id, visitor_data, host)
+            .await
     }
 }
 
@@ -97,11 +112,136 @@ impl BgutilHttpProvider {
     }
 
     fn endpoint_url(&self) -> String {
+        if let Ok(mut parsed) = Url::parse(&self.base_url) {
+            let trimmed_path = parsed.path().trim_end_matches('/');
+            if !trimmed_path.ends_with("/get_pot") {
+                let new_path = if trimmed_path.is_empty() {
+                    "/get_pot".to_string()
+                } else {
+                    format!("{trimmed_path}/get_pot")
+                };
+                parsed.set_path(&new_path);
+            }
+            return parsed.to_string();
+        }
         if self.base_url.ends_with("/get_pot") {
             self.base_url.clone()
         } else {
             format!("{}/get_pot", self.base_url)
         }
+    }
+
+    async fn fetch_token(
+        &self,
+        context: PoTokenContext,
+        video_id: &str,
+        visitor_data: Option<&str>,
+        host: &dyn HostServices,
+        bypass_cache: bool,
+    ) -> Option<String> {
+        if self.base_url.is_empty() {
+            return None;
+        }
+        let endpoint = self.endpoint_url();
+        if let Err(reason) = validate_po_token_url(&endpoint) {
+            warn!(
+                endpoint = %redact_endpoint_url(&endpoint),
+                reason = %reason,
+                "rejecting insecure or invalid bgutil PO token provider URL"
+            );
+            return None;
+        }
+        let binding = content_binding(context, video_id, visitor_data);
+        let context_tag = match context {
+            PoTokenContext::Player => "player",
+            PoTokenContext::Gvs => "gvs",
+        };
+        let has_visitor = visitor_data.map(str::trim).is_some_and(|s| !s.is_empty());
+        // Avoid caching Player tokens under a video ID fallback when visitorData failed to load.
+        let should_cache = !(context == PoTokenContext::Player && !has_visitor);
+        let cache_key = format!("yt:pot:v2:{context_tag}:{}:{binding}", self.base_url);
+        if !bypass_cache && should_cache {
+            if let Ok(Some(bytes)) = host.cache_get(&cache_key).await {
+                if let Ok(cached) = String::from_utf8(bytes) {
+                    let trimmed = cached.trim();
+                    if !trimmed.is_empty() {
+                        debug!(
+                            context = context_tag,
+                            "using cached PO token from bgutil provider"
+                        );
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
+        let payload = json!({
+            "content_binding": binding,
+            "bypass_cache": bypass_cache,
+        });
+        let req = match HttpRequest::post_json(&endpoint, &payload) {
+            Ok(req) => req
+                .with_cookies(false)
+                .with_timeout_secs(BGUTIL_TIMEOUT_SECS),
+            Err(err) => {
+                warn!(
+                    endpoint = %redact_endpoint_url(&endpoint),
+                    error = %err,
+                    "failed to build bgutil PO token request; continuing without PO token"
+                );
+                return None;
+            }
+        };
+
+        let resp = match host.http(req).await {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(
+                    endpoint = %redact_endpoint_url(&endpoint),
+                    error = %err,
+                    "bgutil PO token provider request failed; continuing without PO token"
+                );
+                return None;
+            }
+        };
+        if !(200..300).contains(&resp.status) {
+            warn!(
+                endpoint = %redact_endpoint_url(&endpoint),
+                status = resp.status,
+                "bgutil PO token provider returned non-2xx; continuing without PO token"
+            );
+            return None;
+        }
+        let root: Value = match resp.json() {
+            Ok(val) => val,
+            Err(err) => {
+                warn!(
+                    endpoint = %redact_endpoint_url(&endpoint),
+                    error = %err,
+                    "bgutil PO token provider returned invalid JSON; continuing without PO token"
+                );
+                return None;
+            }
+        };
+        let token = root
+            .get("poToken")
+            .or_else(|| root.get("po_token"))
+            .or_else(|| root.get("token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+
+        if should_cache {
+            let _ = host
+                .cache_set(&cache_key, token.as_bytes(), self.ttl_secs)
+                .await;
+        }
+        debug!(
+            context = context_tag,
+            bypass_cache, "fetched PO token from bgutil provider"
+        );
+        Some(token)
     }
 }
 
@@ -124,76 +264,57 @@ impl PoTokenProvider for BgutilHttpProvider {
         visitor_data: Option<&str>,
         host: &dyn HostServices,
     ) -> Option<String> {
-        if self.base_url.is_empty() {
-            return None;
-        }
-        let binding = content_binding(context, video_id, visitor_data);
-        let context_tag = match context {
-            PoTokenContext::Player => "player",
-            PoTokenContext::Gvs => "gvs",
-        };
-        let cache_key = format!("yt:pot:v2:{context_tag}:{}:{binding}", self.base_url);
-        if let Ok(Some(bytes)) = host.cache_get(&cache_key).await {
-            if let Ok(cached) = String::from_utf8(bytes) {
-                let trimmed = cached.trim();
-                if !trimmed.is_empty() {
-                    debug!(
-                        binding,
-                        context = context_tag,
-                        "using cached PO token from bgutil provider"
-                    );
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-
-        let payload = json!({
-            "content_binding": binding,
-            "bypass_cache": false,
-        });
-        let req = HttpRequest::post_json(self.endpoint_url(), &payload)
-            .ok()?
-            .with_cookies(false);
-
-        let resp = match host.http(req).await {
-            Ok(r) => r,
-            Err(err) => {
-                warn!(
-                    endpoint = %self.endpoint_url(),
-                    error = %err,
-                    "bgutil PO token provider request failed; continuing without PO token"
-                );
-                return None;
-            }
-        };
-        if !(200..300).contains(&resp.status) {
-            warn!(
-                endpoint = %self.endpoint_url(),
-                status = resp.status,
-                "bgutil PO token provider returned non-2xx; continuing without PO token"
-            );
-            return None;
-        }
-        let root: Value = resp.json().ok()?;
-        let token = root
-            .get("poToken")
-            .or_else(|| root.get("po_token"))
-            .or_else(|| root.get("token"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string();
-
-        let _ = host
-            .cache_set(&cache_key, token.as_bytes(), self.ttl_secs)
-            .await;
-        debug!(
-            binding,
-            context = context_tag,
-            "fetched and cached PO token from bgutil provider"
-        );
-        Some(token)
+        self.fetch_token(context, video_id, visitor_data, host, false)
+            .await
     }
+
+    async fn refresh_po_token_for(
+        &self,
+        context: PoTokenContext,
+        video_id: &str,
+        visitor_data: Option<&str>,
+        host: &dyn HostServices,
+    ) -> Option<String> {
+        self.fetch_token(context, video_id, visitor_data, host, true)
+            .await
+    }
+}
+
+/// Rejects non-HTTP(S) schemes and plaintext `http://` to non-loopback hosts.
+fn validate_po_token_url(raw: &str) -> Result<(), &'static str> {
+    let parsed = Url::parse(raw).map_err(|_| "malformed URL")?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let is_loopback = match parsed.host() {
+                Some(url::Host::Domain(domain)) => domain
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if is_loopback {
+                Ok(())
+            } else {
+                Err("plaintext HTTP is only permitted for loopback hosts")
+            }
+        }
+        _ => Err("unsupported URL scheme (expected https or loopback http)"),
+    }
+}
+
+/// Strips query, fragment, and userinfo before logging a provider endpoint URL.
+fn redact_endpoint_url(raw: &str) -> String {
+    Url::parse(raw)
+        .map(|mut parsed| {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            let _ = parsed.set_password(None);
+            let _ = parsed.set_username("");
+            parsed.to_string()
+        })
+        .unwrap_or_else(|_| "<invalid-url>".to_string())
 }
 
 /// Picks the `content_binding` bgutil-compatible providers expect: player tokens bind to
@@ -253,6 +374,30 @@ impl PoTokenProvider for EnvPoTokenProvider {
         }
         None
     }
+
+    async fn refresh_po_token_for(
+        &self,
+        context: PoTokenContext,
+        video_id: &str,
+        visitor_data: Option<&str>,
+        host: &dyn HostServices,
+    ) -> Option<String> {
+        if let Ok(tok) = std::env::var("MH_PO_TOKEN") {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Ok(url) = std::env::var("MH_PO_TOKEN_URL") {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                return BgutilHttpProvider::new(trimmed)
+                    .refresh_po_token_for(context, video_id, visitor_data, host)
+                    .await;
+            }
+        }
+        None
+    }
 }
 
 /// Builds a [`PoTokenProvider`] from explicit CLI options, falling back to environment variables.
@@ -270,20 +415,35 @@ pub fn build_po_token_provider(
 }
 
 /// Appends `&pot=<po_token>` to a GVS playback URL unless `pot` is already present.
+///
+/// Preserves the exact encoding of all existing query parameters so signed URLs remain valid.
 pub fn append_pot_param(raw_url: &str, po_token: &str) -> String {
     let tok = po_token.trim();
     if raw_url.is_empty() || tok.is_empty() {
         return raw_url.to_string();
     }
-    let Ok(mut parsed) = Url::parse(raw_url) else {
+    let Ok(parsed) = Url::parse(raw_url) else {
         return raw_url.to_string();
     };
     let already_has_pot = parsed.query_pairs().any(|(k, _)| k == "pot");
     if already_has_pot {
         return raw_url.to_string();
     }
-    parsed.query_pairs_mut().append_pair("pot", tok);
-    parsed.to_string()
+    let encoded_tok: String = url::form_urlencoded::byte_serialize(tok.as_bytes()).collect();
+    let (before_frag, frag_suffix) = match raw_url.split_once('#') {
+        Some((head, frag)) => (head, format!("#{frag}")),
+        None => (raw_url, String::new()),
+    };
+    let sep = if before_frag.contains('?') {
+        if before_frag.ends_with('?') || before_frag.ends_with('&') {
+            ""
+        } else {
+            "&"
+        }
+    } else {
+        "?"
+    };
+    format!("{before_frag}{sep}pot={encoded_tok}{frag_suffix}")
 }
 
 #[cfg(test)]
@@ -459,11 +619,86 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn bgutil_refresh_bypasses_cache_and_sets_flag() {
+        let host = MockHost::new(false);
+        let provider = BgutilHttpProvider::new("http://127.0.0.1:4416");
+        let first = provider
+            .get_po_token_for(PoTokenContext::Gvs, "dQw4w9WgXcQ", None, &host)
+            .await;
+        assert!(first.is_some());
+        let refreshed = provider
+            .refresh_po_token_for(PoTokenContext::Gvs, "dQw4w9WgXcQ", None, &host)
+            .await;
+        assert!(refreshed.is_some());
+        assert_eq!(host.http_calls.load(Ordering::Relaxed), 2);
+        let bodies = host.bodies.lock().await.clone();
+        assert!(
+            bodies[0].contains("\"bypass_cache\":false"),
+            "initial fetch: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[1].contains("\"bypass_cache\":true"),
+            "refresh fetch: {}",
+            bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn bgutil_player_does_not_cache_without_visitor_data() {
+        let host = MockHost::new(false);
+        let provider = BgutilHttpProvider::new("http://127.0.0.1:4416");
+        let first = provider
+            .get_po_token_for(PoTokenContext::Player, "dQw4w9WgXcQ", None, &host)
+            .await;
+        let second = provider
+            .get_po_token_for(PoTokenContext::Player, "dQw4w9WgXcQ", None, &host)
+            .await;
+        assert!(first.is_some());
+        assert!(second.is_some());
+        assert_eq!(
+            host.http_calls.load(Ordering::Relaxed),
+            2,
+            "missing visitorData must not poison Player cache under video_id"
+        );
+    }
+
+    #[test]
+    fn bgutil_validates_url_scheme_and_loopback_host() {
+        assert!(validate_po_token_url("http://127.0.0.1:4416/get_pot").is_ok());
+        assert!(validate_po_token_url("http://localhost:4416/get_pot").is_ok());
+        assert!(validate_po_token_url("http://[::1]:4416/get_pot").is_ok());
+        assert!(validate_po_token_url("https://pot.example.com/get_pot").is_ok());
+        assert!(validate_po_token_url("http://pot.example.com/get_pot").is_err());
+        assert!(validate_po_token_url("http://localhost.evil.com/get_pot").is_err());
+        assert!(validate_po_token_url("http://127.0.0.1@evil.com/get_pot").is_err());
+        assert!(validate_po_token_url("ftp://127.0.0.1/get_pot").is_err());
+    }
+
+    #[test]
+    fn endpoint_url_preserves_query_and_fragment() {
+        let provider = BgutilHttpProvider::new("http://127.0.0.1:4416?k=1#frag");
+        assert_eq!(
+            provider.endpoint_url(),
+            "http://127.0.0.1:4416/get_pot?k=1#frag"
+        );
+        let already = BgutilHttpProvider::new("https://pot.example.com/api/get_pot?k=1");
+        assert_eq!(
+            already.endpoint_url(),
+            "https://pot.example.com/api/get_pot?k=1"
+        );
+    }
+
     #[test]
     fn appends_pot_query_param_without_duplicating() {
-        let base = "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=137&expire=999";
+        let base =
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=137&sig=a%2Fb%3Dc+d#seg";
         let with_pot = append_pot_param(base, "abc+123/=");
-        assert!(with_pot.contains("pot=abc%2B123%2F%3D"), "got: {with_pot}");
+        assert_eq!(
+            with_pot,
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=137&sig=a%2Fb%3Dc+d&pot=abc%2B123%2F%3D#seg"
+        );
         // Second call must not duplicate `pot`.
         let second = append_pot_param(&with_pot, "other_token");
         assert_eq!(second, with_pot);
