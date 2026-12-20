@@ -49,8 +49,8 @@ impl fmt::Display for MuxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "I/O error: {err}"),
-            Self::Unsupported(msg) => write!(f, "unsupported WebM layout: {msg}"),
-            Self::Malformed(msg) => write!(f, "malformed WebM: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported container layout: {msg}"),
+            Self::Malformed(msg) => write!(f, "malformed container: {msg}"),
         }
     }
 }

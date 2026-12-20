@@ -294,24 +294,43 @@ pub fn choose_mux_extension_with_pref(
     }
 }
 
-fn can_native_webm_merge(
+#[derive(Debug, Clone, Copy)]
+enum NativeMuxKind {
+    Webm,
+    Mp4,
+}
+
+fn native_mux_kind(
     video_path: &Path,
     audio_path: &Path,
     output_path: &Path,
     extras: &MuxExtras,
-) -> bool {
+) -> Option<NativeMuxKind> {
     let ext = |p: &Path| {
         p.extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
     };
-    ext(output_path).as_deref() == Some("webm")
-        && ext(video_path).as_deref() == Some("webm")
-        && ext(audio_path).as_deref() == Some("webm")
-        && extras.chapters.is_empty()
-        && extras.subtitles.is_empty()
-        && extras.audio_codec == AudioCodecChoice::Copy
-        && extras.section.is_none()
+    if !extras.chapters.is_empty()
+        || !extras.subtitles.is_empty()
+        || extras.audio_codec != AudioCodecChoice::Copy
+        || extras.section.is_some()
+    {
+        return None;
+    }
+    let out = ext(output_path)?;
+    let video = ext(video_path)?;
+    let audio = ext(audio_path)?;
+    if out == "webm" && video == "webm" && audio == "webm" {
+        Some(NativeMuxKind::Webm)
+    } else if out == "mp4"
+        && (video == "mp4" || video == "m4v")
+        && (audio == "m4a" || audio == "mp4" || audio == "m4v")
+    {
+        Some(NativeMuxKind::Mp4)
+    } else {
+        None
+    }
 }
 
 /// Returns the target file extension for an audio-only download given `source_ext`
@@ -354,15 +373,18 @@ pub async fn mux_video_audio_with_extras(
     extras: &MuxExtras,
     duration_secs: Option<u64>,
 ) -> PluginResult<()> {
-    if can_native_webm_merge(video_path, audio_path, output_path, extras) {
+    if let Some(kind) = native_mux_kind(video_path, audio_path, output_path, extras) {
         let native_tmp = make_atomic_mux_tmp_path(output_path);
         let mut native_guard = TempFilesGuard::new(vec![native_tmp.clone()]);
         let video = video_path.to_path_buf();
         let audio = audio_path.to_path_buf();
         let tmp = native_tmp.clone();
-        let res = tokio::task::spawn_blocking(move || mh_mux::merge_webm(&video, &audio, &tmp))
-            .await
-            .map_err(|err| PluginError::Other(format!("native WebM mux task failed: {err}")))?;
+        let res = tokio::task::spawn_blocking(move || match kind {
+            NativeMuxKind::Webm => mh_mux::merge_webm(&video, &audio, &tmp),
+            NativeMuxKind::Mp4 => mh_mux::merge_mp4(&video, &audio, &tmp),
+        })
+        .await
+        .map_err(|err| PluginError::Other(format!("native mux task failed: {err}")))?;
         match res {
             Ok(()) => {
                 if let Err(err) = replace_file_atomic(&native_tmp, output_path).await {
@@ -379,7 +401,8 @@ pub async fn mux_video_audio_with_extras(
             Err(err) => {
                 warn!(
                     error = %err,
-                    "native WebM copy-merge unavailable for these inputs; falling back to ffmpeg"
+                    kind = ?kind,
+                    "native copy-merge unavailable for these inputs; falling back to ffmpeg"
                 );
             }
         }
@@ -1089,6 +1112,99 @@ mod tests {
         assert!(ss_pos < i_pos, "-ss must precede -i for fast input seeking");
         assert!(args.iter().any(|a| a == "libvpx-vp9"));
         assert!(args.iter().any(|a| a == "webvtt"));
+    }
+
+    #[tokio::test]
+    async fn native_mp4_copy_merge_runs_without_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+        let available = |bin: &str| {
+            std::process::Command::new(bin)
+                .arg("-version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        if !available("ffmpeg") || !available("ffprobe") {
+            return Ok(());
+        }
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(format!("mh-native-mp4-{unique}"));
+        std::fs::create_dir_all(&dir)?;
+        let video = dir.join("video.mp4");
+        let audio = dir.join("audio.m4a");
+        let out = dir.join("out.mp4");
+        let gen = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .status()?;
+            if !status.success() {
+                return Err(format!("ffmpeg failed: {args:?}").into());
+            }
+            Ok(())
+        };
+        gen(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            video.to_str().unwrap(),
+        ])?;
+        gen(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            audio.to_str().unwrap(),
+        ])?;
+
+        mux_video_audio_with_extras(
+            "mh-nonexistent-ffmpeg-binary",
+            &video,
+            &audio,
+            &out,
+            &MuxExtras::default(),
+            None,
+        )
+        .await?;
+
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&out)
+            .output()?;
+        assert!(
+            probe.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        assert!(stdout.contains("mpeg4,video"), "ffprobe: {stdout}");
+        assert!(stdout.contains("aac,audio"), "ffprobe: {stdout}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
