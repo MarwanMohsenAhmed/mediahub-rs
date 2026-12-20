@@ -8,9 +8,9 @@ description: Operate the MediaHub-RS (`mh`) CLI to inspect, search, browse, and 
 Use `mh` as a fast, zero-Python Rust CLI for YouTube metadata extraction, search, channel/playlist browsing, subtitle downloading, and resumable video/audio downloads.
 
 ## Core Rules
-- **Machine-readable output**: Always pass `--json` when parsing `info`, `formats`, `search`, `browse`, or `plugins list` programmatically. `stdout` emits pure JSON; all progress bars, warnings, and logs go strictly to `stderr`.
+- **Machine-readable output**: Always pass `--json` when parsing `info`, `formats`, `search`, `browse`, `download`, `update`, or `plugins list` programmatically. `stdout` emits pure JSON; all progress lines, warnings, and logs go strictly to `stderr`.
 - **Check installation first**: Run `mh --version` and `mh plugins list` before issuing network commands.
-- **No cookies by default**: Omit `--cookies` unless the user explicitly provides a Netscape `cookies.txt` for age-restricted or private content. `mh` automatically isolates cookies away from cookie-free native clients (`VISIONOS`, `IOS_PRODUCER`, `ANDROID_VR`).
+- **No cookies by default**: Omit `--cookies` / `--cookies-from-browser` unless the user explicitly asks for age-restricted or private content. `mh` automatically isolates cookies away from cookie-free native clients (`VISIONOS`, `IOS_PRODUCER`).
 - **Resume safety**: Never delete `.part` or `.part.meta` files manually on transient errors—re-running the same `mh download` command resumes automatically from completed 1 MiB chunks.
 
 ---
@@ -44,29 +44,41 @@ mh browse "<channel-or-playlist-url>" --limit 20 --json
 mh browse "<channel-or-playlist-url>" --continuation "<token>" --limit 20 --json
 ```
 `FeedPage` JSON contains `title`, `items[]` (`id`, `kind` = `video|channel|playlist|live`, `url`, `title`, `channel_name`, `duration_text`), and `continuation`.
-- When chaining `search` -> `info`/`download`, filter `items` to `kind == "video"` or `"live"` (do not pass `UC*` channel IDs to `mh info`).
+- When chaining `search` -> `info`/`download`, filter `items` to `kind == "video"` (or pass live single-video URLs directly to `mh download`; playlist/channel browse currently downloads `video` cards).
 
 ### 4. Download Media, HLS & Subtitles
 ```bash
 mh download "<url>" [preset] [options]
 ```
-**Presets**:
-- `best` *(default)* — highest resolution video + best audio (muxed via `ffmpeg -c copy`), or progressive if equal/better; falls back to expanded HLS if no direct stream exists.
+**Presets & Selectors**:
+- `best` *(default)* — highest resolution video + best audio (pure-Rust native copy-merge for WebM and non-fragmented MP4/M4A via `mh-mux`, otherwise `ffmpeg -c copy`), or progressive if equal/better; falls back to expanded HLS if no direct stream exists.
 - `1080p`, `720p`, `480p`, `360p` (any `<height>p` >= 144) — caps vertical resolution.
 - `progressive` — single muxed video+audio file (no `ffmpeg` needed).
 - `audio` — best audio-only stream (`opus` preferred over `m4a`).
+- `-f, --format <expr>` & `-S, --format-sort <spec>` — yt-dlp-style selector expressions (e.g. `bestvideo[height<=720]+bestaudio/best`, `137+140`).
 
 **Useful Options**:
-- `-o, --output <dir>` — output directory (default `.`)
-- `-j, --concurrency <N>` — concurrent 1 MiB byte-range / HLS fragment workers (default `4`)
+- `-o, --output <dir-or-template>` — output directory (default `.`) or template (`"%(title)s [%(id)s].%(ext)s"`)
+- `-j, --concurrency <N>` — concurrent byte-range / HLS fragment workers (default `4`)
+- `--merge-format <auto|mp4|mkv|webm>` — output container
+- `--audio-lang <code>` / `--audio-codec <copy|opus|aac|mp3|flac>` — audio selection/transcode
+- `--download-sections <*start-end>` — exact clip cut via `ffmpeg`
+- `--batch-file <path>` / `--playlist-items <spec>` / `--download-archive <path>` — batch & playlist controls
+- `--simulate` / `--skip-download` / `--print <template>` — inspect without downloading media
+- `--write-info-json` / `--write-thumbnail` / `--write-description` — metadata sidecars
+- `--weak-pc` — low-memory mode (reduced concurrency, avoids AV1)
+- `--live-duration <secs>` — stop continuous live HLS recording after N seconds
+- `--proxy <url>` / `--socket-timeout <secs>` / `--retries <n>` / `--limit-rate <rate>` / `--sleep-interval <secs>`
 - `--ffmpeg <path>` — custom `ffmpeg` binary path
 - `--no-resume` — discard existing `.part`/`.part.meta` and start fresh
 - `--write-subs` — download manual subtitle tracks
 - `--write-auto-subs` — download auto-generated (ASR) subtitle tracks
+- `--embed-subs` / `--embed-chapters` — embed subtitles/chapters via `ffmpeg`
 - `--sub-langs <list>` — comma-separated BCP-47 codes (e.g. `en,ar`) or `all` (default `en`)
-- `--sub-format <fmt>` — `vtt` *(default)* or `srt` (built-in WebVTT → SRT converter)
+- `--sub-format <fmt>` — `vtt` *(default)*, `srt` (built-in WebVTT → SRT converter), or `json3`
 - `--cookies <path>` — Netscape `cookies.txt` file
-- `--cache-dir <dir>` — custom disk cache directory (default `./.mediahub-cache`)
+- `--cookies-from-browser <browser[:profile]>` — import cookies from `chrome|edge|brave|firefox` (Chrome 80+ Windows `Local State` AES-256-GCM supported; `v20` App-Bound skipped with actionable error)
+- `--cache-dir <dir>` — custom disk cache directory (default: OS/Termux user cache dir)
 - `-v, --verbose` — debug logs on `stderr`
 
 **Examples**:
@@ -83,16 +95,17 @@ mh download "https://www.youtube.com/watch?v=dQw4w9WgXcQ" audio -o ./out
 
 ## Troubleshooting & Typed Errors
 
-`mh` exits `0` on success and `1` on failure with a typed `error: ...` line on `stderr`:
+`mh` exits `0` on success and `1..=6` on failure (`1` general, `2` invalid input, `3` network/rate-limit, `4` unavailable/auth/age/PO-token, `5` disk limit, `6` corrupt download) with a typed `error [CODE]: ...` line (and optional `hint:`) on `stderr` (or JSON error object in `--json` mode):
 
-| Error Prefix | Cause | Agent Action |
+| Error Prefix / Code | Cause | Agent Action |
 |---|---|---|
-| `invalid URL:` | Malformed URL or non-video ID (e.g. channel ID passed to `info`) | Fix URL or use `mh browse` for channels/playlists |
-| `unsupported domain:` | Site has no registered plugin | Check `mh plugins list`; Alpha supports YouTube only |
-| `age-restricted:` | Video requires age verification | Ask user for `--cookies cookies.txt`; do not retry anonymously |
-| `authentication required:` | Private or members-only video | Requires authorized `--cookies cookies.txt` |
-| `PO token required:` | Upstream bot/PO-token gate on current IP | Retry later or from non-flagged IP, or pass `--po-token` / `--po-token-url` (`bgutil`-compatible pluggable provider; live external provider still unverified) |
-| `decipher required:` / `SABR required:` | Stream requires JS decipher or SABR | Not yet supported in Alpha; report limitation clearly |
-| `network error (status None):` | Offline, DNS failure, or dead proxy (fast-fails in <1s) | Check connectivity/proxy settings |
-| `corrupt or incomplete download:` | 0-byte body, truncated stream, bad `Content-Range`, or invalid container magic bytes | Re-run `mh download` (`.part`/`.part.meta` preserved on transient chunk failure) |
-| `ffmpeg executable 'ffmpeg' not found` | Missing `ffmpeg` in `PATH` | Pass `--ffmpeg <path>`, install `ffmpeg`, or use `progressive`/`audio` preset |
+| `INVALID_URL` / `invalid URL:` | Malformed URL or non-video ID (e.g. channel ID passed to `info`) | Fix URL or use `mh browse` for channels/playlists |
+| `UNSUPPORTED_DOMAIN` | Site has no registered plugin | Check `mh plugins list`; currently YouTube only |
+| `AGE_RESTRICTED` | Video requires age verification | Ask user for `--cookies` or `--cookies-from-browser`; do not retry anonymously |
+| `AUTH_REQUIRED` | Private or members-only video | Requires authorized cookies |
+| `PO_TOKEN_REQUIRED` | Upstream bot/PO-token gate on current IP | Retry later or from non-flagged IP, or pass `--po-token` / `--po-token-url` (`bgutil`-compatible pluggable provider with context-aware `Player`/`Gvs` bindings) |
+| `DECIPHER_REQUIRED` / `SABR_REQUIRED` | Cipher solver failed or stream is SABR-only | Embedded QuickJS solver runs automatically for cipher-only formats; SABR-only streams remain unsupported |
+| `NETWORK_ERROR` | Offline, DNS failure, or dead proxy (fast-fails in <1s) | Check connectivity/proxy settings |
+| `CORRUPT_DOWNLOAD` | 0-byte body, truncated stream, bad `Content-Range`, or invalid container magic bytes | Re-run `mh download` (`.part`/`.part.meta` preserved on transient chunk failure) |
+| `DISK_LIMIT` | Disk full, quota exhausted, or file-size limit (`RLIMIT_FSIZE`) | Free space or pick a lower resolution |
+| `ffmpeg executable 'ffmpeg' not found` | Missing `ffmpeg` in `PATH` | Pass `--ffmpeg <path>`, install `ffmpeg`, or use progressive/audio/native WebM+MP4 copy-merge |

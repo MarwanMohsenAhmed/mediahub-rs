@@ -5,7 +5,7 @@
 
 <!-- Animated Typing Subtitle -->
 <a href="https://github.com/MarwanMohsenAhmed/mediahub-rs">
-  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&amp;weight=600&amp;size=19&amp;duration=2600&amp;pause=900&amp;color=0EA5E9&amp;center=true&amp;vCenter=true&amp;width=780&amp;lines=3.5ms+cold+start.+5.2+MiB+binary.+Zero+Python.;One+tiny+typed+core.+One+plugin+per+site.;Direct-URL+InnerTube+extraction+with+full+provenance.;Benchmarked+head-to-head+against+yt-dlp+%E2%80%94+wins+and+limits+public.;Built+for+weak+PCs+and+automation+first." alt="MediaHub-RS typing animation" />
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&amp;weight=600&amp;size=19&amp;duration=2600&amp;pause=900&amp;color=0EA5E9&amp;center=true&amp;vCenter=true&amp;width=780&amp;lines=3.5ms+cold+start.+10.24+MiB+Windows+binary.+Zero+Python.;One+tiny+typed+core.+One+plugin+per+site.;Direct-URL+InnerTube+extraction+with+full+provenance.;Benchmarked+head-to-head+against+yt-dlp+%E2%80%94+wins+and+limits+public.;Built+for+weak+PCs+and+automation+first." alt="MediaHub-RS typing animation" />
 </a>
 
 <br />
@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Release-v0.2.0--beta.2-f59e0b?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="v0.2.0-beta.2" />
   <img src="https://img.shields.io/badge/Beta%20Gauntlet-98%2F100%20zero%20hard%20fails-22c55e?style=for-the-badge&amp;logo=speedtest&amp;logoColor=white" alt="Beta Final Gauntlet Score" />
   <img src="https://img.shields.io/badge/Cold%20Start-3.5ms%20p50-22c55e?style=for-the-badge&amp;logo=lightning&amp;logoColor=white" alt="Cold Start 3.5ms p50" />
-  <img src="https://img.shields.io/badge/Binary-5.2%20MiB%20Single%20File-0ea5e9?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="5.2 MiB Binary" />
+  <img src="https://img.shields.io/badge/Binary-10.24%20MiB%20Win%20Single%20File-0ea5e9?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="10.24 MiB Windows Binary" />
 </p>
 
 <!-- Stack & Quality Badges -->
@@ -79,7 +79,7 @@ Cold start and info latency were measured on Linux x86_64. Release binary size (
     <td width="50%" valign="top">
       <h3>⚡ Native Rust CLI (<code>mh</code>)</h3>
       <ul>
-        <li><code>3.5 ms</code> p50 cold start (<code>2 ms</code> min) and a <code>5.19 MiB</code> single release binary (Linux x86_64).</li>
+        <li><code>3.5 ms</code> p50 cold start (<code>2 ms</code> min, Linux x86_64) and a single release binary (<code>10.24 MiB</code> Windows x86_64 w/ bundled SQLite + QuickJS; <code>5.19 MiB</code> prior Alpha Linux x86_64).</li>
         <li>Zero Python runtime and zero OpenSSL dependency (<code>rustls</code>, with <code>SSL_CERT_FILE</code> support).</li>
         <li>Clean <code>--json</code> output on <code>stdout</code> for <code>info</code>, <code>formats</code>, <code>search</code>, <code>browse</code>, and <code>download</code> with all logs and progress routed strictly to <code>stderr</code>.</li>
         <li>Accepts full URLs, schemeless URLs (<code>youtube.com/watch?v=...</code>), and bare 11-character YouTube video IDs—including IDs that start with a dash.</li>
@@ -358,7 +358,7 @@ Alpha.2 improved this rubric to **89** and Alpha.3 scored **88** (search overlap
     <td width="50%" valign="top">
       <h4>✅ Verified Highlights (Alpha.1–Alpha.3)</h4>
       <ul>
-        <li><strong>Speed &amp; footprint:</strong> Cold start <strong><code>3.5 ms</code> p50</strong> (<code>2 ms</code> min) vs <code>954 ms</code>; info latency <strong><code>1.58 s</code> p50</strong> (alpha) / <strong><code>1.83 s</code> p50</strong> (old protocol) vs <code>yt-dlp</code> <code>4.86 s</code>; offline fast-fail <strong><code>0.21 s</code></strong>; release binary <strong><code>5.19 MiB</code></strong> (Linux x86_64; see platform note above).</li>
+        <li><strong>Speed &amp; footprint:</strong> Cold start <strong><code>3.5 ms</code> p50</strong> (<code>2 ms</code> min) vs <code>954 ms</code>; info latency <strong><code>1.58 s</code> p50</strong> (alpha) / <strong><code>1.83 s</code> p50</strong> (old protocol) vs <code>yt-dlp</code> <code>4.86 s</code>; offline fast-fail <strong><code>0.21 s</code></strong>; prior Alpha release binary <strong><code>5.19 MiB</code></strong> (Linux x86_64; current Windows x86_64 build is <code>10.24 MiB</code>).</li>
         <li><strong>Downloads:</strong> 360p + subtitles valid <code>11.8 MB</code> MKV + <code>en.vtt</code>; byte-gated resume kill → exact <code>84,319,649 B</code> valid 1080p (<code>h264+opus</code>).</li>
       </ul>
     </td>
