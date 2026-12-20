@@ -654,6 +654,70 @@ var P = {
     Ok(())
 }
 
+struct TokenTestHost;
+
+#[async_trait::async_trait]
+impl HostServices for TokenTestHost {
+    async fn http(&self, _req: HttpRequest) -> PluginResult<mh_types::HttpResponse> {
+        Err(PluginError::Unavailable {
+            reason: "unused in test".to_string(),
+        })
+    }
+
+    async fn cache_get(&self, _key: &str) -> PluginResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    async fn cache_set(&self, _key: &str, _value: &[u8], _ttl_secs: u64) -> PluginResult<()> {
+        Ok(())
+    }
+}
+
+struct ContextTokenProvider;
+
+#[async_trait::async_trait]
+impl PoTokenProvider for ContextTokenProvider {
+    async fn get_po_token(
+        &self,
+        _video_id: &str,
+        _visitor_data: Option<&str>,
+        _host: &dyn HostServices,
+    ) -> Option<String> {
+        Some("legacy_token".to_string())
+    }
+
+    async fn get_po_token_for(
+        &self,
+        context: PoTokenContext,
+        _video_id: &str,
+        _visitor_data: Option<&str>,
+        _host: &dyn HostServices,
+    ) -> Option<String> {
+        Some(match context {
+            PoTokenContext::Player => "player_service_token".to_string(),
+            PoTokenContext::Gvs => "gvs_url_token".to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn resolve_po_tokens_requests_player_and_gvs_contexts() {
+    let host = TokenTestHost;
+    let (player, gvs) = resolve_po_tokens(
+        Some(&ContextTokenProvider),
+        "dQw4w9WgXcQ",
+        Some("visitor_1"),
+        &host,
+    )
+    .await;
+    assert_eq!(player.as_deref(), Some("player_service_token"));
+    assert_eq!(gvs.as_deref(), Some("gvs_url_token"));
+    assert_eq!(
+        resolve_po_tokens(None, "dQw4w9WgXcQ", None, &host).await,
+        (None, None)
+    );
+}
+
 #[test]
 fn resolves_player_js_url_from_assets() {
     let root = json!({

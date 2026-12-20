@@ -35,7 +35,7 @@ use crate::clients::{
     WEB,
 };
 use crate::json_walk::{extract_thumbnails, walk, walk_bool, walk_str, walk_u64};
-use crate::po_token::{append_pot_param, PoTokenProvider};
+use crate::po_token::{append_pot_param, PoTokenContext, PoTokenProvider};
 
 use chapters::fetch_next_chapters;
 use formats::{expand_hls_manifest, parse_formats_with_solver};
@@ -101,14 +101,8 @@ async fn extract_video_with_clients(
 ) -> PluginResult<ExtractResult> {
     let video_id = parse_video_id(raw_url)?;
     let mut visitor_data = load_or_bootstrap_visitor_data(host).await;
-    let po_token = match po_provider {
-        Some(provider) => {
-            provider
-                .get_po_token(&video_id, visitor_data.as_deref(), host)
-                .await
-        }
-        None => None,
-    };
+    let (mut player_po_token, mut gvs_po_token) =
+        resolve_po_tokens(po_provider, &video_id, visitor_data.as_deref(), host).await;
     let mut rebootstrapped = false;
     let mut warnings = Vec::new();
     let mut failure_reasons = Vec::new();
@@ -120,7 +114,8 @@ async fn extract_video_with_clients(
             video_id = %video_id,
             client = %client.name,
             has_visitor_data = visitor_data.is_some(),
-            has_po_token = po_token.is_some(),
+            has_player_po_token = player_po_token.is_some(),
+            has_gvs_po_token = gvs_po_token.is_some(),
             "attempting player extraction"
         );
         let player_res = if idx == 0 {
@@ -128,7 +123,8 @@ async fn extract_video_with_clients(
                 &video_id,
                 client,
                 visitor_data.as_deref(),
-                po_token.as_deref(),
+                player_po_token.as_deref(),
+                gvs_po_token.as_deref(),
                 locale,
                 host,
             );
@@ -142,7 +138,8 @@ async fn extract_video_with_clients(
                 &video_id,
                 client,
                 visitor_data.as_deref(),
-                po_token.as_deref(),
+                player_po_token.as_deref(),
+                gvs_po_token.as_deref(),
                 locale,
                 host,
             )
@@ -174,6 +171,26 @@ async fn extract_video_with_clients(
                     let _ = host.cache_set(VISITOR_DATA_CACHE_KEY, b"", 0).await;
                     visitor_data = bootstrap_visitor_data(host).await;
                     rebootstrapped = true;
+                    if let Some(provider) = po_provider {
+                        // Tokens are bound to visitorData / session state, so refresh both
+                        // after re-bootstrapping before trying the next client.
+                        player_po_token = provider
+                            .get_po_token_for(
+                                PoTokenContext::Player,
+                                &video_id,
+                                visitor_data.as_deref(),
+                                host,
+                            )
+                            .await;
+                        gvs_po_token = provider
+                            .get_po_token_for(
+                                PoTokenContext::Gvs,
+                                &video_id,
+                                visitor_data.as_deref(),
+                                host,
+                            )
+                            .await;
+                    }
                 }
                 let msg = format!("{}: {err}", client.name);
                 warn!(
@@ -272,14 +289,8 @@ async fn probe_secondary_formats_with_clients(
     probe_clients: &[InnerTubeClient],
 ) -> (Vec<MediaFormat>, Vec<String>) {
     let visitor_data = load_or_bootstrap_visitor_data(host).await;
-    let po_token = match po_provider {
-        Some(provider) => {
-            provider
-                .get_po_token(video_id, visitor_data.as_deref(), host)
-                .await
-        }
-        None => None,
-    };
+    let (player_po_token, gvs_po_token) =
+        resolve_po_tokens(po_provider, video_id, visitor_data.as_deref(), host).await;
     let mut extra_formats = Vec::new();
     let mut warnings = Vec::new();
 
@@ -294,7 +305,8 @@ async fn probe_secondary_formats_with_clients(
             video_id,
             client,
             visitor_data.as_deref(),
-            po_token.as_deref(),
+            player_po_token.as_deref(),
+            gvs_po_token.as_deref(),
             locale,
             host,
         )
@@ -327,12 +339,13 @@ async fn fetch_player_formats_only(
     video_id: &str,
     client: &InnerTubeClient,
     visitor_data: Option<&str>,
-    po_token: Option<&str>,
+    player_po_token: Option<&str>,
+    gvs_po_token: Option<&str>,
     locale: &LocaleConfig,
     host: &dyn HostServices,
 ) -> PluginResult<(Vec<MediaFormat>, Vec<String>)> {
     let payload =
-        build_player_payload_with_locale(video_id, client, visitor_data, po_token, locale);
+        build_player_payload_with_locale(video_id, client, visitor_data, player_po_token, locale);
     let req = client.post_request_with_locale("player", &payload, visitor_data, locale)?;
     let resp = host.http(req).await?;
     if !(200..300).contains(&resp.status) {
@@ -358,7 +371,7 @@ async fn fetch_player_formats_only(
     let solver = maybe_load_decipher_solver(&root, client, host).await;
     let (mut formats, warnings, _hls_manifest_url) =
         parse_formats_with_solver(&root, client, extracted_at, video_id, solver.as_ref())?;
-    if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(pot) = gvs_po_token.map(str::trim).filter(|s| !s.is_empty()) {
         for fmt in &mut formats {
             if !fmt.is_hls {
                 fmt.url = append_pot_param(&fmt.url, pot);
@@ -366,6 +379,24 @@ async fn fetch_player_formats_only(
         }
     }
     Ok((formats, warnings))
+}
+
+async fn resolve_po_tokens(
+    provider: Option<&dyn PoTokenProvider>,
+    video_id: &str,
+    visitor_data: Option<&str>,
+    host: &dyn HostServices,
+) -> (Option<String>, Option<String>) {
+    let Some(provider) = provider else {
+        return (None, None);
+    };
+    let player = provider
+        .get_po_token_for(PoTokenContext::Player, video_id, visitor_data, host)
+        .await;
+    let gvs = provider
+        .get_po_token_for(PoTokenContext::Gvs, video_id, visitor_data, host)
+        .await;
+    (player, gvs)
 }
 
 async fn load_or_bootstrap_visitor_data(host: &dyn HostServices) -> Option<String> {
@@ -491,12 +522,13 @@ async fn fetch_with_client(
     video_id: &str,
     client: &InnerTubeClient,
     visitor_data: Option<&str>,
-    po_token: Option<&str>,
+    player_po_token: Option<&str>,
+    gvs_po_token: Option<&str>,
     locale: &LocaleConfig,
     host: &dyn HostServices,
 ) -> PluginResult<(MediaItem, Vec<String>, Option<String>)> {
     let payload =
-        build_player_payload_with_locale(video_id, client, visitor_data, po_token, locale);
+        build_player_payload_with_locale(video_id, client, visitor_data, player_po_token, locale);
     let req = client.post_request_with_locale("player", &payload, visitor_data, locale)?;
     let resp = host.http(req).await?;
     if !(200..300).contains(&resp.status) {
@@ -528,7 +560,7 @@ async fn fetch_with_client(
     let solver = maybe_load_decipher_solver(&root, client, host).await;
     let (mut formats, mut warnings, hls_manifest_url) =
         parse_formats_with_solver(&root, client, extracted_at, video_id, solver.as_ref())?;
-    if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(pot) = gvs_po_token.map(str::trim).filter(|s| !s.is_empty()) {
         for fmt in &mut formats {
             if !fmt.is_hls {
                 fmt.url = append_pot_param(&fmt.url, pot);
