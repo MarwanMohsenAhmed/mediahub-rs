@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mh_types::{PluginError, PluginResult};
 use rusqlite::{Connection, OpenFlags};
+#[cfg(windows)]
 use sha2::{Digest, Sha256};
 
 use crate::cookies::{CookieEntry, CookieJar};
@@ -413,6 +414,7 @@ fn load_firefox_db(db_path: &Path) -> PluginResult<CookieJar> {
 // Chromium family
 // ---------------------------------------------------------------------------
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn chromium_user_data_dirs(kind: BrowserKind) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -466,10 +468,11 @@ fn chromium_user_data_dirs(kind: BrowserKind) -> Vec<PathBuf> {
             BrowserKind::Opera => Some("opera"),
             BrowserKind::Firefox => None,
         };
-        return rel.map(|r| vec![base.join(r)]).unwrap_or_default();
+        rel.map(|r| vec![base.join(r)]).unwrap_or_default()
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn operand_profile_dir(user_data_dir: &Path, kind: BrowserKind, profile: Option<&str>) -> PathBuf {
     // Opera's "Stable" directory is itself the profile directory (no extra Default level).
     if kind == BrowserKind::Opera && profile.is_none() {
@@ -479,6 +482,7 @@ fn operand_profile_dir(user_data_dir: &Path, kind: BrowserKind, profile: Option<
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn chromium_cookie_db(profile_dir: &Path) -> Option<PathBuf> {
     let network = profile_dir.join("Network").join("Cookies");
     if network.is_file() {
@@ -495,9 +499,9 @@ fn load_chromium(kind: BrowserKind, profile: Option<&str>) -> PluginResult<Cooki
     #[cfg(target_os = "macos")]
     {
         let _ = (kind, profile);
-        return Err(PluginError::Unavailable {
+        Err(PluginError::Unavailable {
             reason: "cookies-from-browser on macOS requires Keychain access and is not supported yet; export a cookies.txt file instead".to_string(),
-        });
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -528,6 +532,7 @@ fn load_chromium(kind: BrowserKind, profile: Option<&str>) -> PluginResult<Cooki
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn load_chromium_db(db_path: &Path) -> PluginResult<CookieJar> {
     let (_guard, conn) = open_copied_db(db_path)?;
     #[cfg(windows)]
@@ -653,6 +658,7 @@ fn decrypt_aes_256_gcm(key: &[u8; 32], payload: &[u8]) -> Option<Vec<u8>> {
     Some(plain.to_vec())
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn decrypt_chromium_value(
     host_key: &str,
     encrypted: &[u8],
@@ -737,6 +743,7 @@ fn normalize_unix(expiry: i64) -> Option<u64> {
 
 /// Converts a Chromium timestamp (microseconds since 1601-01-01) to Unix seconds.
 /// Returns `Some(0)` for session cookies (`expires_utc == 0`), `None` for negative/pre-1970 values.
+#[cfg(any(not(target_os = "macos"), test))]
 fn normalize_chromium_expiry(expires_utc: i64) -> Option<u64> {
     const WINDOWS_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
     if expires_utc == 0 {
