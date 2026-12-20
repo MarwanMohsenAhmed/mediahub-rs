@@ -11,6 +11,10 @@ rust-version.workspace = true
 name = "mh"
 path = "src/main.rs"
 
+[features]
+default = []
+js-decipher = ["mh-plugin-youtube/js-decipher"]
+
 [dependencies]
 async-trait.workspace = true
 clap.workspace = true

@@ -259,6 +259,7 @@ pub(crate) fn parse_formats_with_solver(
 }
 
 /// Returns `true` when any streaming format is cipher-only (no direct URL).
+#[cfg(feature = "js-decipher")]
 pub(crate) fn has_cipher_formats(root: &Value) -> bool {
     let Some(streaming) = walk(root, &["streamingData"]) else {
         return false;
@@ -280,6 +281,7 @@ pub(crate) fn has_cipher_formats(root: &Value) -> bool {
 
 /// Resolves the player JS URL from the InnerTube player response (`assets.js`),
 /// restricting absolute URLs to HTTPS on trusted YouTube/Google static hosts.
+#[cfg(any(feature = "js-decipher", test))]
 pub(crate) fn player_js_url_from_response(root: &Value) -> Option<String> {
     let js = walk_str(root, &["assets", "js"])?.trim();
     let candidate = if js.starts_with("//") {

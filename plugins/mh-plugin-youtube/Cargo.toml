@@ -7,11 +7,17 @@ authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Experimental embedded QuickJS player-JS decipher (off by default;
+# current YouTube player_es6 base.js obfuscation is not reliably parsed by regex heuristics).
+js-decipher = ["dep:rquickjs"]
+
 [dependencies]
 async-trait.workspace = true
 mh-core.workspace = true
 mh-types.workspace = true
-rquickjs = "0.9"
+rquickjs = { version = "0.9", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

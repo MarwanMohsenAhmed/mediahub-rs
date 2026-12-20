@@ -21,8 +21,7 @@ pub use playability::classify_playability;
 pub use subtitles::parse_subtitles;
 
 use mh_types::{
-    Chapter, ExtractResult, HostServices, HttpRequest, MediaFormat, MediaItem, PluginError,
-    PluginResult,
+    Chapter, ExtractResult, HostServices, MediaFormat, MediaItem, PluginError, PluginResult,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -486,40 +485,51 @@ async fn maybe_load_decipher_solver(
     client: &InnerTubeClient,
     host: &dyn HostServices,
 ) -> Option<decipher::DecipherSolver> {
-    if !formats::has_cipher_formats(root) {
-        return None;
+    #[cfg(not(feature = "js-decipher"))]
+    {
+        let _ = (root, client, host);
+        None
     }
-    let js_url = formats::player_js_url_from_response(root)?;
-    let req = HttpRequest::get(js_url)
-        .with_cookies(false)
-        .with_header("user-agent", client.user_agent.as_ref());
-    let resp = match host.http(req).await {
-        Ok(resp) if (200..300).contains(&resp.status) => resp,
-        Ok(resp) => {
-            warn!(client = %client.name, status = resp.status, "player JS fetch failed");
+    #[cfg(feature = "js-decipher")]
+    {
+        use mh_types::HttpRequest;
+        if !formats::has_cipher_formats(root) {
             return None;
         }
-        Err(err) => {
-            warn!(client = %client.name, error = %err, "player JS fetch failed");
-            return None;
-        }
-    };
-    let js = match resp.text() {
-        Ok(text) => text,
-        Err(err) => {
-            warn!(client = %client.name, error = %err, "player JS body read failed");
-            return None;
-        }
-    };
-    match tokio::task::spawn_blocking(move || decipher::DecipherSolver::from_player_js(&js)).await {
-        Ok(Ok(solver)) => Some(solver),
-        Ok(Err(err)) => {
-            warn!(client = %client.name, error = %err, "embedded JS decipher solver unavailable");
-            None
-        }
-        Err(err) => {
-            warn!(client = %client.name, error = %err, "embedded JS decipher solver task failed");
-            None
+        let js_url = formats::player_js_url_from_response(root)?;
+        let req = HttpRequest::get(js_url)
+            .with_cookies(false)
+            .with_header("user-agent", client.user_agent.as_ref());
+        let resp = match host.http(req).await {
+            Ok(resp) if (200..300).contains(&resp.status) => resp,
+            Ok(resp) => {
+                warn!(client = %client.name, status = resp.status, "player JS fetch failed");
+                return None;
+            }
+            Err(err) => {
+                warn!(client = %client.name, error = %err, "player JS fetch failed");
+                return None;
+            }
+        };
+        let js = match resp.text() {
+            Ok(text) => text,
+            Err(err) => {
+                warn!(client = %client.name, error = %err, "player JS body read failed");
+                return None;
+            }
+        };
+        match tokio::task::spawn_blocking(move || decipher::DecipherSolver::from_player_js(&js))
+            .await
+        {
+            Ok(Ok(solver)) => Some(solver),
+            Ok(Err(err)) => {
+                warn!(client = %client.name, error = %err, "embedded JS decipher solver unavailable");
+                None
+            }
+            Err(err) => {
+                warn!(client = %client.name, error = %err, "embedded JS decipher solver task failed");
+                None
+            }
         }
     }
 }

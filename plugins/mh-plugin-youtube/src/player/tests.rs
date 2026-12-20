@@ -2,6 +2,7 @@ use super::formats::extract_itag_from_url;
 use super::formats::parse_formats;
 use super::*;
 use crate::clients::{ANDROID_VR, VISIONOS};
+use mh_types::HttpRequest;
 
 #[test]
 fn parses_various_youtube_urls() -> Result<(), Box<dyn std::error::Error>> {
@@ -607,6 +608,7 @@ async fn hls_audio_container_matches_codec() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+#[cfg(feature = "js-decipher")]
 #[test]
 fn solver_deciphers_cipher_only_formats() -> Result<(), Box<dyn std::error::Error>> {
     let js = r#"
