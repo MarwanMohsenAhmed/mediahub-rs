@@ -446,18 +446,26 @@ impl Downloader {
                 }
 
                 emit_phase(&progress_tx, "mux", DownloadPhase::Muxing, 0, None);
-                mux_video_audio_with_extras(
-                    &self.options.ffmpeg_bin,
-                    &video_tmp,
-                    &audio_tmp,
-                    &final_path,
-                    extras,
-                    duration_secs,
-                )
-                .await?;
-                verify_file_integrity(&final_path, None, final_ext).await?;
+                let mux_result = async {
+                    mux_video_audio_with_extras(
+                        &self.options.ffmpeg_bin,
+                        &video_tmp,
+                        &audio_tmp,
+                        &final_path,
+                        extras,
+                        duration_secs,
+                    )
+                    .await?;
+                    verify_file_integrity(&final_path, None, final_ext).await?;
+                    Ok::<(), PluginError>(())
+                }
+                .await;
                 let _ = fs::remove_file(&video_tmp).await;
                 let _ = fs::remove_file(&audio_tmp).await;
+                if let Err(err) = mux_result {
+                    let _ = fs::remove_file(&final_path).await;
+                    return Err(err);
+                }
                 emit_phase(&progress_tx, "mux", DownloadPhase::Finished, 0, None);
                 Ok(final_path)
             }

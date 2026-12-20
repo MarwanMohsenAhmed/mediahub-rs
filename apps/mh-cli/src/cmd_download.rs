@@ -353,7 +353,7 @@ pub async fn download_single_video(
                     match ev.phase {
                         DownloadPhase::Starting => eprintln!("[{}] starting...", ev.label),
                         DownloadPhase::Downloading => { last.insert(ev.label.clone(), ev); }
-                        DownloadPhase::Muxing => eprintln!("[mux] merging streams/metadata with ffmpeg..."),
+                        DownloadPhase::Muxing => eprintln!("[{}] merging streams/metadata...", ev.label),
                         DownloadPhase::Finished => { last.remove(&ev.label); eprintln!("[{}] finished", ev.label); }
                     }
                 }
