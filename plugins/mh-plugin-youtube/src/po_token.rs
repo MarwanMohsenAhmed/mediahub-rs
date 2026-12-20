@@ -182,6 +182,7 @@ impl BgutilHttpProvider {
         let req = match HttpRequest::post_json(&endpoint, &payload) {
             Ok(req) => req
                 .with_cookies(false)
+                .with_allow_loopback(true)
                 .with_timeout_secs(BGUTIL_TIMEOUT_SECS),
             Err(err) => {
                 warn!(

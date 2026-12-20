@@ -1269,7 +1269,10 @@ mod tests {
     );
 
     fn make_harness(plugin: Arc<StubPlugin>) -> PluginResult<TestHarness> {
-        let net = NetClient::new(NetConfig::default())?;
+        let net = NetClient::new(NetConfig {
+            block_private_ips: false,
+            ..NetConfig::default()
+        })?;
         let host = Arc::new(NetHost::new(net.clone(), None));
         let mut registry = PluginRegistry::new();
         registry.register(plugin);

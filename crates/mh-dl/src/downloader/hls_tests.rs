@@ -106,7 +106,10 @@ fn fmp4_init() -> Vec<u8> {
 }
 
 async fn make_downloader() -> Result<Downloader, Box<dyn std::error::Error>> {
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     Ok(Downloader::new(
         net,
         DownloadOptions {
@@ -185,7 +188,10 @@ async fn records_live_playlist_until_endlist_without_duplicate_segments(
 
     let dir = temp_dir("live");
     let dest = dir.join("live.ts");
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let downloader = Downloader::new(
         net,
         DownloadOptions {
@@ -356,7 +362,10 @@ async fn resumes_hls_fragments_across_runs() -> Result<(), Box<dyn std::error::E
     routes1.insert("/seg1.m4s".to_string(), seg1.clone());
     let addr1 = spawn_routes(routes1, 8);
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -596,7 +605,10 @@ async fn live_hls_honors_byterange_and_map_byterange() -> Result<(), Box<dyn std
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let opts = DownloadOptions {
         live_poll_interval_ms: Some(50),
         live_max_duration_secs: Some(5),
@@ -660,7 +672,10 @@ async fn live_hls_stall_timeout_finalizes_cleanly() -> Result<(), Box<dyn std::e
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let opts = DownloadOptions {
         live_poll_interval_ms: Some(100),
         live_max_duration_secs: None,
@@ -751,7 +766,10 @@ async fn live_hls_refreshes_url_on_403() -> Result<(), Box<dyn std::error::Error
         }
     }
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let opts = DownloadOptions {
         live_poll_interval_ms: Some(50),
         live_max_duration_secs: Some(5),

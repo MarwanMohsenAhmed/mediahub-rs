@@ -34,6 +34,10 @@ pub struct HttpRequest {
     /// idempotent `POST` queries (e.g., read-only InnerTube API calls) may opt in
     /// explicitly via [`HttpRequest::with_idempotent`].
     pub idempotent: bool,
+    /// Permits connecting to an explicit local loopback host (`127.0.0.1`, `::1`, `localhost`)
+    /// even when `NetConfig::block_private_ips` is `true` (e.g. user-configured local `MH_PO_TOKEN_URL`).
+    /// Never exempts non-loopback domains such as `127.0.0.1.nip.io` or private LAN IPs.
+    pub allow_loopback: bool,
 }
 
 impl HttpRequest {
@@ -47,6 +51,7 @@ impl HttpRequest {
             timeout_secs: None,
             send_cookies: true,
             idempotent: true,
+            allow_loopback: false,
         }
     }
 
@@ -66,6 +71,7 @@ impl HttpRequest {
             timeout_secs: None,
             send_cookies: true,
             idempotent: false,
+            allow_loopback: false,
         })
     }
 
@@ -92,6 +98,13 @@ impl HttpRequest {
     /// Explicitly marks whether this request is idempotent for automatic retries.
     pub fn with_idempotent(mut self, idempotent: bool) -> Self {
         self.idempotent = idempotent;
+        self
+    }
+
+    /// Explicitly allows targeting a literal loopback host (`127.0.0.1`, `::1`, `localhost`)
+    /// under default SSRF-blocking `NetClient` settings.
+    pub fn with_allow_loopback(mut self, allow_loopback: bool) -> Self {
+        self.allow_loopback = allow_loopback;
         self
     }
 }

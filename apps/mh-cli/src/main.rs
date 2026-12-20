@@ -508,6 +508,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     rate_limit_bps,
                     live_poll_interval_ms: None,
                     live_max_duration_secs: live_duration,
+                    live_stall_timeout_secs: Some(120),
                 },
             );
             let output_is_template = output.to_string_lossy().contains("%(");

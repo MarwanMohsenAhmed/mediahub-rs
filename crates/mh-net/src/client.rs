@@ -67,7 +67,7 @@ impl Default for NetConfig {
             cookies: CookieJar::empty(),
             proxy: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            block_private_ips: false,
+            block_private_ips: true,
         }
     }
 }
@@ -126,6 +126,16 @@ pub fn validate_request_url(url: &Url, block_private_ips: bool) -> PluginResult<
         )));
     }
     Ok(())
+}
+
+fn is_literal_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(d) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
 }
 
 fn is_always_blocked_host(host: &Host<&str>) -> bool {
@@ -326,6 +336,7 @@ fn safe_redirect_policy(block_private_ips: bool) -> Policy {
 pub struct NetClient {
     inner: reqwest::Client,
     inner_cookieless: reqwest::Client,
+    inner_loopback_cookieless: reqwest::Client,
     config: Arc<NetConfig>,
 }
 
@@ -337,7 +348,7 @@ impl NetClient {
     /// headers from one site/plugin can never leak into unrelated requests; cookies
     /// are attached strictly per-request from the configured Netscape [`CookieJar`].
     pub fn new(config: NetConfig) -> PluginResult<Self> {
-        let build_client = || {
+        let build_client = |block_private_dns: bool| {
             let mut builder = reqwest::Client::builder().use_rustls_tls();
             // Roots are Mozilla's bundled store (webpki-roots), identical on
             // every OS including Termux. Additionally honor SSL_CERT_FILE
@@ -376,7 +387,7 @@ impl NetClient {
             }
             builder
                 .dns_resolver(Arc::new(SafeDnsResolver {
-                    block_private_ips: config.block_private_ips,
+                    block_private_ips: block_private_dns,
                 }))
                 .cookie_store(false)
                 .connect_timeout(config.connect_timeout)
@@ -391,11 +402,13 @@ impl NetClient {
                     retryable: false,
                 })
         };
-        let inner = build_client()?;
-        let inner_cookieless = build_client()?;
+        let inner = build_client(config.block_private_ips)?;
+        let inner_cookieless = build_client(config.block_private_ips)?;
+        let inner_loopback_cookieless = build_client(false)?;
         Ok(Self {
             inner,
             inner_cookieless,
+            inner_loopback_cookieless,
             config: Arc::new(config),
         })
     }
@@ -475,7 +488,12 @@ impl NetClient {
     pub async fn execute(&self, req: HttpRequest) -> PluginResult<HttpResponse> {
         let parsed_url = Url::parse(&req.url)
             .map_err(|err| PluginError::InvalidUrl(format!("invalid URL {}: {err}", req.url)))?;
-        validate_request_url(&parsed_url, self.config.block_private_ips)?;
+        let allow_literal_loopback = req.allow_loopback
+            && parsed_url
+                .host()
+                .is_some_and(|h| is_literal_loopback_host(&h));
+        let effective_block_private = self.config.block_private_ips && !allow_literal_loopback;
+        validate_request_url(&parsed_url, effective_block_private)?;
 
         let mut headers = HeaderMap::new();
         for (name, value) in &req.headers {
@@ -500,7 +518,9 @@ impl NetClient {
             }
         }
 
-        let client = if req.send_cookies {
+        let client = if allow_literal_loopback && self.config.block_private_ips {
+            &self.inner_loopback_cookieless
+        } else if req.send_cookies {
             &self.inner
         } else {
             &self.inner_cookieless
@@ -827,6 +847,7 @@ mod tests {
         let cookies = CookieJar::from_netscape_str("127.0.0.1\tFALSE\t/\tFALSE\t0\tAUTH\tsecret\n");
         let client = NetClient::new(NetConfig {
             cookies,
+            block_private_ips: false,
             ..NetConfig::default()
         })?;
         let url = format!("http://{addr}/test");
@@ -865,6 +886,7 @@ mod tests {
 
         let client = NetClient::new(NetConfig {
             max_response_bytes: 1024,
+            block_private_ips: false,
             ..NetConfig::default()
         })?;
         let url = format!("http://{addr}/big");
@@ -893,6 +915,7 @@ mod tests {
         let client = NetClient::new(NetConfig {
             max_retries: 3,
             base_backoff: Duration::from_millis(10),
+            block_private_ips: false,
             ..NetConfig::default()
         })?;
         let url = format!("http://{addr}/mutate");
@@ -931,11 +954,77 @@ mod tests {
     fn redacts_proxy_credentials_in_error_message() {
         let err = NetClient::new(NetConfig {
             proxy: Some("http://alice:supersecret@bad proxy host/".to_string()),
+            block_private_ips: false,
             ..NetConfig::default()
         })
         .unwrap_err();
         let msg = err.to_string();
         assert!(!msg.contains("supersecret"), "leaked password: {msg}");
         assert!(!msg.contains("alice"), "leaked username: {msg}");
+    }
+
+    #[tokio::test]
+    async fn default_net_config_blocks_private_and_loopback_ips() {
+        assert!(NetConfig::default().block_private_ips);
+        let client = NetClient::new(NetConfig::default()).expect("default client");
+        for blocked in [
+            "http://127.0.0.1:8080/",
+            "http://[::1]:8080/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/",
+        ] {
+            let err = client
+                .execute(HttpRequest::get(blocked))
+                .await
+                .expect_err("default NetClient must block private/loopback/metadata IP");
+            assert!(
+                matches!(err, PluginError::InvalidUrl(_)),
+                "expected InvalidUrl for {blocked}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_allow_loopback_permits_literal_localhost_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut b = [0u8; 1024];
+                let _ = sock.read(&mut b).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let client = NetClient::new(NetConfig::default()).expect("default client");
+        let url = format!("http://127.0.0.1:{port}/get_pot");
+        // Default request without allow_loopback is blocked.
+        assert!(client.execute(HttpRequest::get(&url)).await.is_err());
+        // Explicit allow_loopback to literal 127.0.0.1 succeeds.
+        let resp = client
+            .execute(
+                HttpRequest::get(&url)
+                    .with_cookies(false)
+                    .with_allow_loopback(true),
+            )
+            .await
+            .expect("literal loopback with allow_loopback=true should succeed");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        // Non-literal private LAN IP is still blocked even with allow_loopback=true.
+        assert!(client
+            .execute(HttpRequest::get("http://10.0.0.1/").with_allow_loopback(true))
+            .await
+            .is_err());
+        srv.abort();
     }
 }
