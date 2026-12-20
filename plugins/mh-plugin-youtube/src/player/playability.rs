@@ -39,8 +39,14 @@ pub fn classify_playability(root: &Value, client: &InnerTubeClient) -> PluginRes
         .unwrap_or_else(|| "unknown upstream playability error".to_string());
 
     let lower = reason.to_ascii_lowercase();
-    let has_legacy_age_gate =
-        walk(root, &["playabilityStatus", "desktopLegacyAgeGateReason"]).is_some();
+    let has_legacy_age_gate = match walk(root, &["playabilityStatus", "desktopLegacyAgeGateReason"])
+    {
+        Some(serde_json::Value::Null) | None => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty() && s.trim() != "0",
+        Some(_) => true,
+    };
 
     // 1. Age-gate check FIRST (never shadow with bot-check substrings).
     if has_legacy_age_gate

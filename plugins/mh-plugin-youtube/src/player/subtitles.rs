@@ -269,9 +269,19 @@ pub fn parse_subtitles(root: &Value) -> Vec<SubtitleTrack> {
 }
 
 fn append_query_param(raw_url: &str, key: &str, value: &str) -> String {
-    if raw_url.contains('?') {
-        format!("{raw_url}&{key}={value}")
+    let encoded_val: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+    let (before_frag, frag_suffix) = match raw_url.split_once('#') {
+        Some((head, frag)) => (head, format!("#{frag}")),
+        None => (raw_url, String::new()),
+    };
+    let sep = if before_frag.contains('?') {
+        if before_frag.ends_with('?') || before_frag.ends_with('&') {
+            ""
+        } else {
+            "&"
+        }
     } else {
-        format!("{raw_url}?{key}={value}")
-    }
+        "?"
+    };
+    format!("{before_frag}{sep}{key}={encoded_val}{frag_suffix}")
 }

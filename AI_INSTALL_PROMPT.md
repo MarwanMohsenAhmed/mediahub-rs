@@ -47,7 +47,7 @@ If `mh` is not found after `cargo install`, check that `$HOME/.cargo/bin` (Linux
 ### Step 4 — 5-Step Verification Suite
 Run each command and confirm expected output before moving on:
 1. **Cold start & version**:
-   `mh --version` -> must print `mh 0.1.0` (or newer).
+   `mh --version` -> must print `mh 0.2.0-beta.2` (or newer).
 2. **Plugin registry (offline)**:
    `mh plugins list` -> must list `youtube` with capabilities `extract,search,channel,playlist,live`.
 3. **Search with limit & JSON cleanliness**:

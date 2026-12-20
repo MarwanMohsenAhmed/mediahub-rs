@@ -69,7 +69,9 @@ pub(crate) async fn expand_hls_manifest(
         };
         let is_drc = track.group_id.to_ascii_lowercase().contains("drc")
             || track.name.to_ascii_lowercase().contains("drc")
-            || track_url.contains("/drc/1");
+            || track_url.contains("/drc/1/")
+            || track_url.ends_with("/drc/1")
+            || track_url.contains("/drc/1?");
         let base_id =
             extract_itag_from_url(track_url).unwrap_or_else(|| format!("hls-audio-{idx}"));
         let format_id = if is_drc && !base_id.ends_with("-drc") {

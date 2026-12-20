@@ -569,15 +569,15 @@ pub fn parse_renderer_card(entry: &Value) -> Option<MediaCard> {
         let content_type = walk_str(l, &["contentType"]).unwrap_or("");
         let has_collection_thumb =
             walk(l, &["contentImage", "collectionThumbnailViewModel"]).is_some();
+        let is_explicit_video = content_type == "LOCKUP_CONTENT_TYPE_VIDEO";
         let is_playlist = matches!(
             content_type,
             "LOCKUP_CONTENT_TYPE_PLAYLIST" | "LOCKUP_CONTENT_TYPE_PODCAST"
         ) || has_collection_thumb
-            || id.starts_with("PL")
-            || id.starts_with("OLAK")
-            || id.starts_with("RD");
+            || (!is_explicit_video
+                && (id.starts_with("PL") || id.starts_with("OLAK") || id.starts_with("RD")));
         let is_channel = content_type == "LOCKUP_CONTENT_TYPE_CHANNEL"
-            || (id.starts_with("UC") && id.len() >= 20);
+            || (!is_explicit_video && id.starts_with("UC") && id.len() >= 20);
 
         let (channel_name, subtitle, duration_text, view_count_text, is_live) =
             parse_lockup_metadata(l);
@@ -848,6 +848,13 @@ fn collect_badge_texts(v: &Value, out: &mut Vec<(String, Option<String>)>, depth
 }
 
 fn find_first_string(v: &Value, key: &str) -> Option<String> {
+    find_first_string_bounded(v, key, 16)
+}
+
+fn find_first_string_bounded(v: &Value, key: &str, depth_left: usize) -> Option<String> {
+    if depth_left == 0 {
+        return None;
+    }
     match v {
         Value::Object(map) => {
             if let Some(found) = map.get(key).and_then(Value::as_str) {
@@ -855,9 +862,12 @@ fn find_first_string(v: &Value, key: &str) -> Option<String> {
                     return Some(found.trim().to_string());
                 }
             }
-            map.values().find_map(|child| find_first_string(child, key))
+            map.values()
+                .find_map(|child| find_first_string_bounded(child, key, depth_left - 1))
         }
-        Value::Array(arr) => arr.iter().find_map(|child| find_first_string(child, key)),
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|child| find_first_string_bounded(child, key, depth_left - 1)),
         _ => None,
     }
 }
