@@ -414,7 +414,7 @@ fn load_firefox_db(db_path: &Path) -> PluginResult<CookieJar> {
 // Chromium family
 // ---------------------------------------------------------------------------
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(not(target_os = "macos"))]
 fn chromium_user_data_dirs(kind: BrowserKind) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -472,7 +472,7 @@ fn chromium_user_data_dirs(kind: BrowserKind) -> Vec<PathBuf> {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(not(target_os = "macos"))]
 fn operand_profile_dir(user_data_dir: &Path, kind: BrowserKind, profile: Option<&str>) -> PathBuf {
     // Opera's "Stable" directory is itself the profile directory (no extra Default level).
     if kind == BrowserKind::Opera && profile.is_none() {
@@ -482,7 +482,7 @@ fn operand_profile_dir(user_data_dir: &Path, kind: BrowserKind, profile: Option<
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(not(target_os = "macos"))]
 fn chromium_cookie_db(profile_dir: &Path) -> Option<PathBuf> {
     let network = profile_dir.join("Network").join("Cookies");
     if network.is_file() {
