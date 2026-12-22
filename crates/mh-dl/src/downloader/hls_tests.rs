@@ -106,7 +106,10 @@ fn fmp4_init() -> Vec<u8> {
 }
 
 async fn make_downloader() -> Result<Downloader, Box<dyn std::error::Error>> {
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     Ok(Downloader::new(
         net,
         DownloadOptions {
@@ -185,7 +188,10 @@ async fn records_live_playlist_until_endlist_without_duplicate_segments(
 
     let dir = temp_dir("live");
     let dest = dir.join("live.ts");
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let downloader = Downloader::new(
         net,
         DownloadOptions {
@@ -197,7 +203,7 @@ async fn records_live_playlist_until_endlist_without_duplicate_segments(
     );
     let fmt = hls_format(format!("http://{addr}/live.m3u8"), "ts");
     let out = downloader
-        .download_hls_format(&fmt, &dest, "live", None)
+        .download_hls_format(&fmt, &dest, "live", None, None)
         .await?;
     assert_eq!(out, dest);
 
@@ -356,7 +362,10 @@ async fn resumes_hls_fragments_across_runs() -> Result<(), Box<dyn std::error::E
     routes1.insert("/seg1.m4s".to_string(), seg1.clone());
     let addr1 = spawn_routes(routes1, 8);
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -466,6 +475,319 @@ async fn rejects_link_local_key_uri_via_ssrf_policy() -> Result<(), Box<dyn std:
         matches!(err, PluginError::InvalidUrl(_)),
         "expected InvalidUrl for link-local key URI, got: {err:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn vod_hls_rejects_200_when_byterange_requested() -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut payload = vec![0x11u8; 376];
+    payload[0] = 0x47;
+    payload[188] = 0x47;
+    let payload = std::sync::Arc::new(payload);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let data = std::sync::Arc::clone(&payload);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut b = [0u8; 2048];
+            let n = s.read(&mut b).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&b[..n]);
+            let path = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/");
+            if path == "/vod.m3u8" {
+                let body = "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXT-X-BYTERANGE:188@0\nmedia.ts\n#EXTINF:2.0,\n#EXT-X-BYTERANGE:188@188\nmedia.ts\n#EXT-X-ENDLIST\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            } else {
+                // Intentionally ignore Range and return 200 OK with the full file.
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&data).await;
+            }
+        }
+    });
+
+    let dl = make_downloader().await?;
+    let dir = temp_dir("vod-200-range");
+    let dest = dir.join("out.ts");
+    let fmt = hls_format(format!("http://{addr}/vod.m3u8"), "ts");
+    let err = dl
+        .download_format(&fmt, &dest, "hls", None)
+        .await
+        .expect_err("200 OK on Range request must be rejected");
+    assert!(
+        matches!(err, PluginError::CorruptDownload { .. }),
+        "expected CorruptDownload, got: {err:?}"
+    );
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_hls_honors_byterange_and_map_byterange() -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut seg1 = vec![0x11u8; 188];
+    seg1[0] = 0x47;
+    let mut seg2 = vec![0x22u8; 188];
+    seg2[0] = 0x47;
+    let mut combined = Vec::new();
+    combined.extend_from_slice(&seg1);
+    combined.extend_from_slice(&seg2);
+    let combined = std::sync::Arc::new(combined);
+    let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let data = std::sync::Arc::clone(&combined);
+    let polls_c = std::sync::Arc::clone(&polls);
+    let seen_c = std::sync::Arc::clone(&seen_ranges);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut b = [0u8; 2048];
+            let n = s.read(&mut b).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&b[..n]);
+            let path = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/");
+            let range_hdr = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, v)| v.trim().to_string());
+            if path == "/live.m3u8" {
+                let p = polls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = if p == 0 {
+                    "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:188@0\nmedia.ts\n"
+                } else {
+                    "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:188@0\nmedia.ts\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:188@188\nmedia.ts\n#EXT-X-ENDLIST\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            } else if path == "/media.ts" {
+                seen_c.lock().expect("lock").push(range_hdr.clone());
+                if let Some(rh) = range_hdr {
+                    let spec = rh.trim_start_matches("bytes=");
+                    let (st, en) = spec.split_once('-').expect("range pair");
+                    let start: usize = st.parse().expect("start");
+                    let end: usize = en.parse().expect("end");
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(slice).await;
+                }
+            }
+        }
+    });
+
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
+    let opts = DownloadOptions {
+        live_poll_interval_ms: Some(50),
+        live_max_duration_secs: Some(5),
+        ..DownloadOptions::default()
+    };
+    let dl = Downloader::new(net, opts);
+    let dir = temp_dir("live-byterange");
+    let dest = dir.join("live.ts");
+    let fmt = hls_format(format!("http://{addr}/live.m3u8"), "ts");
+    let saved = dl.download_format(&fmt, &dest, "live", None).await?;
+    assert_eq!(fs::read(&saved).await?, *combined);
+    let ranges = seen_ranges.lock().expect("lock").clone();
+    assert_eq!(
+        ranges,
+        vec![
+            Some("bytes=0-187".to_string()),
+            Some("bytes=188-375".to_string())
+        ]
+    );
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_hls_stall_timeout_finalizes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut seg1 = vec![0x33u8; 188];
+    seg1[0] = 0x47;
+    let seg1 = std::sync::Arc::new(seg1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let data = std::sync::Arc::clone(&seg1);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut b = [0u8; 2048];
+            let n = s.read(&mut b).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&b[..n]);
+            let path = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/");
+            if path == "/stall.m3u8" {
+                let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\nseg1.ts\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            } else {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&data).await;
+            }
+        }
+    });
+
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
+    let opts = DownloadOptions {
+        live_poll_interval_ms: Some(100),
+        live_max_duration_secs: None,
+        live_stall_timeout_secs: Some(1),
+        ..DownloadOptions::default()
+    };
+    let dl = Downloader::new(net, opts);
+    let dir = temp_dir("live-stall");
+    let dest = dir.join("stall.ts");
+    let fmt = hls_format(format!("http://{addr}/stall.m3u8"), "ts");
+    let saved = dl.download_format(&fmt, &dest, "stall", None).await?;
+    assert_eq!(fs::read(&saved).await?, *seg1);
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_hls_refreshes_url_on_403() -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut seg1 = vec![0x44u8; 188];
+    seg1[0] = 0x47;
+    let mut seg2 = vec![0x55u8; 188];
+    seg2[0] = 0x47;
+    let s1 = std::sync::Arc::new(seg1.clone());
+    let s2 = std::sync::Arc::new(seg2.clone());
+    let polls_old = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut b = [0u8; 2048];
+            let n = s.read(&mut b).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&b[..n]);
+            let path = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/");
+            if path == "/old.m3u8" {
+                let p = polls_old.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if p == 0 {
+                    let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\nseg1.ts\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                }
+            } else if path == "/fresh.m3u8" {
+                let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\nseg1.ts\n#EXTINF:1.0,\nseg2.ts\n#EXT-X-ENDLIST\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            } else if path == "/seg1.ts" {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    s1.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&s1).await;
+            } else if path == "/seg2.ts" {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    s2.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&s2).await;
+            }
+        }
+    });
+
+    struct StaticRefresher(String);
+    #[async_trait::async_trait]
+    impl UrlRefresher for StaticRefresher {
+        async fn refresh(&self, _format_id: &str) -> PluginResult<crate::RefreshedStream> {
+            Ok(crate::RefreshedStream {
+                url: self.0.clone(),
+                headers: BTreeMap::new(),
+                send_cookies: false,
+            })
+        }
+    }
+
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
+    let opts = DownloadOptions {
+        live_poll_interval_ms: Some(50),
+        live_max_duration_secs: Some(5),
+        ..DownloadOptions::default()
+    };
+    let dl = Downloader::new(net, opts);
+    let dir = temp_dir("live-refresh");
+    let dest = dir.join("refreshed.ts");
+    let fmt = hls_format(format!("http://{addr}/old.m3u8"), "ts");
+    let refresher: Arc<dyn UrlRefresher> =
+        Arc::new(StaticRefresher(format!("http://{addr}/fresh.m3u8")));
+    let saved = dl
+        .download_format_with_refresher(&fmt, &dest, "live", Some(&refresher), None)
+        .await?;
+    let mut expected = seg1;
+    expected.extend_from_slice(&seg2);
+    assert_eq!(fs::read(&saved).await?, expected);
+    srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

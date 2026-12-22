@@ -19,7 +19,8 @@ pub mod search;
 use async_trait::async_trait;
 use clients::{ClientMatrix, LocaleConfig};
 use mh_types::{
-    Capabilities, ExtractResult, FeedPage, HostServices, PluginManifest, PluginResult, SitePlugin,
+    Capabilities, ExtractResult, FeedPage, HostServices, PluginManifest, PluginResult,
+    SearchQueryOptions, SitePlugin,
 };
 use po_token::{EnvPoTokenProvider, PoTokenProvider};
 use std::sync::Arc;
@@ -145,6 +146,70 @@ impl SitePlugin for YouTubePlugin {
         host: &dyn HostServices,
     ) -> PluginResult<FeedPage> {
         search::search_youtube_with_locale(query, continuation, host, &self.locale).await
+    }
+
+    async fn search_with_options(
+        &self,
+        query: &str,
+        options: &SearchQueryOptions,
+        host: &dyn HostServices,
+    ) -> PluginResult<FeedPage> {
+        let features_csv = options.features.join(",");
+        let yt_options = search::SearchOptions {
+            sort: match options.sort.as_deref() {
+                Some(s) => search::SearchSort::parse(s)?,
+                None => search::SearchSort::default(),
+            },
+            filters: search::SearchFilters {
+                upload_date: match options.upload_date.as_deref() {
+                    Some(u) => search::UploadDateFilter::parse(u)?,
+                    None => search::UploadDateFilter::default(),
+                },
+                duration: match options.duration.as_deref() {
+                    Some(d) => search::DurationFilter::parse(d)?,
+                    None => search::DurationFilter::default(),
+                },
+                kind: match options.kind.as_deref() {
+                    Some(k) => search::KindFilter::parse(k)?,
+                    None => search::KindFilter::default(),
+                },
+                features: search::SearchFeature::parse_list(&features_csv)?,
+            },
+            limit: options.limit,
+            continuation: options.continuation.clone(),
+        };
+        search::search_youtube_with_options(query, &yt_options, &self.locale, host).await
+    }
+
+    async fn probe_secondary_formats(
+        &self,
+        result: &mut ExtractResult,
+        host: &dyn HostServices,
+    ) -> PluginResult<usize> {
+        let tried: Vec<String> = result
+            .item
+            .formats
+            .iter()
+            .map(|f| f.provenance.client_name.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        let (extra_formats, mut probe_warnings) = player::probe_secondary_formats_with_matrix(
+            &result.item.id,
+            &tried,
+            host,
+            Some(self.po_token_provider.as_ref()),
+            &self.locale,
+            &self.client_matrix,
+        )
+        .await;
+        result.warnings.append(&mut probe_warnings);
+        let added = extra_formats.len();
+        if added > 0 {
+            result.item.formats.extend(extra_formats);
+            player::disambiguate_format_ids(&mut result.item.formats);
+        }
+        Ok(added)
     }
 
     async fn browse(

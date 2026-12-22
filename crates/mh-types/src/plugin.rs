@@ -34,6 +34,10 @@ pub struct HttpRequest {
     /// idempotent `POST` queries (e.g., read-only InnerTube API calls) may opt in
     /// explicitly via [`HttpRequest::with_idempotent`].
     pub idempotent: bool,
+    /// Permits connecting to an explicit local loopback host (`127.0.0.1`, `::1`, `localhost`)
+    /// even when `NetConfig::block_private_ips` is `true` (e.g. user-configured local `MH_PO_TOKEN_URL`).
+    /// Never exempts non-loopback domains such as `127.0.0.1.nip.io` or private LAN IPs.
+    pub allow_loopback: bool,
 }
 
 impl HttpRequest {
@@ -47,6 +51,7 @@ impl HttpRequest {
             timeout_secs: None,
             send_cookies: true,
             idempotent: true,
+            allow_loopback: false,
         }
     }
 
@@ -66,6 +71,7 @@ impl HttpRequest {
             timeout_secs: None,
             send_cookies: true,
             idempotent: false,
+            allow_loopback: false,
         })
     }
 
@@ -92,6 +98,13 @@ impl HttpRequest {
     /// Explicitly marks whether this request is idempotent for automatic retries.
     pub fn with_idempotent(mut self, idempotent: bool) -> Self {
         self.idempotent = idempotent;
+        self
+    }
+
+    /// Explicitly allows targeting a literal loopback host (`127.0.0.1`, `::1`, `localhost`)
+    /// under default SSRF-blocking `NetClient` settings.
+    pub fn with_allow_loopback(mut self, allow_loopback: bool) -> Self {
+        self.allow_loopback = allow_loopback;
         self
     }
 }
@@ -161,6 +174,18 @@ pub trait HostServices: Send + Sync {
     async fn cache_set(&self, key: &str, value: &[u8], ttl_secs: u64) -> PluginResult<()>;
 }
 
+/// Plugin-agnostic search options passed through [`SitePlugin::search_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchQueryOptions {
+    pub sort: Option<String>,
+    pub upload_date: Option<String>,
+    pub duration: Option<String>,
+    pub kind: Option<String>,
+    pub features: Vec<String>,
+    pub limit: Option<usize>,
+    pub continuation: Option<String>,
+}
+
 /// Trait implemented by every site extractor plugin in MediaHub.
 #[async_trait]
 pub trait SitePlugin: Send + Sync {
@@ -178,6 +203,36 @@ pub trait SitePlugin: Send + Sync {
         continuation: Option<&str>,
         host: &dyn HostServices,
     ) -> PluginResult<FeedPage>;
+
+    /// Searches the site with structured sort/filter options.
+    ///
+    /// Plugins that do not support structured filters inherit the default
+    /// implementation which delegates to [`SitePlugin::search`].
+    async fn search_with_options(
+        &self,
+        query: &str,
+        options: &SearchQueryOptions,
+        host: &dyn HostServices,
+    ) -> PluginResult<FeedPage> {
+        let mut page = self
+            .search(query, options.continuation.as_deref(), host)
+            .await?;
+        if let Some(limit) = options.limit {
+            page.items.truncate(limit);
+        }
+        Ok(page)
+    }
+
+    /// Lazily probes secondary/fallback extraction sources for an already-extracted
+    /// item (e.g. progressive formats from secondary clients) and merges any new
+    /// formats/warnings into `result`. Returns the number of newly added formats.
+    async fn probe_secondary_formats(
+        &self,
+        _result: &mut ExtractResult,
+        _host: &dyn HostServices,
+    ) -> PluginResult<usize> {
+        Ok(0)
+    }
 
     /// Browses a channel, playlist, or feed URL/identifier with optional pagination.
     async fn browse(

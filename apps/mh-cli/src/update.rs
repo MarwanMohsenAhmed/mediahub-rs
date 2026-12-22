@@ -615,6 +615,7 @@ pub async fn run_update(
     apply: bool,
     json_mode: bool,
     allow_unsigned_clients: bool,
+    require_signed_clients: bool,
 ) -> PluginResult<()> {
     let should_check_release = !clients_only;
     let should_sync_clients = (clients_only || sync_clients || matrix_url.is_some()) && !check_only;
@@ -764,16 +765,38 @@ pub async fn run_update(
 
     let mut matrix_json = Value::Null;
     if should_sync_clients {
+        let is_default_url = matrix_url.is_none();
         let url = matrix_url.unwrap_or(DEFAULT_CLIENT_MATRIX_URL);
-        let (matrix, signed) =
-            fetch_signed_client_matrix(url, host, &clients_matrix_pubkey(), allow_unsigned_clients)
-                .await?;
+        // Policy:
+        // - If `<url>.sig` exists, Ed25519 verification is ALWAYS strictly enforced.
+        // - If `<url>.sig` is 404:
+        //   * Custom `--matrix-url` or `--require-signed-clients` refuses unless `--allow-unsigned-clients`.
+        //   * The pinned official HTTPS default URL falls back to HTTPS-transport-only with an explicit notice
+        //     until an upstream `.sig` is published (so `mh update --clients-only` works out of the box).
+        let effective_allow_unsigned =
+            allow_unsigned_clients || (is_default_url && !require_signed_clients);
+        let (matrix, signed) = fetch_signed_client_matrix(
+            url,
+            host,
+            &clients_matrix_pubkey(),
+            effective_allow_unsigned,
+        )
+        .await?;
         let dest = ClientMatrix::cache_path(cache_dir);
         matrix.save_to_path(&dest).await?;
         if !json_mode {
+            if !signed && is_default_url {
+                eprintln!(
+                    "note: upstream <url>.sig not yet published; synced over HTTPS transport only (pass --require-signed-clients to enforce Ed25519)."
+                );
+            }
             println!(
                 "Client matrix synced ({}): {} player client(s) ({}) -> {}",
-                if signed { "signed" } else { "UNSIGNED" },
+                if signed {
+                    "Ed25519 signed"
+                } else {
+                    "UNSIGNED / HTTPS-only"
+                },
                 matrix.player_clients.len(),
                 matrix.summary_names(),
                 dest.display()
@@ -782,6 +805,7 @@ pub async fn run_update(
         matrix_json = json!({
             "source_url": url,
             "signed": signed,
+            "verification": if signed { "ed25519" } else { "https_transport_only" },
             "saved_path": dest.display().to_string(),
             "schema_version": matrix.schema_version,
             "updated_at": matrix.updated_at,

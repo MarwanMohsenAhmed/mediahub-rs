@@ -250,6 +250,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         sync_clients,
         matrix_url,
         allow_unsigned_clients,
+        require_signed_clients,
     } = cli.command
     {
         run_update(
@@ -262,6 +263,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             apply,
             cli.json,
             allow_unsigned_clients,
+            require_signed_clients,
         )
         .await?;
         return Ok(());
@@ -270,11 +272,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let client_matrix = load_active_client_matrix(cli.client_matrix.as_ref(), &cache_dir)?;
     let po_provider = build_po_token_provider(cli.po_token.as_deref(), cli.po_token_url.as_deref());
     let locale = LocaleConfig::new(Some(&cli.hl), cli.gl.as_deref());
-    let registry = build_registry(
-        Arc::clone(&po_provider),
-        locale.clone(),
-        Arc::clone(&client_matrix),
-    );
+    let registry = build_registry(po_provider, locale, client_matrix);
     let dispatcher = Arc::new(Dispatcher::new(
         registry,
         Arc::clone(&host) as Arc<dyn HostServices>,
@@ -346,34 +344,22 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             kind,
             features,
         } => {
-            let mut page = if plugin == "youtube" {
-                let options = mh_plugin_youtube::search::SearchOptions {
-                    sort: mh_plugin_youtube::search::SearchSort::parse(&sort)?,
-                    filters: mh_plugin_youtube::search::SearchFilters {
-                        upload_date: mh_plugin_youtube::search::UploadDateFilter::parse(
-                            &upload_date,
-                        )?,
-                        duration: mh_plugin_youtube::search::DurationFilter::parse(&duration)?,
-                        kind: mh_plugin_youtube::search::KindFilter::parse(&kind)?,
-                        features: mh_plugin_youtube::search::SearchFeature::parse_list(&features)?,
-                    },
-                    limit: Some(limit),
-                    continuation: continuation.clone(),
-                };
-                mh_plugin_youtube::search::search_youtube_with_options(
-                    &query,
-                    &options,
-                    &locale,
-                    host.as_ref(),
-                )
-                .await?
-            } else {
-                let mut page = dispatcher
-                    .search(&plugin, &query, continuation.as_deref())
-                    .await?;
-                page.items.truncate(limit);
-                page
+            let options = mh_types::SearchQueryOptions {
+                sort: Some(sort),
+                upload_date: Some(upload_date),
+                duration: Some(duration),
+                kind: Some(kind),
+                features: if features.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![features]
+                },
+                limit: Some(limit),
+                continuation: continuation.clone(),
             };
+            let mut page = dispatcher
+                .search_with_options(&plugin, &query, &options)
+                .await?;
             page.items.truncate(limit);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&page)?);
@@ -506,6 +492,7 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     rate_limit_bps,
                     live_poll_interval_ms: None,
                     live_max_duration_secs: live_duration,
+                    live_stall_timeout_secs: Some(120),
                 },
             );
             let output_is_template = output.to_string_lossy().contains("%(");
@@ -532,8 +519,6 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 audio_codec_pref: parsed_audio_pref,
                 video_codec_pref,
                 section: parsed_section,
-                locale,
-                client_matrix,
                 output: output_dir,
                 output_template,
                 sanitize,
@@ -556,8 +541,6 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 run_batch_file_download(
                     &dispatcher,
                     &downloader,
-                    &host,
-                    &po_provider,
                     batch_path,
                     effective_url.as_deref(),
                     &params,
@@ -576,8 +559,6 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     run_batch_download(
                         &dispatcher,
                         &downloader,
-                        &host,
-                        &po_provider,
                         &target_url,
                         &params,
                         playlist_items.as_deref(),
@@ -594,8 +575,6 @@ async fn run_async(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     let outcome = download_single_video(
                         &dispatcher,
                         &downloader,
-                        &host,
-                        &po_provider,
                         &target_url,
                         &params,
                         &archive,

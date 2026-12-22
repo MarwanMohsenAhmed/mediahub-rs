@@ -5,7 +5,7 @@
 
 <!-- Animated Typing Subtitle -->
 <a href="https://github.com/MarwanMohsenAhmed/mediahub-rs">
-  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&amp;weight=600&amp;size=19&amp;duration=2600&amp;pause=900&amp;color=0EA5E9&amp;center=true&amp;vCenter=true&amp;width=780&amp;lines=3.5ms+cold+start.+10.24+MiB+Windows+binary.+Zero+Python.;One+tiny+typed+core.+One+plugin+per+site.;Direct-URL+InnerTube+extraction+with+full+provenance.;Benchmarked+head-to-head+against+yt-dlp+%E2%80%94+wins+and+limits+public.;Built+for+weak+PCs+and+automation+first." alt="MediaHub-RS typing animation" />
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&amp;weight=600&amp;size=19&amp;duration=2600&amp;pause=900&amp;color=0EA5E9&amp;center=true&amp;vCenter=true&amp;width=780&amp;lines=3.5ms+cold+start.+8.48+MiB+Linux+binary.+Zero+Python.;One+tiny+typed+core.+One+plugin+per+site.;Direct-URL+InnerTube+extraction+with+full+provenance.;Benchmarked+head-to-head+against+yt-dlp+%E2%80%94+wins+and+limits+public.;Built+for+weak+PCs+and+automation+first." alt="MediaHub-RS typing animation" />
 </a>
 
 <br />
@@ -16,9 +16,8 @@
     <img src="https://img.shields.io/github/actions/workflow/status/MarwanMohsenAhmed/mediahub-rs/ci.yml?style=for-the-badge&amp;logo=githubactions&amp;logoColor=white&amp;label=CI%20Win%20%2B%20Linux" alt="CI Status" />
   </a>
   <img src="https://img.shields.io/badge/Release-v0.2.0--beta.2-f59e0b?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="v0.2.0-beta.2" />
-  <img src="https://img.shields.io/badge/Beta%20Gauntlet-98%2F100%20zero%20hard%20fails-22c55e?style=for-the-badge&amp;logo=speedtest&amp;logoColor=white" alt="Beta Final Gauntlet Score" />
   <img src="https://img.shields.io/badge/Cold%20Start-3.5ms%20p50-22c55e?style=for-the-badge&amp;logo=lightning&amp;logoColor=white" alt="Cold Start 3.5ms p50" />
-  <img src="https://img.shields.io/badge/Binary-10.24%20MiB%20Win%20Single%20File-0ea5e9?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="10.24 MiB Windows Binary" />
+  <img src="https://img.shields.io/badge/Binary-8.48%20MiB%20Linux%20Single%20File-0ea5e9?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="8.48 MiB Linux Binary" />
 </p>
 
 <!-- Stack & Quality Badges -->
@@ -26,7 +25,7 @@
   <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Async-Tokio-000000?style=for-the-badge&amp;logo=tokio&amp;logoColor=white" alt="Tokio" />
   <img src="https://img.shields.io/badge/TLS-Rustls%20(No%20OpenSSL)-22c55e?style=for-the-badge&amp;logo=letsencrypt&amp;logoColor=white" alt="Rustls" />
-  <img src="https://img.shields.io/badge/Tests-207%2F207%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="207/207 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-206%20Linux%20%7C%20208%20Win%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="206 Linux / 208 Windows Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="MIT License" />
 </p>
 
@@ -50,12 +49,12 @@
 
 <div align="center">
 
-| Cold Start (`p50`, Linux) | Info Latency (`p50`) | Release Binary | Beta Gauntlet Score | Test Suite |
+| Cold Start (`p50`, Linux) | Info Latency (`p50`) | Release Binary (Linux x86_64) | Native Muxing | Test Suite |
 | :---: | :---: | :---: | :---: | :---: |
-| **`3.5 ms`** | **`1.58 s`** | **`10.24 MiB`** | **`98 / 100`** | **`207 / 207`** |
-| `2 ms` min · zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` + bundled SQLite | zero hard fails | passing · zero hard fails |
+| **`~3.5 ms`** | **`1.58 s`** | **`8.48 MiB`** | **MP4/fMP4 + WebM** | **`206` Linux · `208` Win** |
+| zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` + bundled SQLite | pure Rust (`mh-mux`) | default features (`+8` w/ `js-decipher`) |
 
-Cold start and info latency were measured on Linux x86_64. Release binary size (`10.24 MiB`) is the Windows x86_64 build (includes bundled SQLite for browser-cookie import and embedded QuickJS for player-JS deciphering); Windows process startup is also slower (~30 ms) because of PE loading and Defender scanning.
+Cold start, release binary size (`8.48 MiB` / `8,890,416 B` stripped Linux x86_64), and default workspace tests (`206` passed on Linux; Windows adds `2` DPAPI browser-cookie tests for `208` total) are measured on the current tree with default features (experimental QuickJS deciphering is opt-in via `--features js-decipher`). Windows PE startup is slower (~30 ms) due to PE loading and Defender scanning.
 
 </div>
 
@@ -68,7 +67,7 @@ Cold start and info latency were measured on Linux x86_64. Release binary size (
 >
 > **Reliability architecture hardening (post-beta.2, on `main`).** Download resume is now keyed on a stable content identity (`MediaFormat::resume_key` + `.part.meta` v3) instead of the signed URL, so a 403/410 URL refresh or CDN host rotation preserves the chunk bitmap and byte offset; data is flushed before the bitmap marks a chunk complete; single-stream downloads retry from the persisted offset. All streaming requests (ranges, single-stream, HLS playlists/fragments, subtitles) go through one validated `NetClient::stream_get` policy enforcing initial-URL SSRF checks, per-source cookie scoping (subtitles included), and bounded response bodies. Media/API URLs are redacted in logs (no `expire`/`sig`/`ip`/`pot` query strings).
 >
-> **yt-dlp compatibility additions (on `main`).** `-f` accepts yt-dlp selector expressions (`bestvideo[height<=720]+bestaudio/best`, filters, `all`, `id+id`) and `-S/--format-sort`; `--cookies-from-browser chrome|edge|brave|firefox[:profile]` imports browser cookies (Firefox SQLite + Chromium Windows DPAPI v10; v20 App-Bound skipped with an actionable error); `mh search` supports `--sort`, `--upload-date`, `--duration`, `--type`, `--features` with multi-page pagination honoring `--limit` and enriched cards (views/duration/channel/live/Shorts); encrypted HLS `AES-128-CBC` streams decrypt natively (SAMPLE-AES stays typed `Unavailable`); output templates (`-o "%(title)s [%(id)s].%(ext)s"`), `--print`, `--simulate`/`--skip-download`, `--write-info-json`, `--write-thumbnail`, `--write-description`, `--restrict-filenames`, `--windows-filenames`, `--trim-filenames`; resumable HLS fragment staging across interrupted runs; `--proxy`, `--socket-timeout`, `--retries`, `--limit-rate`, `--sleep-interval` network/pacing controls; and an embedded QuickJS player-JS signature/`nsig` solver (memory- and time-limited, no external JS runtime) wired into cipher-only format extraction. A scheduled live canary workflow (`.github/workflows/canary.yml`) exercises extraction, search, simulate, and a tiny download daily. `mh update --sync-clients`/`--clients-only` verifies a detached Ed25519 signature (`<matrix-url>.sig`, pinned release key or `MEDIAHUB_CLIENTS_PUBKEY`) before parsing or saving a remote client matrix; unsigned matrices are refused unless `--allow-unsigned-clients` is passed. Live HLS media playlists (no `#EXT-X-ENDLIST`) are recorded continuously with per-segment deduplication until the stream ends, Ctrl-C, or `--live-duration <SECS>`. Adaptive WebM video + Opus audio merges and non-fragmented MP4/M4A video + audio merges use a new pure-Rust `mh-mux` crate (streaming EBML parser/writer, ISO-BMFF box parser/writer with sample-table rewriting and faststart `moov` placement) so common WebM and MP4 merges work without `ffmpeg`; unsupported layouts (fragmented MP4, encrypted sample tables, laced WebM) fall back to `ffmpeg` automatically. PO-token bindings are context-aware: player `serviceIntegrityDimensions.poToken` requests bind to `visitorData` (falling back to video ID), while GVS URL `pot` tokens bind to the video ID, with separate disk-cache entries per context and refresh after `visitorData` re-bootstrap. Test suite: 207/207.
+> **yt-dlp compatibility additions (on `main`).** `-f` accepts yt-dlp selector expressions (`bestvideo[height<=720]+bestaudio/best`, filters, `all`, `id+id`) and `-S/--format-sort`; `--cookies-from-browser chrome|edge|brave|firefox[:profile]` imports browser cookies (Firefox SQLite + Chromium Windows DPAPI v10; v20 App-Bound skipped with an actionable error); `mh search` supports `--sort`, `--upload-date`, `--duration`, `--type`, `--features` with multi-page pagination honoring `--limit` and enriched cards (views/duration/channel/live/Shorts); encrypted HLS `AES-128-CBC` streams decrypt natively (SAMPLE-AES stays typed `Unavailable`); output templates (`-o "%(title)s [%(id)s].%(ext)s"`), `--print`, `--simulate`/`--skip-download`, `--write-info-json`, `--write-thumbnail`, `--write-description`, `--restrict-filenames`, `--windows-filenames`, `--trim-filenames`; resumable HLS fragment staging across interrupted runs; `--proxy`, `--socket-timeout`, `--retries`, `--limit-rate`, `--sleep-interval` network/pacing controls; and an **experimental, opt-in** QuickJS player-JS signature/`nsig` solver (`--features js-decipher`, off by default to avoid dead binary weight while current YouTube `player_es6` obfuscation breaks regex extraction). SSRF protection (`block_private_ips: true`) is enabled by default in `NetConfig`/`mh-cli`, with literal-loopback exemptions only for explicit user-configured local endpoints (`MH_PO_TOKEN_URL`, `--proxy`). A scheduled live canary workflow (`.github/workflows/canary.yml`) exercises extraction, search, simulate, and a tiny download daily. `mh update --sync-clients`/`--clients-only` verifies a detached Ed25519 signature (`<matrix-url>.sig`, pinned release key or `MEDIAHUB_CLIENTS_PUBKEY`) whenever published; for the pinned official HTTPS URL when `.sig` is not yet published (HTTP 404), it syncs over HTTPS transport with an explicit notice (`--require-signed-clients` enforces strict Ed25519; custom `--matrix-url` always requires a signature unless `--allow-unsigned-clients` is passed). Live HLS media playlists (no `#EXT-X-ENDLIST`) record continuously with `#EXT-X-BYTERANGE` + `#EXT-X-MAP:BYTERANGE` support, strict HTTP `206 Partial Content` validation on ranged fetches, configurable stall timeout, and 403/410 URL refresh until `#EXT-X-ENDLIST`, Ctrl-C, or `--live-duration <SECS>`. Adaptive WebM video + Opus audio merges (with `Duration`, `Cues`, and `SeekHead` for seeking) and both non-fragmented and fragmented DASH MP4/M4A (`moof`/`trun`) video + audio merges use the pure-Rust `mh-mux` crate (writing faststart `ftyp`+`moov`+`mdat` MP4s without `ffmpeg`); encrypted streams, MKV, laced WebM, or transcode/clip/embed extras fall back to `ffmpeg` automatically. PO-token bindings follow the bgutil/YouTube protocol: `Player` (`serviceIntegrityDimensions.poToken`) binds to `video_id`, while `Gvs` (URL `pot`) binds to `visitorData` (uncached if `visitorData` is absent), with separate disk-cache entries per context and refresh after `visitorData` re-bootstrap. Test suite: 206 passing on Linux (208 on Windows; +8 with `--features js-decipher`).
 
 ---
 
@@ -79,7 +78,7 @@ Cold start and info latency were measured on Linux x86_64. Release binary size (
     <td width="50%" valign="top">
       <h3>⚡ Native Rust CLI (<code>mh</code>)</h3>
       <ul>
-        <li><code>3.5 ms</code> p50 cold start (<code>2 ms</code> min, Linux x86_64) and a single release binary (<code>10.24 MiB</code> Windows x86_64 w/ bundled SQLite + QuickJS; <code>5.19 MiB</code> prior Alpha Linux x86_64).</li>
+        <li><code>~3.5 ms</code> p50 cold start (Linux x86_64) and a single <code>8.48 MiB</code> (<code>8,890,416 B</code>) default Linux x86_64 release binary (<code>rustls</code> + bundled SQLite; optional <code>--features js-decipher</code> adds embedded QuickJS).</li>
         <li>Zero Python runtime and zero OpenSSL dependency (<code>rustls</code>, with <code>SSL_CERT_FILE</code> support).</li>
         <li>Clean <code>--json</code> output on <code>stdout</code> for <code>info</code>, <code>formats</code>, <code>search</code>, <code>browse</code>, and <code>download</code> with all logs and progress routed strictly to <code>stderr</code>.</li>
         <li>Accepts full URLs, schemeless URLs (<code>youtube.com/watch?v=...</code>), and bare 11-character YouTube video IDs—including IDs that start with a dash.</li>
@@ -144,11 +143,11 @@ Cold start and info latency were measured on Linux x86_64. Release binary size (
 | # | Scope | Current Limit |
 | :---: | :--- | :--- |
 | **1** | **Site Coverage** | **YouTube only** currently (other sites arrive once the plugin contract stabilizes). |
-| **2** | **JS Decipher & SABR** | **SABR is not supported yet**: SABR-only responses return a typed `SabrRequired` error. Cipher-only formats are solved with an embedded QuickJS signature/`nsig` solver (no external Node/Deno/Python runtime); if player-JS extraction fails, formats return a typed `DecipherRequired` error. |
-| **3** | **PO-Token Generation** | **No built-in PO-token generator**: on heavily flagged datacenter/VPN IPs, YouTube may require a Proof-of-Origin token (`PoTokenRequired`). `mh` ships a pluggable `PoTokenProvider` (static `--po-token` and `bgutil`-compatible HTTP provider) with context-aware cache keys/bindings (player token bound to `visitorData`, GVS token bound to video ID); a real provider is still required on flagged IPs. |
+| **2** | **JS Decipher & SABR** | **SABR is not supported yet** (`SabrRequired`). **Player-JS deciphering is off by default**: current YouTube `player_es6` obfuscation breaks regex-based extraction, so QuickJS deciphering is opt-in (`--features js-decipher`) and experimental. Default builds rely on JS-less InnerTube clients (`VISIONOS`, `IOS_PRODUCER`, `TVHTML5`) and return a typed `DecipherRequired` error on cipher-only formats. |
+| **3** | **PO-Token Generation** | **No built-in PO-token generator**: on heavily flagged datacenter/VPN IPs, YouTube may require a Proof-of-Origin token (`PoTokenRequired`). `mh` ships a pluggable `PoTokenProvider` (static `--po-token` and `bgutil`-compatible HTTP provider) with bgutil-compatible context bindings (`Player` bound to `video_id`, `Gvs` bound to `visitorData`); a real provider is still required on flagged IPs. |
 | **4** | **Restricted Content** | **Age-restricted / private / members-only videos** require cookies (`--cookies cookies.txt` or `--cookies-from-browser chrome|edge|brave|firefox[:profile]`, used only on cookie-capable clients). |
 | **5** | **Live & Encrypted HLS** | **Live HLS is recorded continuously** for single media playlists: `mh` polls the playlist, appends newly published segments in order (deduplicated by media sequence), and finalizes on `#EXT-X-ENDLIST`, Ctrl-C, or `--live-duration <SECS>`; live streams with demuxed audio renditions are not supported yet. `#EXT-X-KEY:METHOD=AES-128` streams are decrypted natively; `SAMPLE-AES`/other methods return a typed `Unavailable` error. |
-| **6** | **Adaptive Muxing** | **`ffmpeg` required in `PATH`** for MKV output and transcode/clip/embed extras; **WebM video + WebM audio and non-fragmented MP4/M4A video + audio copy-merge natively in Rust** (new `mh-mux` crate, no `ffmpeg`; automatic fallback to `ffmpeg` for fragmented MP4, encrypted sample tables, or laced WebM). Progressive and audio-only streams work without `ffmpeg`. |
+| **6** | **Adaptive Muxing** | **`ffmpeg` required in `PATH`** for MKV output and transcode/clip/embed extras; **WebM video + WebM audio (with `Duration`, `Cues`, and `SeekHead`) and MP4/M4A video + audio (including fragmented DASH `moof`/`trun` streams) copy-merge natively in Rust** (`mh-mux` crate, no `ffmpeg`; automatic fallback to `ffmpeg` for encrypted streams or laced WebM). Progressive and audio-only streams work without `ffmpeg`. |
 | **7** | **Frozen Components** | **Desktop Launcher GUI & WASM plugin host are frozen** until Phase 1 exit gates are re-verified on a fresh harsh test. |
 
 ---
@@ -322,7 +321,7 @@ mh --cookies-from-browser chrome:Default download dQw4w9WgXcQ 1080p -o downloads
 | Alpha Harsh Rubric | 82 | **89** | 88 | 86 *(+Deno 83)* | not re-run |
 | Original Harsh Protocol (trend only: `44 → 78 → 85 → 84`) | 85 | — | 84 | 70 *(~76 +Deno)* | not re-run |
 
-Zero hard fails for `mh` in every Alpha.3 run and in the Beta Final Gauntlet (no silent corruption, no stdout pollution, no panic, no hang, no path traversal). Alpha.3 beats `yt-dlp` no-JS on all three Alpha rubrics. The Alpha.4 candidate's full three-harness rerun was aborted on a rate-limited network (ASR timedtext HTTP 429, info p50 gate not met in that environment), so Alpha.3 remains the last verified score on the older rubrics; Beta was scored on the new **Beta Final Gauntlet** rubric (daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10; gate ≥88, zero hard fails; measured at `cbdfc16` with 93/93 pre-run tests). The rubrics are **not** interchangeable. Post-`cbdfc16` reliability fixes bring the test suite to 207/207; the live gauntlet was not re-run after those fixes.
+Zero hard fails for `mh` in every Alpha.3 run and in the Beta Final Gauntlet (no silent corruption, no stdout pollution, no panic, no hang, no path traversal). Alpha.3 beats `yt-dlp` no-JS on all three Alpha rubrics. The Alpha.4 candidate's full three-harness rerun was aborted on a rate-limited network (ASR timedtext HTTP 429, info p50 gate not met in that environment), so Alpha.3 remains the last verified score on the older rubrics; Beta was scored on the new **Beta Final Gauntlet** rubric (daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10; gate ≥88, zero hard fails; measured at `cbdfc16` with 93/93 pre-run tests). The rubrics are **not** interchangeable. Post-`cbdfc16` architectural and security fixes bring the default test suite to 206 passing on Linux (208 on Windows; 214 with `--features js-decipher`); the live gauntlet was not re-run on the current tree, so the historical 98/100 score applies strictly to `cbdfc16`.
 
 ### Alpha Harsh Rubric Detail (Alpha.1 Run) — `mh` Alpha.1 **82** vs `yt-dlp` no-JS **86** / +Deno **83**
 
@@ -358,7 +357,7 @@ Alpha.2 improved this rubric to **89** and Alpha.3 scored **88** (search overlap
     <td width="50%" valign="top">
       <h4>✅ Verified Highlights (Alpha.1–Alpha.3)</h4>
       <ul>
-        <li><strong>Speed &amp; footprint:</strong> Cold start <strong><code>3.5 ms</code> p50</strong> (<code>2 ms</code> min) vs <code>954 ms</code>; info latency <strong><code>1.58 s</code> p50</strong> (alpha) / <strong><code>1.83 s</code> p50</strong> (old protocol) vs <code>yt-dlp</code> <code>4.86 s</code>; offline fast-fail <strong><code>0.21 s</code></strong>; prior Alpha release binary <strong><code>5.19 MiB</code></strong> (Linux x86_64; current Windows x86_64 build is <code>10.24 MiB</code>).</li>
+        <li><strong>Speed &amp; footprint:</strong> Cold start <strong><code>3.5 ms</code> p50</strong> (<code>2 ms</code> min) vs <code>954 ms</code>; info latency <strong><code>1.58 s</code> p50</strong> (alpha) / <strong><code>1.83 s</code> p50</strong> (old protocol) vs <code>yt-dlp</code> <code>4.86 s</code>; offline fast-fail <strong><code>0.21 s</code></strong>; current default Linux x86_64 release binary is <strong><code>8.48 MiB</code></strong> (<code>8,890,416 B</code>, without QuickJS).</li>
         <li><strong>Downloads:</strong> 360p + subtitles valid <code>11.8 MB</code> MKV + <code>en.vtt</code>; byte-gated resume kill → exact <code>84,319,649 B</code> valid 1080p (<code>h264+opus</code>).</li>
       </ul>
     </td>
@@ -427,7 +426,7 @@ flowchart TB
 | `mh-types` | SitePlugin · HostServices · PluginError · Subtitles · Chapters |
 | `mh-plugin-youtube` | 2026 InnerTube matrix · Parallel HLS + `/next` chapters · Captions · Search |
 | `mh-dl` | Content-keyed `.part` v3 resume · `sync_data` before bitmap commit · Content-Range check · HLS fMP4/`#EXT-X-BYTERANGE`/live · Subs · Atomic `ffmpeg` + native mux |
-| `mh-mux` | Pure-Rust zero-dependency WebM (EBML) &amp; MP4/M4A (ISO-BMFF faststart) copy-merger with automatic `ffmpeg` fallback |
+| `mh-mux` | Pure-Rust zero-dependency WebM (EBML w/ `Duration`, `Cues`, `SeekHead`) &amp; MP4/fMP4 (`moof`/`trun` → faststart ISO-BMFF) copy-merger with automatic `ffmpeg` fallback |
 | `mh-net` | `reqwest` + `rustls` + `SSL_CERT_FILE` · Validated streaming policy (`stream_get`: SSRF + cookie scoping + bounded bodies) · Redacted URL logs · Capped `Retry-After` |
 | `mh-cache` | Disk KV cache with SHA-256 keys & TTL |
 

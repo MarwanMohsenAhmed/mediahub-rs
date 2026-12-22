@@ -162,7 +162,10 @@ Second <00:01:03.000>line
 #[tokio::test]
 async fn rejects_zero_byte_download_without_committing() -> Result<(), Box<dyn std::error::Error>> {
     let url = spawn_mock_http_server(Vec::new(), 4)?;
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -188,7 +191,10 @@ async fn rejects_zero_byte_download_without_committing() -> Result<(), Box<dyn s
 async fn resumes_single_stream_from_existing_part_file() -> Result<(), Box<dyn std::error::Error>> {
     let payload = fake_mp4_payload(4096);
     let url = spawn_mock_http_server(payload.clone(), 4)?;
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -216,7 +222,10 @@ async fn resumes_single_stream_from_existing_part_file() -> Result<(), Box<dyn s
 async fn resumes_concurrent_ranges_from_part_meta() -> Result<(), Box<dyn std::error::Error>> {
     let payload = fake_mp4_payload(256 * 1024);
     let url = spawn_mock_http_server(payload.clone(), 6)?;
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -275,7 +284,10 @@ async fn rejects_mismatched_content_range_on_206() -> Result<(), Box<dyn std::er
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -333,7 +345,10 @@ async fn preserves_part_and_meta_on_transient_range_error_and_retries_503(
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -448,7 +463,10 @@ async fn downloads_hls_media_playlist_and_cleans_up_fragments(
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -517,7 +535,10 @@ async fn downloads_fmp4_hls_with_init_segment() -> Result<(), Box<dyn std::error
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -559,7 +580,10 @@ async fn rejects_encrypted_hls_playlist_with_typed_error() -> Result<(), Box<dyn
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -632,6 +656,7 @@ async fn cookieless_format_does_not_leak_cookie_jar_headers(
 
     let net = NetClient::new(NetConfig {
         cookies: mh_net::CookieJar::from_netscape_str("# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t2147483647\tSID\tSECRET_SESSION\n"),
+        block_private_ips: false,
         ..NetConfig::default()
     })?;
     let dl = Downloader::new(
@@ -714,7 +739,10 @@ async fn retries_subtitle_503_and_skips_empty_srt_output() -> Result<(), Box<dyn
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -764,7 +792,10 @@ async fn skips_already_complete_progressive_file_on_resume(
     let dest = dir.join("already_done.mp4");
     fs::write(&dest, &payload).await?;
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -871,7 +902,10 @@ async fn subtitle_429_retries_and_surfaces_warning_when_exhausted(
 
     let dir = std::env::temp_dir().join(format!("mh-dl-sub429-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir).await;
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -996,7 +1030,10 @@ async fn range_chunk_resumes_remaining_subrange_after_mid_body_reset(
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -1127,7 +1164,10 @@ async fn url_refreshes_on_403_mid_download_and_resumes_part(
         calls: Arc::clone(&refresh_calls),
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -1241,7 +1281,10 @@ async fn resumes_across_rotated_url_when_resume_key_matches(
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -1356,7 +1399,10 @@ async fn single_stream_retries_from_byte_offset_after_mid_body_reset(
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -1478,7 +1524,10 @@ async fn subtitle_falls_back_to_json3_when_vtt_returns_empty(
         }
     });
 
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -1548,6 +1597,7 @@ async fn subtitle_requests_respect_track_cookie_policy() -> Result<(), Box<dyn s
     let cookies = CookieJar::from_netscape_str("127.0.0.1\tFALSE\t/\tFALSE\t0\tSID\tsecret\n");
     let net = NetClient::new(NetConfig {
         cookies,
+        block_private_ips: false,
         ..NetConfig::default()
     })?;
     let dl = Downloader::new(
@@ -1623,6 +1673,7 @@ async fn subtitle_body_size_cap_rejects_oversized_response(
 
     let net = NetClient::new(NetConfig {
         max_response_bytes: 1024,
+        block_private_ips: false,
         ..NetConfig::default()
     })?;
     let dl = Downloader::new(
@@ -1660,7 +1711,10 @@ async fn subtitle_body_size_cap_rejects_oversized_response(
 #[tokio::test]
 async fn rejects_link_local_and_metadata_initial_urls_on_all_stream_paths(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let net = NetClient::new(NetConfig::default())?;
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
     let dl = Downloader::new(
         net,
         DownloadOptions {
@@ -1729,5 +1783,97 @@ async fn rejects_link_local_and_metadata_initial_urls_on_all_stream_paths(
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleans_up_temp_video_and_audio_streams_when_mux_fails() -> PluginResult<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| PluginError::Other(e.to_string()))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| PluginError::Other(e.to_string()))?;
+
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mh-dl-mux-cleanup-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    tokio::fs::create_dir_all(&tmp_dir)
+        .await
+        .map_err(|e| PluginError::Other(e.to_string()))?;
+
+    let net = NetClient::new(NetConfig {
+        block_private_ips: false,
+        ..NetConfig::default()
+    })?;
+    let opts = DownloadOptions {
+        ffmpeg_bin: "/nonexistent/ffmpeg-binary-for-test".to_string(),
+        ..DownloadOptions::default()
+    };
+    let dl = Downloader::new(net, opts);
+
+    let mut video = make_test_format(format!("http://{addr}/133.mp4"), None);
+    video.format_id = "133".to_string();
+    video.has_audio = false;
+    video.audio_codec = None;
+
+    let mut audio = make_test_format(format!("http://{addr}/140.m4a"), None);
+    audio.format_id = "140".to_string();
+    audio.container = "m4a".to_string();
+    audio.has_video = false;
+    audio.video_codec = None;
+
+    let selected = mh_core::SelectedStream::VideoAndAudio {
+        video: Box::new(video),
+        audio: Box::new(audio),
+    };
+    let extras = crate::mux::MuxExtras {
+        merge_format: crate::mux::MergeFormat::Mkv,
+        ..crate::mux::MuxExtras::default()
+    };
+    let res = dl
+        .download_selected_with_refresher(&selected, &tmp_dir, "clip", &extras, None, None, None)
+        .await;
+    assert!(res.is_err(), "mux with nonexistent ffmpeg must fail");
+    assert!(
+        !tmp_dir.join("clip.video.mp4").exists(),
+        "temp video stream must be cleaned up on mux failure"
+    );
+    assert!(
+        !tmp_dir.join("clip.audio.m4a").exists(),
+        "temp audio stream must be cleaned up on mux failure"
+    );
+    assert!(
+        !tmp_dir.join("clip.mkv").exists(),
+        "partial final mux output must not remain on failure"
+    );
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     Ok(())
 }

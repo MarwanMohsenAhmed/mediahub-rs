@@ -92,8 +92,11 @@ pub struct DownloadOptions {
     /// (`None` derives it from `#EXT-X-TARGETDURATION`, clamped to 1–15 s).
     pub live_poll_interval_ms: Option<u64>,
     /// Optional maximum live recording duration in seconds (`None` records until
-    /// `#EXT-X-ENDLIST` or Ctrl-C).
+    /// `#EXT-X-ENDLIST`, stall timeout, or Ctrl-C).
     pub live_max_duration_secs: Option<u64>,
+    /// Optional stall timeout in seconds for live HLS playlists when no new segments
+    /// arrive across consecutive polls (default: `Some(120)`).
+    pub live_stall_timeout_secs: Option<u64>,
 }
 
 impl Default for DownloadOptions {
@@ -107,6 +110,7 @@ impl Default for DownloadOptions {
             rate_limit_bps: None,
             live_poll_interval_ms: None,
             live_max_duration_secs: None,
+            live_stall_timeout_secs: Some(120),
         }
     }
 }
@@ -442,18 +446,26 @@ impl Downloader {
                 }
 
                 emit_phase(&progress_tx, "mux", DownloadPhase::Muxing, 0, None);
-                mux_video_audio_with_extras(
-                    &self.options.ffmpeg_bin,
-                    &video_tmp,
-                    &audio_tmp,
-                    &final_path,
-                    extras,
-                    duration_secs,
-                )
-                .await?;
-                verify_file_integrity(&final_path, None, final_ext).await?;
+                let mux_result = async {
+                    mux_video_audio_with_extras(
+                        &self.options.ffmpeg_bin,
+                        &video_tmp,
+                        &audio_tmp,
+                        &final_path,
+                        extras,
+                        duration_secs,
+                    )
+                    .await?;
+                    verify_file_integrity(&final_path, None, final_ext).await?;
+                    Ok::<(), PluginError>(())
+                }
+                .await;
                 let _ = fs::remove_file(&video_tmp).await;
                 let _ = fs::remove_file(&audio_tmp).await;
+                if let Err(err) = mux_result {
+                    let _ = fs::remove_file(&final_path).await;
+                    return Err(err);
+                }
                 emit_phase(&progress_tx, "mux", DownloadPhase::Finished, 0, None);
                 Ok(final_path)
             }
@@ -485,7 +497,7 @@ impl Downloader {
     ) -> PluginResult<PathBuf> {
         if format.is_hls {
             return self
-                .download_hls_format(format, dest_path, label, progress_tx)
+                .download_hls_format(format, dest_path, label, refresher, progress_tx)
                 .await;
         }
 
