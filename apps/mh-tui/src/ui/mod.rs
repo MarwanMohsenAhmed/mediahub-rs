@@ -4,6 +4,7 @@ mod info;
 mod queue;
 mod search;
 mod settings;
+mod sq;
 
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -11,15 +12,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{AppState, InputMode, Modal, Tab};
+use crate::app::{AppState, InputMode, Modal, MouseAction, Tab};
 use crate::theme::Theme;
 
 /// Renders the entire TUI frame and updates mouse hit-test regions in `state.regions`.
 pub fn draw(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
-    state.regions.tab_rects.clear();
-    state.regions.list_area = None;
-    state.regions.list_row_height = 1;
-    state.regions.list_offset = 0;
+    state.regions.clear();
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -35,14 +33,16 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
     match state.tab {
         Tab::Search => search::draw(frame, chunks[1], state, theme),
         Tab::Info => info::draw(frame, chunks[1], state, theme),
+        Tab::Sq => sq::draw(frame, chunks[1], state, theme),
         Tab::Queue => queue::draw(frame, chunks[1], state, theme),
         Tab::Settings => settings::draw(frame, chunks[1], state, theme),
     }
 
     draw_footer(frame, chunks[2], state, theme);
 
-    if let Some(modal) = &state.modal {
-        draw_modal(frame, modal, theme);
+    if let Some(modal) = state.modal.clone() {
+        let modal_area = draw_modal(frame, &modal, theme);
+        state.regions.modal_area = Some(modal_area);
     }
 }
 
@@ -56,10 +56,13 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
     frame.render_widget(block, area);
 
     let active_dl = state.active_download_count();
+    let sq_count = state.sq.len();
     let mut x = inner.x;
     for tab in Tab::ALL {
         let label = if tab == Tab::Queue && active_dl > 0 {
             format!(" {} ({active_dl}) ", tab.label())
+        } else if tab == Tab::Sq && sq_count > 0 {
+            format!(" {} ({sq_count}) ", tab.label())
         } else {
             format!(" {} ", tab.label())
         };
@@ -77,7 +80,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
             Style::default().fg(theme.fg_muted)
         };
         frame.render_widget(Paragraph::new(label).style(style), rect);
-        state.regions.tab_rects.push((tab, rect));
+        state.regions.push_button(rect, MouseAction::SwitchTab(tab));
         x = x.saturating_add(width + 1);
     }
 
@@ -102,24 +105,29 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
     }
 }
 
-fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn draw_footer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     let hint = match state.tab {
         Tab::Search => {
             if state.input_mode == InputMode::Editing {
-                "Enter: Search/Open URL/Browse  Esc: Normal  Tab: Switch tab"
+                "Enter: Go  Ctrl-Z/Y: Undo/Redo  Ctrl-U: Clear  Ctrl-W: Del word  Up/Down: History  Esc: Normal"
             } else {
-                "/: Input  j/k: Move  Enter: Open  Space: Mark  d: Queue  n: More  s/t/l: Filters  ?: Help  q: Quit"
+                "/: Input  a: All  S/Shift-D: +SQ  s/u/t/l: Filters  n: More  p: Preview  ?: Help  q: Quit"
             }
         }
         Tab::Info => {
-            "j/k: Move  Space: Pair V/A  b: Best  7: 720p  3: 360p  a: Audio  d: Download  ?: Help  q: Quit"
+            "Esc/Back: Search  Space: Pair V/A  b/7/3/a/d: Download  S/Shift-D: +SQ  ?: Help  q: Quit"
         }
-        Tab::Queue => "j/k: Move  r: Retry  x: Cancel/Remove  c: Clear finished  ?: Help  q: Quit",
+        Tab::Sq => {
+            "Enter/S: Start Queue  m: Mode  J/K: Reorder  +/-: Format  i: Info  x: Remove  ?: Help  q: Quit"
+        }
+        Tab::Queue => {
+            "Dbl-click: Retry  R-click: Cancel/Remove  r: Retry  x: Cancel  c: Clear  ?: Help  q: Quit"
+        }
         Tab::Settings => {
             if state.input_mode == InputMode::Editing {
                 "Enter: Save  Esc: Cancel"
             } else {
-                "j/k: Move  h/l or Space: Change  Enter: Edit text  ?: Help  q: Quit"
+                "Click/Dbl-click: Edit/Cycle  R-click: Prev  h/l or Space: Change  ?: Help  q: Quit"
             }
         }
     };
@@ -141,14 +149,24 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         ))
     };
 
+    let hint_text = format!(" {hint}");
+    if let Some(pos) = hint_text.find("?: Help") {
+        let rect = Rect::new(area.x + pos as u16, area.y + 1, "?: Help".len() as u16, 1);
+        state.regions.push_button(rect, MouseAction::ToggleHelp);
+    }
+    if let Some(pos) = hint_text.find("q: Quit") {
+        let rect = Rect::new(area.x + pos as u16, area.y + 1, "q: Quit".len() as u16, 1);
+        state.regions.push_button(rect, MouseAction::Quit);
+    }
+
     let lines = vec![
         status_line,
-        Line::from(Span::styled(format!(" {hint}"), theme.muted_style())),
+        Line::from(Span::styled(hint_text, theme.muted_style())),
     ];
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_modal(frame: &mut Frame, modal: &Modal, theme: &Theme) {
+fn draw_modal(frame: &mut Frame, modal: &Modal, theme: &Theme) -> Rect {
     let area = centered_rect(72, 62, frame.area());
     frame.render_widget(Clear, area);
 
@@ -161,23 +179,38 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, theme: &Theme) {
                 .title(Span::styled(" Help & Keybindings ", theme.title_style()));
             let lines = vec![
                 Line::from(Span::styled("Global", Style::default().fg(theme.info).add_modifier(Modifier::BOLD))),
-                Line::from("  1-4 / Tab / Shift-Tab   Switch tabs (mouse click supported)"),
+                Line::from("  1-5 / Tab / Shift-Tab   Switch tabs (mouse click supported)"),
                 Line::from("  ?                       Toggle this help overlay"),
                 Line::from("  q / Ctrl-C              Quit (press Esc to close overlays)"),
                 Line::from(""),
                 Line::from(Span::styled("Search / URL / Browse", Style::default().fg(theme.info).add_modifier(Modifier::BOLD))),
                 Line::from("  /                       Focus input bar (search query, video URL/ID, or channel/playlist)"),
-                Line::from("  s / t / l               Cycle sort, type, duration filters"),
-                Line::from("  Space / d / n           Mark items / queue marked (or selected) / load next page"),
+                Line::from("  Ctrl-Z / Ctrl-Y         Undo / redo search input edits (Ctrl-U clear, Ctrl-W delete word)"),
+                Line::from("  Up / Down (editing)     Recall previous submitted search queries"),
+                Line::from("  Backspace / Alt-Left    Navigate back in Search/Browse history (Alt-Right forward)"),
+                Line::from("  s / u / t / l / r       Cycle sort, upload date, type, duration / reset filters"),
+                Line::from("  Space / a / S / d / n   Mark / select all / add to SQ / queue now / load more"),
+                Line::from("  p                       Toggle thumbnail preview side pane"),
                 Line::from(""),
                 Line::from(Span::styled("Info / Formats", Style::default().fg(theme.info).add_modifier(Modifier::BOLD))),
                 Line::from("  Space                   Pair/unpair video or audio track"),
-                Line::from("  b / 7 / 3 / a / d       Enqueue best / 720p / 360p / audio / paired selection"),
+                Line::from("  b / 7 / 3 / a / d / S   Enqueue best / 720p / 360p / audio / pair / add to SQ"),
+                Line::from(""),
+                Line::from(Span::styled("Setup Queue (SQ / Chain Install)", Style::default().fg(theme.info).add_modifier(Modifier::BOLD))),
+                Line::from("  Enter / S               Start all staged (video, format) jobs in Queue"),
+                Line::from("  m / Shift-J / Shift-K   Toggle 1-by-1 vs parallel / reorder videos"),
+                Line::from("  + / - / i / x / c       Add/remove format / inspect in Info / remove / clear"),
                 Line::from(""),
                 Line::from(Span::styled("Queue", Style::default().fg(theme.info).add_modifier(Modifier::BOLD))),
                 Line::from("  r / x / c               Retry failed (resumes .part) / cancel or remove / clear done"),
                 Line::from(""),
-                Line::from(Span::styled("Press Esc or ? to close", theme.muted_style())),
+                Line::from(Span::styled("Mouse", Style::default().fg(theme.info).add_modifier(Modifier::BOLD))),
+                Line::from("  Click                   Tabs, search box, filter chips, presets, queue buttons, footer"),
+                Line::from("  Checkbox / Dbl-click    Mark search rows / open video / retry failed / edit setting"),
+                Line::from("  Right-click             Quick-queue (Search) / pair (Info) / cancel (Queue) / prev (Settings)"),
+                Line::from("  Scroll wheel            Move selection up / down"),
+                Line::from(""),
+                Line::from(Span::styled("Press Esc, ?, or click outside to close", theme.muted_style())),
             ];
             frame.render_widget(
                 Paragraph::new(lines)
@@ -201,7 +234,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, theme: &Theme) {
                 Line::from(message.as_str()),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Press Esc or Enter to dismiss",
+                    "Press Esc, Enter, or click outside to dismiss",
                     theme.muted_style(),
                 )),
             ];
@@ -214,6 +247,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, theme: &Theme) {
             );
         }
     }
+    area
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

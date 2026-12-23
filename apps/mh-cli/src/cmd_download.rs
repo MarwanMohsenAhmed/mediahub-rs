@@ -1038,6 +1038,7 @@ mod tests {
             channel_id: None,
             duration_secs: Some(10),
             view_count: None,
+            like_count: None,
             upload_date: None,
             is_live: false,
             thumbnails: Vec::new(),

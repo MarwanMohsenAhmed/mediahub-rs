@@ -15,14 +15,13 @@ mod tests;
 
 pub use chapters::{
     apply_duration_to_chapters, parse_chapters_from_description, parse_chapters_from_next,
+    parse_like_count_from_next,
 };
 pub use formats::disambiguate_format_ids;
 pub use playability::classify_playability;
 pub use subtitles::parse_subtitles;
 
-use mh_types::{
-    Chapter, ExtractResult, HostServices, MediaFormat, MediaItem, PluginError, PluginResult,
-};
+use mh_types::{ExtractResult, HostServices, MediaFormat, MediaItem, PluginError, PluginResult};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,7 +35,7 @@ use crate::clients::{
 use crate::json_walk::{extract_thumbnails, walk, walk_bool, walk_str, walk_u64};
 use crate::po_token::{append_pot_param, PoTokenContext, PoTokenProvider};
 
-use chapters::fetch_next_chapters;
+use chapters::{fetch_next_metadata, NextMetadata};
 use formats::{expand_hls_manifest, parse_formats_with_solver};
 use playability::{error_precedence, pick_higher_precedence_error};
 
@@ -106,7 +105,7 @@ async fn extract_video_with_clients(
     let mut warnings = Vec::new();
     let mut failure_reasons = Vec::new();
     let mut best_error: Option<PluginError> = None;
-    let mut cached_next_chapters: Option<Vec<Chapter>> = None;
+    let mut cached_next_meta: Option<NextMetadata> = None;
 
     for (idx, client) in clients.iter().enumerate() {
         debug!(
@@ -128,9 +127,9 @@ async fn extract_video_with_clients(
                 host,
             );
             let next_fut =
-                fetch_next_chapters(&video_id, visitor_data.as_deref(), None, locale, host);
-            let (res, next_ch) = tokio::join!(player_fut, next_fut);
-            cached_next_chapters = next_ch;
+                fetch_next_metadata(&video_id, visitor_data.as_deref(), None, locale, host);
+            let (res, next_meta) = tokio::join!(player_fut, next_fut);
+            cached_next_meta = next_meta;
             res
         } else {
             fetch_with_client(
@@ -154,11 +153,14 @@ async fn extract_video_with_clients(
                             .await;
                     }
                 }
-                if !item.is_live {
-                    if let Some(mut next_ch) = cached_next_chapters.take() {
-                        apply_duration_to_chapters(&mut next_ch, item.duration_secs);
-                        if !next_ch.is_empty() {
-                            item.chapters = next_ch;
+                if let Some(mut next_meta) = cached_next_meta.take() {
+                    if item.like_count.is_none() {
+                        item.like_count = next_meta.like_count;
+                    }
+                    if !item.is_live {
+                        apply_duration_to_chapters(&mut next_meta.chapters, item.duration_secs);
+                        if !next_meta.chapters.is_empty() {
+                            item.chapters = next_meta.chapters;
                         }
                     }
                 }
@@ -669,6 +671,7 @@ async fn fetch_with_client(
         channel_id,
         duration_secs,
         view_count,
+        like_count: None,
         upload_date,
         is_live,
         thumbnails,

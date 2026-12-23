@@ -16,8 +16,7 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::app::{DownloadSpec, SettingsSnapshot};
 use crate::event::AppEvent;
-
-const SEARCH_PAGE_LIMIT: usize = 20;
+use crate::thumbs;
 
 /// Spawns a YouTube search request and forwards the result over `tx`.
 pub fn spawn_search(
@@ -110,19 +109,30 @@ pub fn spawn_extract(dispatcher: Arc<Dispatcher>, tx: mpsc::Sender<AppEvent>, ta
 
 pub fn build_search_options(
     sort: Option<String>,
+    upload_date: Option<String>,
     kind: Option<String>,
     duration: Option<String>,
     continuation: Option<String>,
 ) -> SearchQueryOptions {
     SearchQueryOptions {
         sort,
-        upload_date: None,
+        upload_date,
         duration,
         kind,
         features: Vec::new(),
-        limit: Some(SEARCH_PAGE_LIMIT),
+        // `None` fetches one full InnerTube page verbatim and preserves its continuation token
+        // so `[n] Load More` never disappears after 20 items.
+        limit: None,
         continuation,
     }
+}
+
+/// Spawns a background thumbnail fetch + decode request.
+pub fn spawn_fetch_thumbnail(net: NetClient, url: String, tx: mpsc::Sender<AppEvent>) {
+    tokio::spawn(async move {
+        let thumb = thumbs::fetch_thumbnail(&net, &url).await;
+        let _ = tx.send(AppEvent::ThumbLoaded { url, thumb }).await;
+    });
 }
 
 struct DispatcherUrlRefresher {
@@ -253,10 +263,7 @@ async fn run_download_job(
                         settings.audio_lang.as_deref(),
                         audio_pref,
                         video_pref,
-                    )
-                    .map_err(|err| PluginError::Unavailable {
-                        reason: err.to_string(),
-                    })?
+                    )?
                 }
             }
         }

@@ -6,15 +6,21 @@ use serde_json::{json, Value};
 use crate::clients::{LocaleConfig, WEB};
 use crate::json_walk::{walk_array, walk_text, walk_u64};
 
-/// Fetches chapter markers from InnerTube `/youtubei/v1/next` (`macroMarkersListRenderer`
-/// engagement panels and player-bar `chapterRenderer` markers) using `locale`.
-pub(crate) async fn fetch_next_chapters(
+/// Data extracted from a single InnerTube `/youtubei/v1/next` response.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NextMetadata {
+    pub chapters: Vec<Chapter>,
+    pub like_count: Option<u64>,
+}
+
+/// Fetches chapter markers and like count from InnerTube `/youtubei/v1/next` using `locale`.
+pub(crate) async fn fetch_next_metadata(
     video_id: &str,
     visitor_data: Option<&str>,
     duration_secs: Option<u64>,
     locale: &LocaleConfig,
     host: &dyn HostServices,
-) -> Option<Vec<Chapter>> {
+) -> Option<NextMetadata> {
     let payload = json!({
         "context": WEB.build_context_with_locale(visitor_data, locale),
         "videoId": video_id,
@@ -30,11 +36,142 @@ pub(crate) async fn fetch_next_chapters(
     }
     let root: Value = resp.json().ok()?;
     let chapters = parse_chapters_from_next(&root, duration_secs);
-    if chapters.is_empty() {
+    let like_count = parse_like_count_from_next(&root);
+    if chapters.is_empty() && like_count.is_none() {
         None
     } else {
-        Some(chapters)
+        Some(NextMetadata {
+            chapters,
+            like_count,
+        })
     }
+}
+
+/// Extracts like count from an InnerTube `/youtubei/v1/next` JSON payload.
+///
+/// Checks `likeButtonViewModel`, `segmentedLikeDislikeButtonViewModel`, and
+/// `segmentedLikeDislikeButtonRenderer` accessibility/title labels.
+pub fn parse_like_count_from_next(root: &Value) -> Option<u64> {
+    let results = walk_array(
+        root,
+        &[
+            "contents",
+            "twoColumnWatchNextResults",
+            "results",
+            "results",
+            "contents",
+        ],
+    )?;
+    for entry in results {
+        let Some(actions) = walk_array(
+            entry,
+            &[
+                "videoPrimaryInfoRenderer",
+                "videoActions",
+                "menuRenderer",
+                "topLevelButtons",
+            ],
+        ) else {
+            continue;
+        };
+        for btn in actions {
+            if let Some(count) = extract_like_from_button(btn) {
+                return Some(count);
+            }
+        }
+    }
+    None
+}
+
+fn extract_like_from_button(btn: &Value) -> Option<u64> {
+    let paths: &[&[&str]] = &[
+        &[
+            "segmentedLikeDislikeButtonViewModel",
+            "likeButtonViewModel",
+            "likeButtonViewModel",
+            "toggleButtonViewModel",
+            "toggleButtonViewModel",
+            "defaultButtonViewModel",
+            "buttonViewModel",
+            "accessibilityText",
+        ],
+        &[
+            "segmentedLikeDislikeButtonViewModel",
+            "likeButtonViewModel",
+            "likeButtonViewModel",
+            "toggleButtonViewModel",
+            "toggleButtonViewModel",
+            "defaultButtonViewModel",
+            "buttonViewModel",
+            "title",
+        ],
+        &[
+            "segmentedLikeDislikeButtonRenderer",
+            "likeButton",
+            "toggleButtonRenderer",
+            "defaultText",
+            "accessibility",
+            "accessibilityData",
+            "label",
+        ],
+        &[
+            "segmentedLikeDislikeButtonRenderer",
+            "likeButton",
+            "toggleButtonRenderer",
+            "defaultText",
+            "simpleText",
+        ],
+    ];
+    for path in paths {
+        let mut cur = btn;
+        for seg in *path {
+            cur = match cur.get(*seg) {
+                Some(v) => v,
+                None => {
+                    cur = &Value::Null;
+                    break;
+                }
+            };
+        }
+        if let Some(text) = cur.as_str() {
+            if let Some(n) = parse_like_text(text) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn parse_like_text(raw: &str) -> Option<u64> {
+    let lower = raw.trim().to_ascii_lowercase();
+    // Accessibility text examples:
+    // "like this video along with 12,345 other people"
+    // "I like this along with 1.2M other people"
+    // Short button titles: "12K", "1.4M", "342"
+    let token = lower
+        .split_whitespace()
+        .find(|w| w.chars().any(|c| c.is_ascii_digit()))?;
+    let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != ',');
+    if cleaned.is_empty() {
+        return None;
+    }
+    let last = cleaned.chars().last()?;
+    let (num_str, mult): (&str, f64) = match last {
+        'k' => (&cleaned[..cleaned.len() - 1], 1_000.0),
+        'm' => (&cleaned[..cleaned.len() - 1], 1_000_000.0),
+        'b' => (&cleaned[..cleaned.len() - 1], 1_000_000_000.0),
+        _ => (cleaned, 1.0),
+    };
+    let normalized = num_str.replace(',', "");
+    let val: f64 = normalized.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let scaled = val * mult;
+    if !scaled.is_finite() || scaled > u64::MAX as f64 {
+        return None;
+    }
+    Some(scaled.round() as u64)
 }
 
 /// Parses chapter markers from a `/youtubei/v1/next` JSON payload.

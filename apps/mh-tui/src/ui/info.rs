@@ -6,8 +6,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
 
-use crate::app::{format_bytes, format_duration, AppState};
+use crate::app::{format_bytes, format_compact_count, format_duration, AppState, MouseAction};
 use crate::theme::Theme;
+use crate::thumbs;
 
 pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     let block = Block::default()
@@ -41,10 +42,12 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         return;
     };
 
+    let show_thumb = !theme.ascii && area.width >= 88 && !result.item.thumbnails.is_empty();
+    let header_h = if show_thumb { 7 } else { 5 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),
+            Constraint::Length(header_h),
             Constraint::Length(1),
             Constraint::Min(5),
         ])
@@ -59,6 +62,14 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             "—".to_string()
         }
     });
+    let views_text = item
+        .view_count
+        .map(format_compact_count)
+        .unwrap_or_else(|| "—".to_string());
+    let likes_text = item
+        .like_count
+        .map(format_compact_count)
+        .unwrap_or_else(|| "—".to_string());
 
     let meta_lines = vec![
         Line::from(vec![
@@ -78,6 +89,17 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             ),
             Span::styled("   Duration: ", theme.muted_style()),
             Span::styled(dur_text, Style::default().fg(theme.fg_primary)),
+            Span::styled("   Date: ", theme.muted_style()),
+            Span::styled(
+                item.upload_date.as_deref().unwrap_or("—"),
+                Style::default().fg(theme.fg_primary),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" Views: ", theme.muted_style()),
+            Span::styled(views_text, Style::default().fg(theme.info)),
+            Span::styled("   Likes: ", theme.muted_style()),
+            Span::styled(likes_text, Style::default().fg(theme.success)),
             Span::styled("   Subs: ", theme.muted_style()),
             Span::styled(
                 item.subtitles.len().to_string(),
@@ -112,52 +134,100 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             ),
         ]),
     ];
-    frame.render_widget(
-        Paragraph::new(meta_lines)
-            .block(block)
-            .wrap(Wrap { trim: true }),
-        chunks[0],
-    );
+    let header_inner = block.inner(chunks[0]);
+    frame.render_widget(block, chunks[0]);
+    if show_thumb {
+        let hsplit = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(40), Constraint::Length(22)])
+            .split(header_inner);
+        frame.render_widget(
+            Paragraph::new(meta_lines).wrap(Wrap { trim: true }),
+            hsplit[0],
+        );
+        if let Some(url) = thumbs::pick_thumbnail_url(&item.thumbnails) {
+            match state.thumbs.get(url) {
+                Some(Some(cached)) => {
+                    let lines = cached.render_half_blocks(hsplit[1].width, hsplit[1].height);
+                    frame.render_widget(Paragraph::new(lines), hsplit[1]);
+                }
+                Some(None) => {
+                    frame.render_widget(
+                        Paragraph::new("[no preview]").style(theme.muted_style()),
+                        hsplit[1],
+                    );
+                }
+                None => {
+                    frame.render_widget(
+                        Paragraph::new("loading thumb...").style(theme.muted_style()),
+                        hsplit[1],
+                    );
+                }
+            }
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(meta_lines).wrap(Wrap { trim: true }),
+            header_inner,
+        );
+    }
 
-    let preset_line = Line::from(vec![
-        Span::styled(" Quick enqueue: ", theme.muted_style()),
-        Span::styled(
-            "[b]",
+    let back_label = "[< Back]";
+    let gap = "  |  ";
+    let lead = " Quick: ";
+    let mut x = chunks[1].x + 1;
+    let y = chunks[1].y;
+    let mut preset_spans = vec![Span::raw(" ")];
+    state.regions.push_button(
+        Rect::new(x, y, back_label.len() as u16, 1),
+        MouseAction::BackToSearch,
+    );
+    x = x.saturating_add((back_label.len() + gap.len() + lead.len()) as u16);
+    preset_spans.push(Span::styled(
+        back_label,
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+    preset_spans.push(Span::styled(gap, theme.muted_style()));
+    preset_spans.push(Span::styled(lead, theme.muted_style()));
+    let items: [(&str, &str, &str, bool); 5] = [
+        ("[b]", " best  ", "best", false),
+        ("[7]", " 720p  ", "720p", false),
+        ("[3]", " 360p  ", "360p", false),
+        ("[a]", " audio  ", "audio", false),
+        ("[d]", " pair  ", "selected", true),
+    ];
+    for (key, desc, preset, is_primary) in items {
+        let w = (key.len() + desc.trim_end().len()) as u16;
+        state
+            .regions
+            .push_button(Rect::new(x, y, w, 1), MouseAction::EnqueuePreset(preset));
+        x = x.saturating_add((key.len() + desc.len()) as u16);
+        preset_spans.push(Span::styled(
+            key,
             Style::default()
-                .fg(theme.accent)
+                .fg(if is_primary {
+                    theme.success
+                } else {
+                    theme.accent
+                })
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" best  "),
-        Span::styled(
-            "[7]",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" 720p  "),
-        Span::styled(
-            "[3]",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" 360p  "),
-        Span::styled(
-            "[a]",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" audio  "),
-        Span::styled(
-            "[d]",
-            Style::default()
-                .fg(theme.success)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" selected pair"),
-    ]);
-    frame.render_widget(Paragraph::new(preset_line), chunks[1]);
+        ));
+        preset_spans.push(Span::raw(desc));
+    }
+    let sq_btn = "[S] +SQ";
+    state.regions.push_button(
+        Rect::new(x, y, sq_btn.len() as u16, 1),
+        MouseAction::AddInfoToSq("selected"),
+    );
+    preset_spans.push(Span::styled(
+        sq_btn,
+        Style::default()
+            .fg(theme.warning)
+            .add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(preset_spans)), chunks[1]);
 
     let table_block = Block::default()
         .borders(Borders::ALL)

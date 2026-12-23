@@ -2,7 +2,7 @@ use super::formats::extract_itag_from_url;
 use super::formats::parse_formats;
 use super::*;
 use crate::clients::{ANDROID_VR, VISIONOS};
-use mh_types::HttpRequest;
+use mh_types::{Chapter, HttpRequest};
 
 #[test]
 fn parses_various_youtube_urls() -> Result<(), Box<dyn std::error::Error>> {
@@ -958,4 +958,76 @@ fn resolves_player_js_url_from_assets() {
     );
     let http_abs = json!({ "assets": { "js": "http://www.youtube.com/s/player/x/base.js" } });
     assert_eq!(super::formats::player_js_url_from_response(&http_abs), None);
+}
+
+#[test]
+fn parses_like_count_from_next_view_model_and_renderer() {
+    let vm = json!({
+        "contents": {
+            "twoColumnWatchNextResults": {
+                "results": {
+                    "results": {
+                        "contents": [{
+                            "videoPrimaryInfoRenderer": {
+                                "videoActions": {
+                                    "menuRenderer": {
+                                        "topLevelButtons": [{
+                                            "segmentedLikeDislikeButtonViewModel": {
+                                                "likeButtonViewModel": {
+                                                    "likeButtonViewModel": {
+                                                        "toggleButtonViewModel": {
+                                                            "toggleButtonViewModel": {
+                                                                "defaultButtonViewModel": {
+                                                                    "buttonViewModel": {
+                                                                        "accessibilityText": "like this video along with 12,345 other people",
+                                                                        "title": "12K"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!(parse_like_count_from_next(&vm), Some(12_345));
+
+    let legacy = json!({
+        "contents": {
+            "twoColumnWatchNextResults": {
+                "results": {
+                    "results": {
+                        "contents": [{
+                            "videoPrimaryInfoRenderer": {
+                                "videoActions": {
+                                    "menuRenderer": {
+                                        "topLevelButtons": [{
+                                            "segmentedLikeDislikeButtonRenderer": {
+                                                "likeButton": {
+                                                    "toggleButtonRenderer": {
+                                                        "defaultText": {
+                                                            "simpleText": "1.5M"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!(parse_like_count_from_next(&legacy), Some(1_500_000));
 }

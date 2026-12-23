@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
 use ratatui::Frame;
 
-use crate::app::{format_bytes, AppState, QueueStatus};
+use crate::app::{format_bytes, AppState, MouseAction, QueueStatus};
 use crate::theme::Theme;
 
 pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
@@ -32,8 +32,52 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         return;
     }
 
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .split(inner);
+
+    let bar_y = sections[0].y;
+    let mut bar_x = sections[0].x;
+    let mut bar_spans = vec![Span::styled(" Actions: ", theme.muted_style())];
+    bar_x = bar_x.saturating_add(" Actions: ".len() as u16);
+    let btns: [(&str, &str, MouseAction, _); 3] = [
+        (
+            "[r]",
+            " Retry   ",
+            MouseAction::QueueRetrySelected,
+            theme.accent,
+        ),
+        (
+            "[x]",
+            " Cancel/Remove   ",
+            MouseAction::QueueCancelOrRemoveSelected,
+            theme.danger,
+        ),
+        (
+            "[c]",
+            " Clear finished",
+            MouseAction::QueueClearFinished,
+            theme.info,
+        ),
+    ];
+    for (key, desc, action, color) in btns {
+        let w = (key.len() + desc.trim_end().len()) as u16;
+        state
+            .regions
+            .push_button(Rect::new(bar_x, bar_y, w, 1), action);
+        bar_x = bar_x.saturating_add((key.len() + desc.len()) as u16);
+        bar_spans.push(Span::styled(
+            key,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+        bar_spans.push(Span::raw(desc));
+    }
+    frame.render_widget(Paragraph::new(Line::from(bar_spans)), sections[0]);
+
+    let list_area = sections[1];
     let row_height: u16 = 3;
-    let visible = (inner.height / row_height).max(1) as usize;
+    let visible = (list_area.height / row_height).max(1) as usize;
     let selected = state
         .queue_selected
         .min(state.queue.len().saturating_sub(1));
@@ -43,7 +87,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         0
     };
 
-    state.regions.list_area = Some(inner);
+    state.regions.list_area = Some(list_area);
     state.regions.list_row_height = row_height;
     state.regions.list_offset = offset;
 
@@ -56,7 +100,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
-        .split(inner);
+        .split(list_area);
 
     for (slot, idx) in (offset..slice_end).enumerate() {
         let item = &state.queue[idx];
@@ -118,13 +162,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             QueueStatus::Done => "100% done".to_string(),
             QueueStatus::Muxing => "merging streams...".to_string(),
             QueueStatus::Extracting => "extracting...".to_string(),
-            QueueStatus::Failed => item
-                .error
-                .as_deref()
-                .unwrap_or("failed")
-                .chars()
-                .take(80)
-                .collect(),
+            QueueStatus::Failed => "failed".to_string(),
             QueueStatus::Cancelled => "cancelled".to_string(),
             _ => format!("{pct:.1}%"),
         };

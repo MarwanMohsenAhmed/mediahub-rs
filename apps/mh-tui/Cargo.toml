@@ -16,6 +16,7 @@ async-trait.workspace = true
 clap.workspace = true
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util.workspace = true
+image = { version = "0.25.6", default-features = false, features = ["jpeg", "png", "webp"] }
 mh-cache.workspace = true
 mh-core.workspace = true
 mh-dl.workspace = true

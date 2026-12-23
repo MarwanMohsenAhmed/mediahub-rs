@@ -5,9 +5,16 @@ use std::path::PathBuf;
 use mh_dl::DownloadProgress;
 use mh_types::{ExtractResult, FeedPage};
 
+use crate::thumbs::CachedThumb;
+
 /// Messages produced by terminal input, periodic ticks, and background workers.
 #[derive(Debug)]
 pub enum AppEvent {
+    /// Thumbnail finished fetching and decoding (`None` on decode/network failure).
+    ThumbLoaded {
+        url: String,
+        thumb: Option<CachedThumb>,
+    },
     /// Search completed for a query (with `append = true` for continuation pages).
     SearchDone {
         query: String,

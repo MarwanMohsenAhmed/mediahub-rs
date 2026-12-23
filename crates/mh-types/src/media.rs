@@ -173,6 +173,9 @@ pub struct MediaItem {
     pub duration_secs: Option<u64>,
     /// View count if reported.
     pub view_count: Option<u64>,
+    /// Like count if reported (e.g. from InnerTube `/youtubei/v1/next`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like_count: Option<u64>,
     /// Upload/publish date string (usually `YYYY-MM-DD` or `YYYYMMDD`).
     pub upload_date: Option<String>,
     /// Whether the item is currently a live broadcast.

@@ -316,7 +316,7 @@ mh-tui --weak-pc --ascii --cookies-from-browser firefox -o downloads
 mh-tui --hl ar --gl EG -j 4 -o downloads
 ```
 
-Key tabs & controls: `1`–`4` / `Tab` (or click tabs) to switch **Search**, **Info**, **Queue**, and **Settings**; `/` to enter a search query, channel/playlist URL, or video URL/ID; `j`/`k` or arrows/scroll wheel to move; `Space` to multi-select search items or pair `[V]`/`[A]` formats; `b`/`7`/`3`/`a`/`d` to queue downloads; `n` for next page; `x`/`r`/`c` to cancel/retry/clear in Queue; `?` for the full keybinding modal; `q` or `Ctrl-C` to quit.
+Key tabs & controls: `1`–`5` / `Tab` (or click tabs) to switch **Search/URL**, **Info**, **SQ (Setup Queue / Chain Install)**, **Queue**, and **Settings**; `/` (or click input box) to search or paste a URL with `[ Go ]`, `[Undo]`, `[Redo]`, `[Clear]`, `Ctrl-Z`/`Ctrl-Y`/`Ctrl-U`/`Ctrl-W`, `Up`/`Down` query history, and `[< Back]`/`[>]` navigation; `[s]ort` (instant client-side `relevance`/`views`/`newest`/`duration`), `[u]p` upload-date filter (`hour`/`today`/`week`/`month`/`year`), `[n] Load More Results` pagination past 20 items, and toggleable truecolor half-block (`▀`) thumbnails (`p`, auto-fallback under `--ascii`); in **Search** or **Info**, mark videos (`Space`, click checkbox, or `a` for all) and press `Shift-D` / click **`[+SQ]`** to stage multiple videos and **multiple formats per video** in **SQ**, reorder (`Shift-J`/`K`), toggle subs, and hit **`[> Start]`** to download **1-by-1** (or `2x`/`3x` parallel) in **Queue**; `?` for the full keybinding/mouse modal; `q` or `Ctrl-C` to quit.
 
 ---
 

@@ -66,10 +66,10 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             Row::new([
                 Cell::from(field.label()),
                 Cell::from(value).style(val_style),
-                Cell::from(if field.is_text() {
-                    "Enter to edit"
-                } else {
-                    "h/l or Space"
+                Cell::from(match field {
+                    SettingField::AudioLang => "Enter (blank=auto, e.g. en)",
+                    _ if field.is_text() => "Enter to edit",
+                    _ => "h/l or Space",
                 })
                 .style(theme.muted_style()),
             ])
@@ -80,8 +80,8 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         rows,
         [
             Constraint::Length(26),
-            Constraint::Percentage(48),
-            Constraint::Length(16),
+            Constraint::Percentage(42),
+            Constraint::Length(28),
         ],
     )
     .block(block)
