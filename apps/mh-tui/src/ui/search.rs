@@ -1,8 +1,8 @@
-//! Unified Search, URL paste, and Channel/Playlist Browse view.
+//! Modern unified Search, URL paste, Browse, and live Thumbnail Preview view.
 
 use mh_types::MediaCardKind;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
@@ -24,24 +24,25 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
 
     let input_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length(30)])
+        .constraints([Constraint::Min(20), Constraint::Length(32)])
         .split(chunks[0]);
 
     let editing = state.input_mode == InputMode::Editing;
     let border_color = if editing {
-        theme.warning
+        theme.pulse_color(state.tick)
     } else {
-        theme.accent_dim
+        theme.border_idle
     };
     let input_block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.border_type())
         .border_style(Style::default().fg(border_color))
+        .style(theme.panel_style())
         .title(Span::styled(
             " Search query, YouTube URL / ID, or @channel / playlist ",
             if editing {
                 Style::default()
-                    .fg(theme.warning)
+                    .fg(theme.accent)
                     .add_modifier(Modifier::BOLD)
             } else {
                 theme.muted_style()
@@ -67,8 +68,12 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             Span::styled(
                 cur_ch,
                 Style::default()
-                    .fg(theme.bg_selected)
-                    .bg(theme.warning)
+                    .fg(if theme.ascii {
+                        Color::Black
+                    } else {
+                        theme.bg_canvas
+                    })
+                    .bg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(after, Style::default().fg(theme.fg_primary)),
@@ -88,6 +93,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         .borders(Borders::ALL)
         .border_type(theme.border_type())
         .border_style(Style::default().fg(border_color))
+        .style(theme.panel_style())
         .title(Span::styled(" Actions ", theme.muted_style()));
     let act_inner = act_block.inner(input_cols[1]);
     frame.render_widget(act_block, input_cols[1]);
@@ -95,43 +101,66 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     let mut ax = act_inner.x;
     let ay = act_inner.y;
     let mut act_spans: Vec<Span<'_>> = Vec::new();
-    let act_defs: [(&str, MouseAction, bool, _); 4] = [
+    let has_text = !state.search.input.trim().is_empty();
+    let act_defs: [(&str, MouseAction, bool, Color, Color); 4] = [
         (
-            " Go ",
+            "  Go  ",
             MouseAction::SubmitSearch,
-            !state.search.input.trim().is_empty(),
-            theme.success,
+            has_text,
+            if has_text {
+                if theme.ascii {
+                    Color::Black
+                } else {
+                    theme.bg_canvas
+                }
+            } else {
+                theme.fg_muted
+            },
+            if has_text {
+                theme.success
+            } else {
+                theme.bg_elevated
+            },
         ),
         (
-            "Undo",
+            " Undo ",
             MouseAction::UndoSearchInput,
             state.search.can_undo(),
-            theme.accent,
+            if state.search.can_undo() {
+                theme.accent
+            } else {
+                theme.fg_muted
+            },
+            theme.bg_elevated,
         ),
         (
-            "Redo",
+            " Redo ",
             MouseAction::RedoSearchInput,
             state.search.can_redo(),
-            theme.accent,
+            if state.search.can_redo() {
+                theme.accent
+            } else {
+                theme.fg_muted
+            },
+            theme.bg_elevated,
         ),
         (
-            "Clear",
+            " Clear ",
             MouseAction::ClearSearchInput,
             !state.search.input.is_empty(),
-            theme.danger,
+            if !state.search.input.is_empty() {
+                theme.danger
+            } else {
+                theme.fg_muted
+            },
+            theme.bg_elevated,
         ),
     ];
-    for (i, (label, action, enabled, color)) in act_defs.into_iter().enumerate() {
-        let chip = format!("[{label}]");
-        let w = chip.len() as u16;
+    for (i, (label, action, enabled, fg, bg)) in act_defs.into_iter().enumerate() {
+        let w = label.len() as u16;
         if ax + w <= act_inner.right() {
             state.regions.push_button(Rect::new(ax, ay, w, 1), action);
-            let style = if enabled {
-                Style::default().fg(color).add_modifier(Modifier::BOLD)
-            } else {
-                theme.muted_style()
-            };
-            act_spans.push(Span::styled(chip, style));
+            act_spans.push(Span::styled(label, theme.pill(fg, bg, enabled)));
             ax = ax.saturating_add(w);
             if i < 3 && ax < act_inner.right() {
                 act_spans.push(Span::raw(" "));
@@ -141,15 +170,15 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     }
     frame.render_widget(Paragraph::new(Line::from(act_spans)), act_inner);
 
+    // Sleek pill navigation & filter strip.
     let mut x = chunks[1].x;
     let y = chunks[1].y;
     let mut filter_spans: Vec<Span<'_>> = Vec::new();
 
-    // Navigation: Back & Forward
     let back_label = if state.search.back_stack.len() > 1 {
-        format!(" [< Back ({})]", state.search.back_stack.len())
+        format!(" < Back ({}) ", state.search.back_stack.len())
     } else {
-        " [< Back]".to_string()
+        " < Back ".to_string()
     };
     let back_w = back_label.len() as u16;
     state
@@ -157,198 +186,240 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         .push_button(Rect::new(x, y, back_w, 1), MouseAction::SearchBack);
     filter_spans.push(Span::styled(
         back_label,
-        if state.search.can_go_back() {
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme.muted_style()
-        },
+        theme.pill(
+            if state.search.can_go_back() {
+                theme.accent
+            } else {
+                theme.fg_muted
+            },
+            theme.bg_elevated,
+            state.search.can_go_back(),
+        ),
     ));
-    x = x.saturating_add(back_w);
+    x = x.saturating_add(back_w + 1);
+    filter_spans.push(Span::raw(" "));
 
     if state.search.can_go_forward() {
-        let fwd_label = " [>]";
+        let fwd_label = " > ";
         let fwd_w = fwd_label.len() as u16;
         state
             .regions
             .push_button(Rect::new(x, y, fwd_w, 1), MouseAction::SearchForward);
         filter_spans.push(Span::styled(
             fwd_label,
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
+            theme.pill(theme.accent, theme.bg_elevated, true),
         ));
-        x = x.saturating_add(fwd_w);
+        filter_spans.push(Span::raw(" "));
+        x = x.saturating_add(fwd_w + 1);
     }
 
-    let mut add_chip = |label: String, value: &str, action: MouseAction, color| {
-        let val_text = value.to_string();
-        let chip_w = (label.len() + val_text.len()) as u16;
-        state
-            .regions
-            .push_button(Rect::new(x, y, chip_w, 1), action);
-        x = x.saturating_add(chip_w);
-        filter_spans.push(Span::styled(label, theme.muted_style()));
-        filter_spans.push(Span::styled(val_text, Style::default().fg(color)));
+    let mut add_chip = |label: String, value: &str, action: MouseAction, active: bool| {
+        let chip = format!(" {label}:{value} ");
+        let chip_w = chip.len() as u16;
+        if x + chip_w <= chunks[1].right() {
+            state
+                .regions
+                .push_button(Rect::new(x, y, chip_w, 1), action);
+            x = x.saturating_add(chip_w + 1);
+            filter_spans.push(Span::styled(
+                chip,
+                theme.pill(
+                    if active {
+                        theme.accent
+                    } else {
+                        theme.fg_secondary
+                    },
+                    if active {
+                        theme.bg_selected
+                    } else {
+                        theme.bg_elevated
+                    },
+                    active,
+                ),
+            ));
+            filter_spans.push(Span::raw(" "));
+        }
     };
     add_chip(
-        "  [s]ort: ".to_string(),
+        "s".to_string(),
         state.search.sort.label(),
         MouseAction::CycleSearchSort,
-        theme.info,
+        state.search.sort != crate::app::SortFilter::Relevance,
     );
     add_chip(
-        "  [u]p: ".to_string(),
+        "u".to_string(),
         state.search.upload_date.label(),
         MouseAction::CycleSearchUploadDate,
-        theme.info,
+        state.search.upload_date != crate::app::UploadDateFilter::Any,
     );
     add_chip(
-        "  [t]ype: ".to_string(),
+        "t".to_string(),
         state.search.kind.label(),
         MouseAction::CycleSearchKind,
-        theme.info,
+        state.search.kind != crate::app::TypeFilter::All,
     );
     add_chip(
-        "  [l]en: ".to_string(),
+        "l".to_string(),
         state.search.duration.label(),
         MouseAction::CycleSearchDuration,
-        theme.info,
+        state.search.duration != crate::app::DurationFilter::Any,
     );
     if state.search.has_non_default_filters() {
-        let gap = "  ";
-        let reset = "[r] Reset";
-        filter_spans.push(Span::raw(gap));
-        x = x.saturating_add(gap.len() as u16);
-        state.regions.push_button(
-            Rect::new(x, y, reset.len() as u16, 1),
-            MouseAction::ResetSearchFilters,
-        );
-        x = x.saturating_add(reset.len() as u16);
-        filter_spans.push(Span::styled(reset, Style::default().fg(theme.warning)));
-    }
-    if state.search.mode == FeedMode::Browse {
-        if let Some(title) = &state.search.page_title {
-            let prefix = "  | ";
-            filter_spans.push(Span::styled(prefix, theme.muted_style()));
+        let reset = " r Reset ";
+        let w = reset.len() as u16;
+        if x + w <= chunks[1].right() {
+            state
+                .regions
+                .push_button(Rect::new(x, y, w, 1), MouseAction::ResetSearchFilters);
+            x = x.saturating_add(w + 1);
             filter_spans.push(Span::styled(
-                title.as_str(),
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
+                reset,
+                theme.pill(theme.warning, theme.bg_elevated, true),
             ));
-            x = x.saturating_add((prefix.len() + title.len()) as u16);
+            filter_spans.push(Span::raw(" "));
         }
     }
     if state.search.loading {
         filter_spans.push(Span::styled(
-            format!("  {} Loading...", theme.spinner_frame(state.tick)),
-            Style::default().fg(theme.warning),
+            format!(" {} Loading... ", theme.spinner_frame(state.tick)),
+            theme.pill(theme.warning, theme.bg_panel, true),
         ));
     } else if !state.search.results.is_empty() {
-        let gap = "  ";
-        filter_spans.push(Span::raw(gap));
-        x = x.saturating_add(gap.len() as u16);
         let sq_label = if !state.search.multi_selected.is_empty() {
-            format!("[+SQ ({})]", state.search.multi_selected.len())
+            format!(" +SQ ({}) ", state.search.multi_selected.len())
         } else {
-            "[+SQ]".to_string()
+            " +SQ ".to_string()
         };
-        state.regions.push_button(
-            Rect::new(x, y, sq_label.len() as u16, 1),
-            MouseAction::AddSearchToSq,
-        );
-        x = x.saturating_add(sq_label.len() as u16);
-        filter_spans.push(Span::styled(
-            sq_label,
-            Style::default()
-                .fg(theme.success)
-                .add_modifier(Modifier::BOLD),
-        ));
-        let gap_a = " ";
-        filter_spans.push(Span::raw(gap_a));
-        x = x.saturating_add(gap_a.len() as u16);
-        let all_btn = "[a]All";
-        state.regions.push_button(
-            Rect::new(x, y, all_btn.len() as u16, 1),
-            MouseAction::SelectAllSearchResults,
-        );
-        x = x.saturating_add(all_btn.len() as u16);
-        filter_spans.push(Span::styled(all_btn, Style::default().fg(theme.accent)));
-
-        if !state.search.multi_selected.is_empty() {
-            let gap2 = " ";
-            filter_spans.push(Span::raw(gap2));
-            x = x.saturating_add(gap2.len() as u16);
-            let q_label = format!("[d]DL ({})", state.search.multi_selected.len());
-            state.regions.push_button(
-                Rect::new(x, y, q_label.len() as u16, 1),
-                MouseAction::QueueSearchSelection,
-            );
-            x = x.saturating_add(q_label.len() as u16);
-            filter_spans.push(Span::styled(q_label, Style::default().fg(theme.info)));
-            let gap3 = " ";
-            filter_spans.push(Span::raw(gap3));
-            x = x.saturating_add(gap3.len() as u16);
-            let clr = "[Unmark]";
-            state.regions.push_button(
-                Rect::new(x, y, clr.len() as u16, 1),
-                MouseAction::ClearSearchMarks,
-            );
-            x = x.saturating_add(clr.len() as u16);
-            filter_spans.push(Span::styled(clr, theme.muted_style()));
+        let sw = sq_label.len() as u16;
+        if x + sw <= chunks[1].right() {
+            state
+                .regions
+                .push_button(Rect::new(x, y, sw, 1), MouseAction::AddSearchToSq);
+            x = x.saturating_add(sw + 1);
+            filter_spans.push(Span::styled(
+                sq_label,
+                theme.pill(
+                    if theme.ascii {
+                        Color::Black
+                    } else {
+                        theme.bg_canvas
+                    },
+                    theme.success,
+                    true,
+                ),
+            ));
+            filter_spans.push(Span::raw(" "));
         }
-        let gap_p = " ";
+        let all_btn = " a All ";
+        let aw = all_btn.len() as u16;
+        if x + aw <= chunks[1].right() {
+            state
+                .regions
+                .push_button(Rect::new(x, y, aw, 1), MouseAction::SelectAllSearchResults);
+            x = x.saturating_add(aw + 1);
+            filter_spans.push(Span::styled(
+                all_btn,
+                theme.pill(theme.info, theme.bg_elevated, false),
+            ));
+            filter_spans.push(Span::raw(" "));
+        }
+        if !state.search.multi_selected.is_empty() {
+            let q_label = format!(" d DL ({}) ", state.search.multi_selected.len());
+            let qw = q_label.len() as u16;
+            if x + qw <= chunks[1].right() {
+                state
+                    .regions
+                    .push_button(Rect::new(x, y, qw, 1), MouseAction::QueueSearchSelection);
+                x = x.saturating_add(qw + 1);
+                filter_spans.push(Span::styled(
+                    q_label,
+                    theme.pill(theme.accent, theme.bg_elevated, true),
+                ));
+                filter_spans.push(Span::raw(" "));
+            }
+            let clr = " Unmark ";
+            let cw = clr.len() as u16;
+            if x + cw <= chunks[1].right() {
+                state
+                    .regions
+                    .push_button(Rect::new(x, y, cw, 1), MouseAction::ClearSearchMarks);
+                x = x.saturating_add(cw + 1);
+                filter_spans.push(Span::styled(
+                    clr,
+                    theme.pill(theme.fg_muted, theme.bg_elevated, false),
+                ));
+                filter_spans.push(Span::raw(" "));
+            }
+        }
         let p_btn = if state.show_search_preview {
-            "[p]Hide"
+            " p Hide "
         } else {
-            "[p]Thumb"
+            " p Thumb "
         };
-        if x + gap_p.len() as u16 + p_btn.len() as u16 <= chunks[1].right() {
-            filter_spans.push(Span::raw(gap_p));
-            x = x.saturating_add(gap_p.len() as u16);
-            state.regions.push_button(
-                Rect::new(x, y, p_btn.len() as u16, 1),
-                MouseAction::ToggleSearchPreview,
-            );
-            filter_spans.push(Span::styled(p_btn, theme.muted_style()));
+        let pw = p_btn.len() as u16;
+        if x + pw <= chunks[1].right() {
+            state
+                .regions
+                .push_button(Rect::new(x, y, pw, 1), MouseAction::ToggleSearchPreview);
+            filter_spans.push(Span::styled(
+                p_btn,
+                theme.pill(theme.fg_secondary, theme.bg_elevated, false),
+            ));
         }
     }
     frame.render_widget(Paragraph::new(Line::from(filter_spans)), chunks[1]);
 
     let title = match state.search.mode {
         FeedMode::Search => format!(" Results ({}) ", state.search.results.len()),
-        FeedMode::Browse => format!(" Browse Items ({}) ", state.search.results.len()),
+        FeedMode::Browse => {
+            if let Some(t) = &state.search.page_title {
+                format!(
+                    " {} ({}) ",
+                    shape_display(t, ar),
+                    state.search.results.len()
+                )
+            } else {
+                format!(" Browse ({}) ", state.search.results.len())
+            }
+        }
     };
     let table_block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.border_type())
-        .border_style(Style::default().fg(theme.accent_dim))
+        .border_style(Style::default().fg(theme.border_idle))
+        .style(theme.panel_style())
         .title(Span::styled(title, theme.title_style()));
 
     if state.search.results.is_empty() {
         let msg = if state.search.loading {
-            "Fetching results from YouTube..."
+            Line::from(vec![
+                Span::styled(
+                    format!("\n   {} ", theme.spinner_frame(state.tick)),
+                    Style::default().fg(theme.accent),
+                ),
+                Span::styled(
+                    "Fetching results from YouTube...",
+                    Style::default().fg(theme.fg_primary),
+                ),
+            ])
         } else {
-            "No results yet. Type a query, video URL/ID, or @channel and press Enter."
+            Line::from(Span::styled(
+                "   Type a query, paste a YouTube URL/ID, or enter @channel and press Enter.",
+                theme.muted_style(),
+            ))
         };
         frame.render_widget(
-            Paragraph::new(msg)
-                .style(theme.muted_style())
-                .block(table_block),
+            Paragraph::new(vec![Line::from(""), msg]).block(table_block),
             chunks[2],
         );
         return;
     }
 
-    let header = Row::new(["", "Type", "Title", "Channel", "Time", "Views"])
-        .style(
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )
-        .bottom_margin(0);
+    let header = Row::new(["", "Type", "Title", "Channel", "Time", "Views"]).style(
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let rows: Vec<Row> = state
         .search
@@ -356,28 +427,37 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         .iter()
         .enumerate()
         .map(|(idx, card)| {
-            let mark = if state.search.multi_selected.contains(&idx) {
+            let marked = state.search.multi_selected.contains(&idx);
+            let mark = if marked {
                 theme.checked_glyph()
             } else {
                 theme.unchecked_glyph()
             };
-            let (kind_str, kind_color) = match card.kind {
-                MediaCardKind::Video => ("VID", theme.info),
-                MediaCardKind::Live => ("LIVE", theme.danger),
-                MediaCardKind::Channel => ("CH", theme.warning),
-                MediaCardKind::Playlist => ("PL", theme.success),
+            let (kind_str, kind_fg) = match card.kind {
+                MediaCardKind::Video => (" VID ", theme.accent),
+                MediaCardKind::Live => (" LIVE", theme.danger),
+                MediaCardKind::Channel => (" CH  ", theme.warning),
+                MediaCardKind::Playlist => (" PL  ", theme.success),
             };
             Row::new([
-                Cell::from(mark),
-                Cell::from(kind_str).style(Style::default().fg(kind_color)),
+                Cell::from(mark).style(Style::default().fg(if marked {
+                    theme.success
+                } else {
+                    theme.fg_muted
+                })),
+                Cell::from(kind_str).style(theme.pill(kind_fg, theme.bg_elevated, true)),
                 Cell::from(shape_display(&card.title, ar)),
                 Cell::from(shape_display(
                     card.channel_name.as_deref().unwrap_or(""),
                     ar,
-                )),
-                Cell::from(card.duration_text.as_deref().unwrap_or("")),
-                Cell::from(card.view_count_text.as_deref().unwrap_or("")),
+                ))
+                .style(Style::default().fg(theme.info)),
+                Cell::from(card.duration_text.as_deref().unwrap_or(""))
+                    .style(Style::default().fg(theme.fg_secondary)),
+                Cell::from(card.view_count_text.as_deref().unwrap_or(""))
+                    .style(Style::default().fg(theme.accent)),
             ])
+            .style(Style::default().bg(theme.row_bg(idx)))
         })
         .collect();
 
@@ -385,7 +465,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         rows,
         [
             Constraint::Length(3),
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Percentage(52),
             Constraint::Percentage(22),
             Constraint::Length(8),
@@ -434,15 +514,21 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
 
     if let Some(m_rect) = more_area {
         let label = format!(
-            " [n] Load More Results (showing {}) ",
+            "  {}  [n] Load More Results (showing {}) ",
+            theme.brand_emblem(),
             state.search.results.len()
         );
-        let style = Style::default()
-            .fg(theme.bg_selected)
-            .bg(theme.accent)
-            .add_modifier(Modifier::BOLD);
+        let style = theme.pill(
+            if theme.ascii {
+                Color::Black
+            } else {
+                theme.bg_canvas
+            },
+            theme.accent,
+            true,
+        );
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(label, style))),
+            Paragraph::new(Line::from(Span::styled(label, style))).style(style),
             m_rect,
         );
         state
@@ -455,8 +541,9 @@ fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.border_type())
-        .border_style(Style::default().fg(theme.accent_dim))
-        .title(Span::styled(" Preview ", theme.muted_style()));
+        .border_style(Style::default().fg(theme.border_idle))
+        .style(theme.panel_style())
+        .title(Span::styled(" Preview ", theme.title_style()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -468,10 +555,14 @@ fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         return;
     };
 
-    let thumb_h = inner.height.saturating_sub(5).clamp(5, 14);
+    let thumb_h = inner.height.saturating_sub(6).clamp(5, 14);
     let parts = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(thumb_h), Constraint::Min(3)])
+        .constraints([
+            Constraint::Length(thumb_h),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
         .split(inner);
 
     if theme.ascii {
@@ -517,19 +608,25 @@ fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
                 .fg(theme.fg_primary)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from(Span::styled(
-            shape_display(card.channel_name.as_deref().unwrap_or("—"), ar),
-            Style::default().fg(theme.info),
-        )),
-        Line::from(Span::styled(
+        Line::from(""),
+        Line::from(vec![Span::styled(
             format!(
-                "{}  |  {}  |  {}",
-                card.view_count_text.as_deref().unwrap_or("—"),
-                card.duration_text.as_deref().unwrap_or("—"),
-                card.subtitle.as_deref().unwrap_or("")
+                " {} ",
+                shape_display(card.channel_name.as_deref().unwrap_or("—"), ar)
             ),
-            theme.muted_style(),
-        )),
+            theme.pill(theme.info, theme.bg_elevated, true),
+        )]),
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", card.view_count_text.as_deref().unwrap_or("—")),
+                theme.pill(theme.accent, theme.bg_elevated, false),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!(" {} ", card.duration_text.as_deref().unwrap_or("—")),
+                theme.pill(theme.fg_secondary, theme.bg_elevated, false),
+            ),
+        ]),
     ];
-    frame.render_widget(Paragraph::new(meta).wrap(Wrap { trim: true }), parts[1]);
+    frame.render_widget(Paragraph::new(meta).wrap(Wrap { trim: true }), parts[2]);
 }

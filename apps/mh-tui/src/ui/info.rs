@@ -1,7 +1,7 @@
-//! Video metadata summary and interactive format picker view.
+//! Modern video hero metadata card, stat pills, thumbnail preview, and format picker.
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
@@ -15,16 +15,25 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.border_type())
-        .border_style(Style::default().fg(theme.accent_dim))
+        .border_style(Style::default().fg(theme.border_idle))
+        .style(theme.panel_style())
         .title(Span::styled(" Video Info & Formats ", theme.title_style()));
 
     if state.info.loading {
         frame.render_widget(
-            Paragraph::new(format!(
-                " {} Extracting video metadata and streams...",
-                theme.spinner_frame(state.tick)
-            ))
-            .style(Style::default().fg(theme.warning))
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(
+                        format!("   {} ", theme.spinner_frame(state.tick)),
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled(
+                        "Extracting video metadata, likes, chapters & streams...",
+                        Style::default().fg(theme.fg_primary),
+                    ),
+                ]),
+            ])
             .block(block),
             area,
         );
@@ -34,7 +43,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     let Some(result) = &state.info.result else {
         frame.render_widget(
             Paragraph::new(
-                " No video loaded yet. Open a video from Search or paste a URL / ID and press Enter.",
+                "\n   No video loaded yet.\n   Open a video from Search (Enter / double-click) or paste a URL / ID.",
             )
             .style(theme.muted_style())
             .block(block),
@@ -44,12 +53,12 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     };
 
     let show_thumb = !theme.ascii && area.width >= 88 && !result.item.thumbnails.is_empty();
-    let header_h = if show_thumb { 7 } else { 5 };
+    let header_h = if show_thumb { 8 } else { 6 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(header_h),
-            Constraint::Length(1),
+            Constraint::Length(2),
             Constraint::Min(5),
         ])
         .split(area);
@@ -71,8 +80,8 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         .like_count
         .map(format_compact_count)
         .unwrap_or_else(|| "—".to_string());
-
     let ar = state.settings.arabic_shaping;
+
     let meta_lines = vec![
         Line::from(vec![
             Span::styled(
@@ -81,67 +90,90 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                     .fg(theme.fg_primary)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("[{}]", item.id), theme.muted_style()),
-        ]),
-        Line::from(vec![
-            Span::styled(" Channel: ", theme.muted_style()),
             Span::styled(
-                shape_display(item.channel_name.as_deref().unwrap_or("—"), ar),
-                Style::default().fg(theme.info),
-            ),
-            Span::styled("   Duration: ", theme.muted_style()),
-            Span::styled(dur_text, Style::default().fg(theme.fg_primary)),
-            Span::styled("   Date: ", theme.muted_style()),
-            Span::styled(
-                item.upload_date.as_deref().unwrap_or("—"),
-                Style::default().fg(theme.fg_primary),
+                format!(" {} ", item.id),
+                theme.pill(theme.fg_secondary, theme.bg_elevated, false),
             ),
         ]),
         Line::from(vec![
-            Span::styled(" Views: ", theme.muted_style()),
-            Span::styled(views_text, Style::default().fg(theme.info)),
-            Span::styled("   Likes: ", theme.muted_style()),
-            Span::styled(likes_text, Style::default().fg(theme.success)),
-            Span::styled("   Subs: ", theme.muted_style()),
+            Span::styled("  ", Style::default()),
             Span::styled(
-                item.subtitles.len().to_string(),
-                Style::default().fg(theme.fg_primary),
+                format!(
+                    " {} ",
+                    shape_display(item.channel_name.as_deref().unwrap_or("—"), ar)
+                ),
+                theme.pill(theme.info, theme.bg_elevated, true),
             ),
-            Span::styled("   Chapters: ", theme.muted_style()),
+            Span::raw("  "),
             Span::styled(
-                item.chapters.len().to_string(),
-                Style::default().fg(theme.fg_primary),
+                format!(" {dur_text} "),
+                theme.pill(theme.fg_primary, theme.bg_elevated, false),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!(" {} ", item.upload_date.as_deref().unwrap_or("—")),
+                theme.pill(theme.fg_secondary, theme.bg_elevated, false),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!(" {views_text} views "),
+                theme.pill(theme.accent, theme.bg_elevated, true),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!(" {likes_text} likes "),
+                theme.pill(theme.success, theme.bg_elevated, true),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!(" {} subs ", item.subtitles.len()),
+                theme.pill(theme.fg_secondary, theme.bg_elevated, false),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!(" {} ch ", item.chapters.len()),
+                theme.pill(theme.fg_secondary, theme.bg_elevated, false),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!(" SEL: {pair_desc} "),
+                theme.pill(
+                    if theme.ascii {
+                        Color::Black
+                    } else {
+                        theme.bg_canvas
+                    },
+                    theme.accent_alt,
+                    true,
+                ),
             ),
         ]),
         Line::from(vec![
-            Span::styled(" Warnings: ", theme.muted_style()),
+            Span::styled("  Warnings: ", theme.muted_style()),
             Span::styled(
                 if result.warnings.is_empty() {
                     "none".to_string()
                 } else {
                     format!("{} warning(s)", result.warnings.len())
                 },
-                if result.warnings.is_empty() {
-                    Style::default().fg(theme.success)
+                Style::default().fg(if result.warnings.is_empty() {
+                    theme.success
                 } else {
-                    Style::default().fg(theme.warning)
-                },
-            ),
-            Span::styled("   Selected: ", theme.muted_style()),
-            Span::styled(
-                pair_desc,
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
+                    theme.warning
+                }),
             ),
         ]),
     ];
+
     let header_inner = block.inner(chunks[0]);
     frame.render_widget(block, chunks[0]);
     if show_thumb {
         let hsplit = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(40), Constraint::Length(22)])
+            .constraints([Constraint::Min(40), Constraint::Length(24)])
             .split(header_inner);
         frame.render_widget(
             Paragraph::new(meta_lines).wrap(Wrap { trim: true }),
@@ -161,7 +193,8 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                 }
                 None => {
                     frame.render_widget(
-                        Paragraph::new("loading thumb...").style(theme.muted_style()),
+                        Paragraph::new(format!("{} loading...", theme.spinner_frame(state.tick)))
+                            .style(theme.muted_style()),
                         hsplit[1],
                     );
                 }
@@ -174,67 +207,71 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         );
     }
 
-    let back_label = "[< Back]";
-    let gap = "  |  ";
-    let lead = " Quick: ";
+    // Modern pill quick-enqueue strip.
     let mut x = chunks[1].x + 1;
     let y = chunks[1].y;
     let mut preset_spans = vec![Span::raw(" ")];
+    let back_chip = " < Back ";
     state.regions.push_button(
-        Rect::new(x, y, back_label.len() as u16, 1),
+        Rect::new(x, y, back_chip.len() as u16, 1),
         MouseAction::BackToSearch,
     );
-    x = x.saturating_add((back_label.len() + gap.len() + lead.len()) as u16);
     preset_spans.push(Span::styled(
-        back_label,
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
+        back_chip,
+        theme.pill(theme.fg_primary, theme.bg_elevated, true),
     ));
-    preset_spans.push(Span::styled(gap, theme.muted_style()));
-    preset_spans.push(Span::styled(lead, theme.muted_style()));
-    let items: [(&str, &str, &str, bool); 5] = [
-        ("[b]", " best  ", "best", false),
-        ("[7]", " 720p  ", "720p", false),
-        ("[3]", " 360p  ", "360p", false),
-        ("[a]", " audio  ", "audio", false),
-        ("[d]", " pair  ", "selected", true),
+    preset_spans.push(Span::raw("  "));
+    x = x.saturating_add(back_chip.len() as u16 + 2);
+
+    let items: [(&str, &str, Color, Color); 5] = [
+        (" b best ", "best", theme.accent, theme.bg_elevated),
+        (" 7 720p ", "720p", theme.accent, theme.bg_elevated),
+        (" 3 360p ", "360p", theme.accent, theme.bg_elevated),
+        (" a audio ", "audio", theme.info, theme.bg_elevated),
+        (
+            " d pair ",
+            "selected",
+            if theme.ascii {
+                Color::Black
+            } else {
+                theme.bg_canvas
+            },
+            theme.success,
+        ),
     ];
-    for (key, desc, preset, is_primary) in items {
-        let w = (key.len() + desc.trim_end().len()) as u16;
+    for (chip, preset, fg, bg) in items {
+        let w = chip.len() as u16;
         state
             .regions
             .push_button(Rect::new(x, y, w, 1), MouseAction::EnqueuePreset(preset));
-        x = x.saturating_add((key.len() + desc.len()) as u16);
-        preset_spans.push(Span::styled(
-            key,
-            Style::default()
-                .fg(if is_primary {
-                    theme.success
-                } else {
-                    theme.accent
-                })
-                .add_modifier(Modifier::BOLD),
-        ));
-        preset_spans.push(Span::raw(desc));
+        preset_spans.push(Span::styled(chip, theme.pill(fg, bg, true)));
+        preset_spans.push(Span::raw(" "));
+        x = x.saturating_add(w + 1);
     }
-    let sq_btn = "[S] +SQ";
+    let sq_btn = " S +SQ ";
     state.regions.push_button(
         Rect::new(x, y, sq_btn.len() as u16, 1),
         MouseAction::AddInfoToSq("selected"),
     );
     preset_spans.push(Span::styled(
         sq_btn,
-        Style::default()
-            .fg(theme.warning)
-            .add_modifier(Modifier::BOLD),
+        theme.pill(
+            if theme.ascii {
+                Color::Black
+            } else {
+                theme.bg_canvas
+            },
+            theme.warning,
+            true,
+        ),
     ));
     frame.render_widget(Paragraph::new(Line::from(preset_spans)), chunks[1]);
 
     let table_block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.border_type())
-        .border_style(Style::default().fg(theme.accent_dim))
+        .border_style(Style::default().fg(theme.border_idle))
+        .style(theme.panel_style())
         .title(Span::styled(
             format!(" Formats ({}) ", item.formats.len()),
             theme.title_style(),
@@ -252,28 +289,30 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     let rows: Vec<Row> = item
         .formats
         .iter()
-        .map(|f| {
-            let mark = if state.info.paired_video_id.as_deref() == Some(&f.format_id) {
-                "[V]"
+        .enumerate()
+        .map(|(idx, f)| {
+            let (mark, mark_color) = if state.info.paired_video_id.as_deref() == Some(&f.format_id)
+            {
+                ("[V]", theme.success)
             } else if state.info.paired_audio_id.as_deref() == Some(&f.format_id) {
-                "[A]"
+                ("[A]", theme.accent)
             } else {
-                "   "
+                ("   ", theme.fg_muted)
             };
-            let kind = if f.is_hls {
+            let (kind, kind_color) = if f.is_hls {
                 if f.has_video && !f.has_audio {
-                    "hls-v"
+                    ("hls-v", theme.warning)
                 } else if f.has_audio && !f.has_video {
-                    "hls-a"
+                    ("hls-a", theme.warning)
                 } else {
-                    "hls"
+                    ("hls", theme.warning)
                 }
             } else if f.is_progressive() {
-                "prog"
+                ("prog", theme.success)
             } else if f.is_video_only() {
-                "video"
+                ("video", theme.info)
             } else {
-                "audio"
+                ("audio", theme.accent_alt)
             };
             let res = match (f.width, f.height) {
                 (Some(w), Some(h)) => format!("{w}x{h}"),
@@ -300,16 +339,18 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                 .map(format_bytes)
                 .unwrap_or_else(|| "—".to_string());
             Row::new([
-                Cell::from(mark).style(Style::default().fg(theme.success)),
-                Cell::from(f.format_id.as_str()),
-                Cell::from(kind),
-                Cell::from(f.container.as_str()),
-                Cell::from(res),
-                Cell::from(fps),
-                Cell::from(codec),
-                Cell::from(size),
+                Cell::from(mark)
+                    .style(Style::default().fg(mark_color).add_modifier(Modifier::BOLD)),
+                Cell::from(f.format_id.as_str()).style(Style::default().fg(theme.fg_primary)),
+                Cell::from(kind).style(Style::default().fg(kind_color)),
+                Cell::from(f.container.as_str()).style(Style::default().fg(theme.fg_secondary)),
+                Cell::from(res).style(Style::default().fg(theme.fg_primary)),
+                Cell::from(fps).style(Style::default().fg(theme.fg_secondary)),
+                Cell::from(codec).style(Style::default().fg(theme.fg_secondary)),
+                Cell::from(size).style(Style::default().fg(theme.accent)),
                 Cell::from(f.provenance.client_name.as_str()).style(theme.muted_style()),
             ])
+            .style(Style::default().bg(theme.row_bg(idx)))
         })
         .collect();
 

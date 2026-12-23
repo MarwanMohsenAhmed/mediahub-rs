@@ -78,6 +78,10 @@ struct Cli {
     #[arg(long)]
     ascii: bool,
 
+    /// Skip the animated launch splash intro.
+    #[arg(long)]
+    no_intro: bool,
+
     /// Custom disk cache directory.
     #[arg(long)]
     cache_dir: Option<PathBuf>,
@@ -220,10 +224,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut guard = TerminalGuard::enter()?;
     let theme = Theme::new(cli.ascii);
     let mut state = AppState::new(cli.output.clone(), cli.weak_pc, cli.concurrency);
+    if !cli.no_intro {
+        state.intro_ticks_left = ui::intro::INTRO_TOTAL_TICKS;
+    }
     let (tx, mut rx) = mpsc::channel::<AppEvent>(256);
     let mut cancel_tokens: HashMap<u64, Arc<Notify>> = HashMap::new();
     let mut term_events = EventStream::new();
-    let mut ticker = tokio::time::interval(Duration::from_millis(120));
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
 
     loop {
         if !cli.ascii {
@@ -962,6 +969,11 @@ fn handle_key(
         return;
     }
 
+    if state.intro_ticks_left > 0 {
+        state.intro_ticks_left = 0;
+        return;
+    }
+
     if state.modal.is_some() {
         if matches!(
             key.code,
@@ -1257,6 +1269,12 @@ fn handle_mouse(
     mouse: MouseEvent,
 ) {
     let (col, row) = (mouse.column, mouse.row);
+    if state.intro_ticks_left > 0 {
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            state.intro_ticks_left = 0;
+        }
+        return;
+    }
     if state.modal.is_some() {
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && !state
@@ -1461,8 +1479,31 @@ mod tests {
         }
         let buf = terminal.backend().buffer();
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("MediaHub-RS TUI"));
+        assert!(text.contains("MediaHub"));
         assert!(text.contains("Settings"));
+        Ok(())
+    }
+
+    #[test]
+    fn intro_splash_renders_unicode_and_ascii() -> Result<(), Box<dyn std::error::Error>> {
+        for ascii in [false, true] {
+            let backend = TestBackend::new(90, 26);
+            let mut terminal = Terminal::new(backend)?;
+            let theme = Theme::new(ascii);
+            let mut state = AppState::new(PathBuf::from("."), ascii, 4);
+            state.intro_ticks_left = 10;
+            state.tick = 10;
+            terminal.draw(|frame| ui::draw(frame, &mut state, &theme))?;
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("Fast Rust Media Engine"));
+            assert!(text.contains("Press any key or click to skip"));
+        }
         Ok(())
     }
 
@@ -1481,7 +1522,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(text.contains("Help & Keybindings"));
+        assert!(text.contains("Help & Controls"));
         Ok(())
     }
 

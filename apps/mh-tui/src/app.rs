@@ -1282,6 +1282,8 @@ pub struct AppState {
     pub modal: Option<Modal>,
     pub toast: Option<(String, u16)>,
     pub tick: usize,
+    /// Remaining ticks for the animated launch splash intro (0 = main UI visible).
+    pub intro_ticks_left: usize,
     pub should_quit: bool,
     pub show_search_preview: bool,
     pub thumbs: ThumbCache,
@@ -1306,6 +1308,7 @@ impl AppState {
             modal: None,
             toast: None,
             tick: 0,
+            intro_ticks_left: 0,
             should_quit: false,
             show_search_preview: true,
             thumbs: ThumbCache::default(),
@@ -1334,6 +1337,9 @@ impl AppState {
 
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        if self.intro_ticks_left > 0 {
+            self.intro_ticks_left -= 1;
+        }
         if let Some((_, ttl)) = self.toast.as_mut() {
             if *ttl == 0 {
                 self.toast = None;

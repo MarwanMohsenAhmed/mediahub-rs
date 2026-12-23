@@ -1,7 +1,8 @@
-//! Interactive Settings view (output dir, container, codecs, subs, weak-pc, concurrency, rate).
+//! Modern interactive Settings view with toggle pills and inline editing.
 
 use ratatui::layout::{Constraint, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
 use ratatui::widgets::{Block, Borders, Cell, Row, Table, TableState};
 use ratatui::Frame;
 
@@ -12,8 +13,12 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.border_type())
-        .border_style(Style::default().fg(theme.accent_dim))
-        .title(settings_title(theme));
+        .border_style(Style::default().fg(theme.border_idle))
+        .style(theme.panel_style())
+        .title(Span::styled(
+            " Settings  •  applies to newly queued jobs ",
+            theme.title_style(),
+        ));
 
     let editing = state.input_mode == InputMode::Editing;
     let rows: Vec<Row> = SettingField::ALL
@@ -21,74 +26,107 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         .enumerate()
         .map(|(idx, field)| {
             let is_editing_row = editing && idx == state.settings.selected;
-            let value = if is_editing_row {
-                format!("{}_", state.settings.edit_buffer)
+            let val_cell = if is_editing_row {
+                Cell::from(format!(" {}_ ", state.settings.edit_buffer)).style(theme.pill(
+                    if theme.ascii {
+                        Color::Black
+                    } else {
+                        theme.bg_canvas
+                    },
+                    theme.warning,
+                    true,
+                ))
             } else {
                 match field {
-                    SettingField::OutputDir => state.settings.output_dir.clone(),
-                    SettingField::MergeFormat => {
+                    SettingField::OutputDir => {
+                        Cell::from(format!(" {} ", state.settings.output_dir))
+                            .style(Style::default().fg(theme.info))
+                    }
+                    SettingField::MergeFormat => Cell::from(format!(
+                        " {} ",
                         format!("{:?}", state.settings.merge_format).to_ascii_lowercase()
-                    }
-                    SettingField::AudioCodec => {
+                    ))
+                    .style(theme.pill(theme.accent, theme.bg_elevated, true)),
+                    SettingField::AudioCodec => Cell::from(format!(
+                        " {} ",
                         format!("{:?}", state.settings.audio_codec).to_ascii_lowercase()
-                    }
+                    ))
+                    .style(theme.pill(
+                        theme.accent_alt,
+                        theme.bg_elevated,
+                        true,
+                    )),
                     SettingField::AudioLang => {
-                        if state.settings.audio_lang.is_empty() {
-                            "(default)".to_string()
+                        Cell::from(if state.settings.audio_lang.is_empty() {
+                            " (default / auto) ".to_string()
                         } else {
-                            state.settings.audio_lang.clone()
-                        }
+                            format!(" {} ", state.settings.audio_lang)
+                        })
+                        .style(Style::default().fg(theme.info))
                     }
-                    SettingField::WriteSubs => on_off(state.settings.write_subs).to_string(),
+                    SettingField::WriteSubs => toggle_cell(state.settings.write_subs, theme),
                     SettingField::WriteAutoSubs => {
-                        on_off(state.settings.write_auto_subs).to_string()
+                        toggle_cell(state.settings.write_auto_subs, theme)
                     }
-                    SettingField::SubLangs => state.settings.sub_langs.clone(),
-                    SettingField::SubFormat => state.settings.sub_format.clone(),
-                    SettingField::WeakPc => on_off(state.settings.weak_pc).to_string(),
-                    SettingField::Concurrency => state.settings.concurrency.to_string(),
+                    SettingField::SubLangs => Cell::from(format!(" {} ", state.settings.sub_langs))
+                        .style(Style::default().fg(theme.info)),
+                    SettingField::SubFormat => Cell::from(format!(
+                        " {} ",
+                        state.settings.sub_format
+                    ))
+                    .style(theme.pill(theme.accent, theme.bg_elevated, true)),
+                    SettingField::WeakPc => toggle_cell(state.settings.weak_pc, theme),
+                    SettingField::Concurrency => Cell::from(format!(
+                        " {}x ",
+                        state.settings.concurrency
+                    ))
+                    .style(theme.pill(theme.info, theme.bg_elevated, true)),
                     SettingField::RateLimitMbps => {
                         if state.settings.rate_limit_mib_s == 0 {
-                            "unlimited".to_string()
+                            Cell::from(" unlimited ").style(theme.muted_style())
                         } else {
-                            format!("{} MiB/s", state.settings.rate_limit_mib_s)
+                            Cell::from(format!(" {} MiB/s ", state.settings.rate_limit_mib_s))
+                                .style(theme.pill(theme.warning, theme.bg_elevated, true))
                         }
                     }
                     SettingField::InitialSearchLimit => {
-                        format!("{} videos", state.settings.initial_search_limit)
+                        Cell::from(format!(" {} videos ", state.settings.initial_search_limit))
+                            .style(theme.pill(theme.accent, theme.bg_elevated, true))
                     }
                     SettingField::ArabicShaping => {
-                        on_off(state.settings.arabic_shaping).to_string()
+                        toggle_cell(state.settings.arabic_shaping, theme)
                     }
                 }
             };
-            let val_style = if is_editing_row {
-                Style::default()
-                    .fg(theme.warning)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.info)
+            let hint = match field {
+                SettingField::AudioLang => "Enter (blank=auto, e.g. en)",
+                SettingField::InitialSearchLimit => "h/l or Space (20..100)",
+                SettingField::ArabicShaping => "On for Windows/conhost",
+                _ if field.is_text() => "Enter to edit",
+                _ => "h/l or Space",
             };
             Row::new([
-                Cell::from(field.label()),
-                Cell::from(value).style(val_style),
-                Cell::from(match field {
-                    SettingField::AudioLang => "Enter (blank=auto, e.g. en)",
-                    SettingField::InitialSearchLimit => "h/l or Space (20..100)",
-                    SettingField::ArabicShaping => "On for Windows/conhost",
-                    _ if field.is_text() => "Enter to edit",
-                    _ => "h/l or Space",
-                })
-                .style(theme.muted_style()),
+                Cell::from(format!(" {}", field.label())).style(
+                    Style::default().fg(theme.fg_primary).add_modifier(
+                        if idx == state.settings.selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        },
+                    ),
+                ),
+                val_cell,
+                Cell::from(hint).style(theme.muted_style()),
             ])
+            .style(Style::default().bg(theme.row_bg(idx)))
         })
         .collect();
 
     let table = Table::new(
         rows,
         [
-            Constraint::Length(26),
-            Constraint::Percentage(42),
+            Constraint::Length(28),
+            Constraint::Percentage(40),
             Constraint::Length(28),
         ],
     )
@@ -109,17 +147,20 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     state.regions.list_offset = table_state.offset();
 }
 
-fn settings_title(theme: &Theme) -> ratatui::text::Span<'static> {
-    ratatui::text::Span::styled(
-        " Settings (applies to newly queued jobs) ",
-        theme.title_style(),
-    )
-}
-
-fn on_off(v: bool) -> &'static str {
-    if v {
-        "on"
+fn toggle_cell(enabled: bool, theme: &Theme) -> Cell<'static> {
+    if enabled {
+        let label = if theme.ascii { " ON " } else { " ● ON " };
+        Cell::from(label).style(theme.pill(
+            if theme.ascii {
+                Color::Black
+            } else {
+                theme.bg_canvas
+            },
+            theme.success,
+            true,
+        ))
     } else {
-        "off"
+        let label = if theme.ascii { " OFF " } else { " ○ OFF " };
+        Cell::from(label).style(theme.pill(theme.fg_muted, theme.bg_elevated, false))
     }
 }
