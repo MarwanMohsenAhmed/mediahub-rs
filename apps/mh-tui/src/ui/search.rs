@@ -494,17 +494,17 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     .highlight_symbol(theme.highlight_symbol());
 
     let has_more = state.search.continuation.is_some();
-    let main_area = if state.show_search_preview && chunks[2].width >= 104 {
+    let preview_area = if state.show_search_preview && chunks[2].width >= 104 {
         let preview_w = if chunks[2].width >= 120 { 44 } else { 36 };
         let split = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(60), Constraint::Length(preview_w)])
             .split(chunks[2]);
-        draw_preview_pane(frame, split[1], state, theme);
-        split[0]
+        Some((split[0], split[1]))
     } else {
-        chunks[2]
+        None
     };
+    let main_area = preview_area.map(|(m, _)| m).unwrap_or(chunks[2]);
 
     let (table_area, more_area) = if has_more && main_area.height >= 6 {
         let v = Layout::default()
@@ -527,6 +527,10 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     state.regions.list_area = Some(inner);
     state.regions.list_row_height = 1;
     state.regions.list_offset = table_state.offset();
+
+    if let Some((_, p_area)) = preview_area {
+        draw_preview_pane(frame, p_area, state, theme);
+    }
 
     if let Some(m_rect) = more_area {
         let label = format!(
@@ -553,7 +557,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     }
 }
 
-fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.border_type())
@@ -581,16 +585,26 @@ fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         ])
         .split(inner);
 
-    if theme.ascii {
+    if state.settings.thumb_mode == thumbs::ThumbMode::Off {
+        frame.render_widget(
+            Paragraph::new("[thumbnails off]").style(theme.muted_style()),
+            parts[0],
+        );
+    } else if theme.ascii {
         frame.render_widget(
             Paragraph::new("[thumbnail]\n(disabled with --ascii)").style(theme.muted_style()),
             parts[0],
         );
     } else if let Some(url) = thumbs::pick_thumbnail_url(&card.thumbnails) {
+        let use_sixel = state.settings.thumb_mode.uses_sixel(theme.ascii) && state.modal.is_none();
         match state.thumbs.get(url) {
             Some(Some(cached)) => {
-                let lines = cached.render_half_blocks(parts[0].width, parts[0].height);
-                frame.render_widget(Paragraph::new(lines), parts[0]);
+                if use_sixel {
+                    state.regions.thumb_slot = Some((parts[0], url.to_string()));
+                } else {
+                    let lines = cached.render_half_blocks(parts[0].width, parts[0].height);
+                    frame.render_widget(Paragraph::new(lines), parts[0]);
+                }
             }
             Some(None) => {
                 frame.render_widget(

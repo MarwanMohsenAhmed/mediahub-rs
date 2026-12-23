@@ -15,6 +15,7 @@ path = "src/main.rs"
 arabic_reshaper = "0.4.2"
 async-trait.workspace = true
 clap.workspace = true
+color_quant = "1.1.0"
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util.workspace = true
 image = { version = "0.25.6", default-features = false, features = ["jpeg", "png", "webp"] }

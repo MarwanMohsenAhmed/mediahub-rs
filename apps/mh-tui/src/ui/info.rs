@@ -52,7 +52,10 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         return;
     };
 
-    let show_thumb = !theme.ascii && area.width >= 88 && !result.item.thumbnails.is_empty();
+    let show_thumb = !theme.ascii
+        && state.settings.thumb_mode != thumbs::ThumbMode::Off
+        && area.width >= 88
+        && !result.item.thumbnails.is_empty();
     let header_h = if show_thumb { 8 } else { 6 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -180,10 +183,16 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             hsplit[0],
         );
         if let Some(url) = thumbs::pick_thumbnail_url(&item.thumbnails) {
+            let use_sixel =
+                state.settings.thumb_mode.uses_sixel(theme.ascii) && state.modal.is_none();
             match state.thumbs.get(url) {
                 Some(Some(cached)) => {
-                    let lines = cached.render_half_blocks(hsplit[1].width, hsplit[1].height);
-                    frame.render_widget(Paragraph::new(lines), hsplit[1]);
+                    if use_sixel {
+                        state.regions.thumb_slot = Some((hsplit[1], url.to_string()));
+                    } else {
+                        let lines = cached.render_half_blocks(hsplit[1].width, hsplit[1].height);
+                        frame.render_widget(Paragraph::new(lines), hsplit[1]);
+                    }
                 }
                 Some(None) => {
                     frame.render_widget(

@@ -96,12 +96,17 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                     SettingField::ArabicShaping => {
                         toggle_cell(state.settings.arabic_shaping, theme)
                     }
+                    SettingField::ThumbMode => {
+                        Cell::from(format!(" {} ", state.settings.thumb_mode.label()))
+                            .style(theme.pill(theme.accent, theme.bg_elevated, true))
+                    }
                 }
             };
             let hint = match field {
                 SettingField::AudioLang => "Enter (blank=auto, e.g. en)",
                 SettingField::InitialSearchLimit => "h/l or Space (20..100)",
                 SettingField::ArabicShaping => "On for Windows/conhost",
+                SettingField::ThumbMode => "auto = HD Sixel if supported",
                 _ if field.is_text() => "Enter to edit",
                 _ => "h/l or Space",
             };

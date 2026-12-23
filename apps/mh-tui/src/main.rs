@@ -9,7 +9,7 @@ mod ui;
 mod worker;
 
 use std::collections::HashMap;
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,14 +231,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cancel_tokens: HashMap<u64, Arc<Notify>> = HashMap::new();
     let mut term_events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    let mut sixel = SixelPresenter::new();
+    let mut prev_tab = state.tab;
 
     loop {
-        if !cli.ascii {
+        if !cli.ascii && state.settings.thumb_mode != thumbs::ThumbMode::Off {
             maybe_prefetch_active_thumb(&mut state, &net, &tx);
         }
+        let had_sixel = sixel.last.is_some();
+        let wants_sixel = state.intro_ticks_left == 0
+            && state.modal.is_none()
+            && state.settings.thumb_mode.uses_sixel(cli.ascii);
+        if had_sixel && (!wants_sixel || state.tab != prev_tab) {
+            guard.terminal.clear()?;
+            sixel.last = None;
+        }
+        prev_tab = state.tab;
         guard.terminal.draw(|frame| {
             ui::draw(frame, &mut state, &theme);
         })?;
+        if let Err(err) = sixel.sync(&state, &theme) {
+            tracing::debug!(error = %err, "sixel render skipped");
+        }
 
         if state.should_quit {
             break;
@@ -279,7 +293,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
-                        Event::Resize(_, _) => {}
+                        Event::Resize(_, _) => {
+                            sixel.refresh_cell_size();
+                            sixel.last = None;
+                            guard.terminal.clear()?;
+                        }
                         _ => {}
                     }
                 } else {
@@ -293,6 +311,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token.notify_waiters();
     }
     Ok(())
+}
+
+struct SixelPresenter {
+    last: Option<(String, ratatui::layout::Rect)>,
+    cache: HashMap<(String, u32, u32), String>,
+    cell_px: (u32, u32),
+}
+
+impl SixelPresenter {
+    fn new() -> Self {
+        Self {
+            last: None,
+            cache: HashMap::new(),
+            cell_px: thumbs::query_cell_pixels(),
+        }
+    }
+
+    fn refresh_cell_size(&mut self) {
+        self.cell_px = thumbs::query_cell_pixels();
+    }
+
+    fn sync(&mut self, state: &AppState, theme: &Theme) -> io::Result<()> {
+        let Some((rect, url)) = state.regions.thumb_slot.clone() else {
+            if let Some((_, old_rect)) = self.last.take() {
+                erase_rect_cells(old_rect, theme)?;
+            }
+            return Ok(());
+        };
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(prev_url, prev_rect)| prev_url == &url && *prev_rect == rect)
+        {
+            return Ok(());
+        }
+        if let Some((_, old_rect)) = self.last.take() {
+            erase_rect_cells(old_rect, theme)?;
+        }
+        let Some(Some(thumb)) = state.thumbs.get(&url) else {
+            return Ok(());
+        };
+        let px_w = (rect.width as u32).saturating_mul(self.cell_px.0);
+        let px_h = (rect.height as u32).saturating_mul(self.cell_px.1);
+        let key = (url.clone(), px_w, px_h);
+        let encoded = if let Some(hit) = self.cache.get(&key) {
+            hit.clone()
+        } else {
+            let Some(data) = thumb.render_sixel(px_w, px_h) else {
+                return Ok(());
+            };
+            if self.cache.len() >= 32 {
+                self.cache.clear();
+            }
+            self.cache.insert(key, data.clone());
+            data
+        };
+        let mut stdout = io::stdout();
+        // Save cursor, jump to thumbnail slot top-left (1-based), emit Sixel, restore cursor.
+        write!(
+            stdout,
+            "\x1b7\x1b[{};{}H{}\x1b8",
+            rect.y + 1,
+            rect.x + 1,
+            encoded
+        )?;
+        stdout.flush()?;
+        self.last = Some((url, rect));
+        Ok(())
+    }
+}
+
+fn erase_rect_cells(rect: ratatui::layout::Rect, theme: &Theme) -> io::Result<()> {
+    let mut stdout = io::stdout();
+    let spaces = " ".repeat(rect.width as usize);
+    let bg_seq = match theme.bg_panel {
+        ratatui::style::Color::Rgb(r, g, b) => format!("\x1b[48;2;{r};{g};{b}m"),
+        _ => "\x1b[0m".to_string(),
+    };
+    write!(stdout, "\x1b7{bg_seq}")?;
+    for row in rect.y..rect.bottom() {
+        write!(stdout, "\x1b[{};{}H{spaces}", row + 1, rect.x + 1)?;
+    }
+    write!(stdout, "\x1b[0m\x1b8")?;
+    stdout.flush()
 }
 
 fn maybe_prefetch_active_thumb(state: &mut AppState, net: &NetClient, tx: &mpsc::Sender<AppEvent>) {

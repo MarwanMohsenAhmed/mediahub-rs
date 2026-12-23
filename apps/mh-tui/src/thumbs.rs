@@ -2,11 +2,90 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use color_quant::NeuQuant;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 use mh_net::NetClient;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+
+/// Thumbnail rendering protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThumbMode {
+    Auto,
+    Sixel,
+    HalfBlock,
+    Off,
+}
+
+impl ThumbMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::Sixel,
+            Self::Sixel => Self::HalfBlock,
+            Self::HalfBlock => Self::Off,
+            Self::Off => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sixel => "sixel (HD)",
+            Self::HalfBlock => "halfblock",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn uses_sixel(self, ascii: bool) -> bool {
+        if ascii {
+            return false;
+        }
+        match self {
+            Self::Sixel => true,
+            Self::HalfBlock | Self::Off => false,
+            Self::Auto => detect_sixel_support(),
+        }
+    }
+}
+
+/// Best-effort runtime detection for terminals with native Sixel graphics (e.g. Windows Terminal 1.22+).
+pub fn detect_sixel_support() -> bool {
+    if std::env::var_os("WT_SESSION").is_some() {
+        return true;
+    }
+    if let Ok(term_prog) = std::env::var("TERM_PROGRAM") {
+        let lp = term_prog.to_ascii_lowercase();
+        if lp.contains("wezterm")
+            || lp.contains("iterm")
+            || lp.contains("mintty")
+            || lp.contains("mlterm")
+            || lp.contains("contour")
+            || lp.contains("blackbox")
+        {
+            return true;
+        }
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        let lt = term.to_ascii_lowercase();
+        if lt.contains("foot") || lt.contains("yaft") || lt.contains("sixel") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Queries terminal cell pixel dimensions, falling back to a safe `9x18` estimate.
+pub fn query_cell_pixels() -> (u32, u32) {
+    if let Ok(ws) = crossterm::terminal::window_size() {
+        if ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0 {
+            let cw = (ws.width as u32 / ws.columns as u32).clamp(4, 32);
+            let ch = (ws.height as u32 / ws.rows as u32).clamp(8, 64);
+            return (cw, ch);
+        }
+    }
+    (9, 18)
+}
 
 /// Maximum bytes read for a single thumbnail image (prevents unbounded allocations).
 pub const MAX_THUMB_BYTES: usize = 2 * 1024 * 1024;
@@ -73,6 +152,125 @@ impl CachedThumb {
         }
         lines
     }
+
+    /// Encodes this thumbnail as a native true-pixel Sixel escape sequence sized to fit
+    /// within `max_px_w` × `max_px_h` pixels (using 256-color NeuQuant palette + RLE).
+    pub fn render_sixel(&self, max_px_w: u32, max_px_h: u32) -> Option<String> {
+        if max_px_w < 16 || max_px_h < 12 {
+            return None;
+        }
+        let src = crop_letterbox_16_9(&self.image);
+        let resized = src.resize(max_px_w, max_px_h, FilterType::Lanczos3);
+        let rgba = resized.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some(encode_sixel_rgba(rgba.as_raw(), w as usize, h as usize))
+    }
+}
+
+/// Encodes an RGBA8 image into a compact RLE Sixel DCS sequence (`ESC P 0;1 q ... ESC \`).
+pub fn encode_sixel_rgba(rgba: &[u8], width: usize, height: usize) -> String {
+    const MAX_COLORS: usize = 192;
+    let nq = NeuQuant::new(10, MAX_COLORS, rgba);
+    let palette = nq.color_map_rgb();
+    let num_colors = palette.len() / 3;
+
+    let mut indexed = Vec::with_capacity(width * height);
+    for px in rgba.chunks_exact(4) {
+        indexed.push(nq.index_of(px) as u8);
+    }
+
+    let mut out = String::with_capacity(width * height / 2 + num_colors * 16 + 32);
+    out.push_str("\x1bP0;1q\"1;1;");
+    out.push_str(&width.to_string());
+    out.push(';');
+    out.push_str(&height.to_string());
+
+    for i in 0..num_colors {
+        let r = (palette[i * 3] as u32 * 100 + 127) / 255;
+        let g = (palette[i * 3 + 1] as u32 * 100 + 127) / 255;
+        let b = (palette[i * 3 + 2] as u32 * 100 + 127) / 255;
+        out.push('#');
+        out.push_str(&i.to_string());
+        out.push_str(";2;");
+        out.push_str(&r.to_string());
+        out.push(';');
+        out.push_str(&g.to_string());
+        out.push(';');
+        out.push_str(&b.to_string());
+    }
+
+    let mut used = vec![false; num_colors];
+    let mut row_masks = vec![0u8; num_colors * width];
+
+    let mut y = 0usize;
+    while y < height {
+        let band_h = (height - y).min(6);
+        used.fill(false);
+
+        for dy in 0..band_h {
+            let bit = 1u8 << dy;
+            let row_off = (y + dy) * width;
+            for x in 0..width {
+                let c = indexed[row_off + x] as usize;
+                if c < num_colors {
+                    used[c] = true;
+                    row_masks[c * width + x] |= bit;
+                }
+            }
+        }
+
+        let mut first_color = true;
+        for (c, &is_used) in used.iter().enumerate() {
+            if !is_used {
+                continue;
+            }
+            if !first_color {
+                out.push('$');
+            }
+            first_color = false;
+            out.push('#');
+            out.push_str(&c.to_string());
+
+            let mask_slice = &mut row_masks[c * width..(c + 1) * width];
+            // Trim trailing zero masks to keep payloads tiny.
+            let mut end = width;
+            while end > 0 && mask_slice[end - 1] == 0 {
+                end -= 1;
+            }
+            let mut x = 0usize;
+            while x < end {
+                let val = mask_slice[x];
+                let mut run = 1usize;
+                while x + run < end && mask_slice[x + run] == val {
+                    run += 1;
+                }
+                let ch = (val + 63) as char;
+                if run >= 4 {
+                    out.push('!');
+                    out.push_str(&run.to_string());
+                    out.push(ch);
+                } else {
+                    for _ in 0..run {
+                        out.push(ch);
+                    }
+                }
+                x += run;
+            }
+            // Clear masks for next band.
+            mask_slice.fill(0);
+        }
+
+        y += 6;
+        if y < height {
+            out.push('-');
+        }
+    }
+
+    out.push_str("\x1b\\");
+    out
 }
 
 /// Bounded in-memory thumbnail cache with deduplicated in-flight URL tracking.
@@ -235,5 +433,19 @@ mod tests {
         let cropped = crop_letterbox_16_9(&box_img);
         assert_eq!(cropped.width(), 480);
         assert_eq!(cropped.height(), 270);
+    }
+
+    #[test]
+    fn encodes_valid_sixel_escape_sequence() -> Result<(), &'static str> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(24, 12, |x, y| {
+            Rgba([(x * 10) as u8, (y * 20) as u8, 128, 255])
+        });
+        let thumb = CachedThumb {
+            image: DynamicImage::ImageRgba8(img),
+        };
+        let sx = thumb.render_sixel(24, 12).ok_or("expected sixel output")?;
+        assert!(sx.starts_with("\x1bP0;1q\"1;1;24;12"));
+        assert!(sx.ends_with("\x1b\\"));
+        Ok(())
     }
 }

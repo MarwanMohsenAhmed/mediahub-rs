@@ -8,7 +8,7 @@ use mh_dl::{AudioCodecChoice, DownloadPhase, DownloadProgress, MergeFormat};
 use mh_types::{ExtractResult, FeedPage, MediaCard, MediaCardKind};
 use ratatui::layout::Rect;
 
-use crate::thumbs::ThumbCache;
+use crate::thumbs::{ThumbCache, ThumbMode};
 
 /// Primary navigation tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -966,10 +966,11 @@ pub enum SettingField {
     RateLimitMbps,
     InitialSearchLimit,
     ArabicShaping,
+    ThumbMode,
 }
 
 impl SettingField {
-    pub const ALL: [SettingField; 13] = [
+    pub const ALL: [SettingField; 14] = [
         Self::OutputDir,
         Self::MergeFormat,
         Self::AudioCodec,
@@ -983,6 +984,7 @@ impl SettingField {
         Self::RateLimitMbps,
         Self::InitialSearchLimit,
         Self::ArabicShaping,
+        Self::ThumbMode,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1000,6 +1002,7 @@ impl SettingField {
             Self::RateLimitMbps => "Rate limit (MiB/s)",
             Self::InitialSearchLimit => "Search fetch count",
             Self::ArabicShaping => "Arabic shaping / RTL",
+            Self::ThumbMode => "Thumbnail quality",
         }
     }
 
@@ -1024,6 +1027,7 @@ pub struct SettingsState {
     pub rate_limit_mib_s: u32,
     pub initial_search_limit: usize,
     pub arabic_shaping: bool,
+    pub thumb_mode: ThumbMode,
     pub selected: usize,
     pub edit_buffer: String,
 }
@@ -1044,6 +1048,7 @@ impl SettingsState {
             rate_limit_mib_s: 0,
             initial_search_limit: 20,
             arabic_shaping: cfg!(windows),
+            thumb_mode: ThumbMode::Auto,
             selected: 0,
             edit_buffer: String::new(),
         }
@@ -1112,6 +1117,13 @@ impl SettingsState {
             }
             SettingField::ArabicShaping => {
                 self.arabic_shaping = !self.arabic_shaping;
+            }
+            SettingField::ThumbMode => {
+                self.thumb_mode = if delta >= 0 {
+                    self.thumb_mode.cycle()
+                } else {
+                    self.thumb_mode.cycle().cycle().cycle()
+                };
             }
             SettingField::OutputDir | SettingField::AudioLang | SettingField::SubLangs => {}
         }
@@ -1235,6 +1247,8 @@ pub struct LayoutRegions {
     pub list_area: Option<Rect>,
     pub list_row_height: u16,
     pub list_offset: usize,
+    /// Slot reserved for a native Sixel thumbnail overlay rendered after `terminal.draw()`.
+    pub thumb_slot: Option<(Rect, String)>,
 }
 
 impl LayoutRegions {
@@ -1250,6 +1264,7 @@ impl LayoutRegions {
         self.list_area = None;
         self.list_row_height = 1;
         self.list_offset = 0;
+        self.thumb_slot = None;
     }
 
     pub fn button_at(&self, col: u16, row: u16) -> Option<MouseAction> {
