@@ -16,13 +16,18 @@ fn is_arabic(c: char) -> bool {
     )
 }
 
+/// Returns `true` when `text` contains any Arabic Unicode character.
+pub fn contains_arabic(text: &str) -> bool {
+    text.chars().any(is_arabic)
+}
+
 /// Reshapes connected Arabic glyphs and applies Unicode BiDi visual reordering
 /// when `enabled` is `true` and `text` actually contains Arabic characters.
 ///
 /// Strings without Arabic characters are returned unchanged with zero allocation
 /// overhead beyond `to_string()`.
 pub fn shape_display(text: &str, enabled: bool) -> String {
-    if !enabled || !text.chars().any(is_arabic) {
+    if !enabled || !contains_arabic(text) {
         return text.to_string();
     }
     let reshaped = arabic_reshape(text);

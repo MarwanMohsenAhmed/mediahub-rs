@@ -49,11 +49,27 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             },
         ));
     let ar = state.settings.arabic_shaping;
+    let has_arabic = ar && crate::bidi::contains_arabic(&state.search.input);
     let input_line = if state.search.input.is_empty() && !editing {
         Line::from(Span::styled(
             "Click here or press '/' to search or paste a URL...",
             theme.muted_style(),
         ))
+    } else if editing && has_arabic {
+        // Shape & reorder Arabic live while typing so RTL input is readable immediately.
+        let shaped = shape_display(&state.search.input, true);
+        let cursor_style = Style::default()
+            .fg(if theme.ascii {
+                Color::Black
+            } else {
+                theme.bg_canvas
+            })
+            .bg(theme.accent)
+            .add_modifier(Modifier::BOLD);
+        Line::from(vec![
+            Span::styled(" ", cursor_style),
+            Span::styled(shaped, Style::default().fg(theme.fg_primary)),
+        ])
     } else if editing {
         let chars: Vec<char> = state.search.input.chars().collect();
         let cur = state.search.cursor.min(chars.len());
@@ -171,9 +187,9 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
     frame.render_widget(Paragraph::new(Line::from(act_spans)), act_inner);
 
     // Sleek pill navigation & filter strip.
-    let mut x = chunks[1].x;
+    let mut x = chunks[1].x + 1;
     let y = chunks[1].y;
-    let mut filter_spans: Vec<Span<'_>> = Vec::new();
+    let mut filter_spans: Vec<Span<'_>> = vec![Span::raw(" ")];
 
     let back_label = if state.search.back_stack.len() > 1 {
         format!(" < Back ({}) ", state.search.back_stack.len())
