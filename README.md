@@ -303,6 +303,21 @@ mh search "lofi hip hop" --limit 30 --sort date --type video --duration long --f
 mh --cookies-from-browser chrome:Default download dQw4w9WgXcQ 1080p -o downloads
 ```
 
+### Interactive Terminal UI (`mh-tui`)
+
+`mh-tui` is a separate workspace binary (`ratatui` + `crossterm`, leaving `mh` unchanged) for searching/browsing, inspecting formats, and managing a live download queue with mouse and keyboard support.
+
+```bash
+# Run from source (or install with: cargo install --path apps/mh-tui)
+cargo run --release -p mh-tui -- -o downloads
+
+# Options for low-end PCs, Termux/basic terminals, cookies, and locale
+mh-tui --weak-pc --ascii --cookies-from-browser firefox -o downloads
+mh-tui --hl ar --gl EG -j 4 -o downloads
+```
+
+Key tabs & controls: `1`–`4` / `Tab` (or click tabs) to switch **Search**, **Info**, **Queue**, and **Settings**; `/` to enter a search query, channel/playlist URL, or video URL/ID; `j`/`k` or arrows/scroll wheel to move; `Space` to multi-select search items or pair `[V]`/`[A]` formats; `b`/`7`/`3`/`a`/`d` to queue downloads; `n` for next page; `x`/`r`/`c` to cancel/retry/clear in Queue; `?` for the full keybinding modal; `q` or `Ctrl-C` to quit.
+
 ---
 
 ## Honest Benchmarks — Alpha Progression
@@ -381,6 +396,7 @@ Alpha.2 improved this rubric to **89** and Alpha.3 scored **88** (search overlap
 flowchart TB
     subgraph Apps["Frontends"]
         CLI["mh-cli<br/>Fast CLI frontend"]
+        TUI["mh-tui<br/>Interactive ratatui TUI"]
         LAUNCHER["mh-launcher<br/>TOML manifest scanner + process launcher"]
     end
 
@@ -398,6 +414,8 @@ flowchart TB
 
     CLI --> CORE
     CLI --> DL
+    TUI --> CORE
+    TUI --> DL
     LAUNCHER --> TYPES
     CORE --> YT
     CORE --> NET
@@ -412,7 +430,7 @@ flowchart TB
     classDef plugin fill:#1e293b,stroke:#f59e0b,stroke-width:2px,color:#f8fafc
     classDef infra fill:#0f172a,stroke:#a855f7,stroke-width:2px,color:#f8fafc
 
-    class CLI,LAUNCHER app
+    class CLI,TUI,LAUNCHER app
     class CORE,TYPES core
     class YT,DL plugin
     class NET,CACHE infra
@@ -421,6 +439,7 @@ flowchart TB
 | Crate | Responsibility |
 | :--- | :--- |
 | `mh-cli` | Fast CLI frontend (`info`, `formats`, `download`, `search`, `browse`, `plugins`) |
+| `mh-tui` | Interactive terminal UI (`ratatui` + `crossterm`) for search/browse, format pairing, live queue, and settings |
 | `mh-launcher` | TOML manifest scanner + process launcher |
 | `mh-core` | O(1) DomainRouter + URL normalization · Registry · Selector · M3U8 HLS Parser |
 | `mh-types` | SitePlugin · HostServices · PluginError · Subtitles · Chapters |

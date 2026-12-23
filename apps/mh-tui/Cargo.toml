@@ -1,0 +1,30 @@
+[package]
+name = "mh-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mh-tui"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures-util.workspace = true
+mh-cache.workspace = true
+mh-core.workspace = true
+mh-dl.workspace = true
+mh-net.workspace = true
+mh-plugin-youtube.workspace = true
+mh-types.workspace = true
+ratatui = "0.30"
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
