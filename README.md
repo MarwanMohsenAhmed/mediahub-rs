@@ -25,7 +25,7 @@
   <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Async-Tokio-000000?style=for-the-badge&amp;logo=tokio&amp;logoColor=white" alt="Tokio" />
   <img src="https://img.shields.io/badge/TLS-Rustls%20(No%20OpenSSL)-22c55e?style=for-the-badge&amp;logo=letsencrypt&amp;logoColor=white" alt="Rustls" />
-  <img src="https://img.shields.io/badge/Tests-206%20Linux%20%7C%20208%20Win%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="206 Linux / 208 Windows Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-226%20Linux%20%7C%20228%20Win%20Passing-22c55e?style=for-the-badge&amp;logo=checkmarx&amp;logoColor=white" alt="226 Linux / 228 Windows Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="MIT License" />
 </p>
 
@@ -51,10 +51,10 @@
 
 | Cold Start (`p50`, Linux) | Info Latency (`p50`) | Release Binary (Linux x86_64) | Native Muxing | Test Suite |
 | :---: | :---: | :---: | :---: | :---: |
-| **`~3.5 ms`** | **`1.58 s`** | **`8.48 MiB`** | **MP4/fMP4 + WebM** | **`206` Linux · `208` Win** |
+| **`~3.5 ms`** | **`1.58 s`** | **`8.48 MiB`** | **MP4/fMP4 + WebM** | **`226` Linux · `228` Win** |
 | zero network | vs `yt-dlp` `4.86 s` | single binary · `rustls` + bundled SQLite | pure Rust (`mh-mux`) | default features (`+8` w/ `js-decipher`) |
 
-Cold start, release binary size (`8.48 MiB` / `8,890,416 B` stripped Linux x86_64), and default workspace tests (`206` passed on Linux; Windows adds `2` DPAPI browser-cookie tests for `208` total) are measured on the current tree with default features (experimental QuickJS deciphering is opt-in via `--features js-decipher`). Windows PE startup is slower (~30 ms) due to PE loading and Defender scanning.
+Cold start, release binary size (`8.48 MiB` / `8,890,416 B` stripped Linux x86_64), and default workspace tests (`226` passed on Linux; Windows adds `2` DPAPI browser-cookie tests for `228` total, including `19` `mh-tui` tests) are measured on the current tree with default features (experimental QuickJS deciphering is opt-in via `--features js-decipher`). Windows PE startup is slower (~30 ms) due to PE loading and Defender scanning.
 
 </div>
 
@@ -305,18 +305,24 @@ mh --cookies-from-browser chrome:Default download dQw4w9WgXcQ 1080p -o downloads
 
 ### Interactive Terminal UI (`mh-tui`)
 
-`mh-tui` is a separate workspace binary (`ratatui` + `crossterm`, leaving `mh` unchanged) for searching/browsing, inspecting formats, and managing a live download queue with mouse and keyboard support.
+`mh-tui` is a separate workspace binary (`ratatui` + `crossterm`, leaving `mh` unchanged at `9.31 MiB` Windows / `8.48 MiB` Linux) with a modern dark layered pill UI, skippable animated splash intro, full mouse + keyboard controls, native **HD Sixel** thumbnails (auto-detected on Windows Terminal / WezTerm / iTerm2 / foot with `Lanczos3` half-block fallback), and optional pure-Rust **Arabic glyph shaping + BiDi RTL** reordering.
 
 ```bash
 # Run from source (or install with: cargo install --path apps/mh-tui)
 cargo run --release -p mh-tui -- -o downloads
 
-# Options for low-end PCs, Termux/basic terminals, cookies, and locale
+# Useful flags: skip splash intro, low-end PC mode, ASCII fallback, cookies, locale
+mh-tui --no-intro -o downloads
 mh-tui --weak-pc --ascii --cookies-from-browser firefox -o downloads
 mh-tui --hl ar --gl EG -j 4 -o downloads
 ```
 
-Key tabs & controls: `1`–`5` / `Tab` (or click tabs) to switch **Search/URL**, **Info**, **SQ (Setup Queue / Chain Install)**, **Queue**, and **Settings**; `/` (or click input box) to search or paste a URL with `[ Go ]`, `[Undo]`, `[Redo]`, `[Clear]`, `Ctrl-Z`/`Ctrl-Y`/`Ctrl-U`/`Ctrl-W`, `Up`/`Down` query history, and `[< Back]`/`[>]` navigation; `[s]ort` (instant client-side `relevance`/`views`/`newest`/`duration`), `[u]p` upload-date filter (`hour`/`today`/`week`/`month`/`year`), `[n] Load More Results` pagination past 20 items, and toggleable truecolor half-block (`▀`) thumbnails (`p`, auto-fallback under `--ascii`); in **Search** or **Info**, mark videos (`Space`, click checkbox, or `a` for all) and press `Shift-D` / click **`[+SQ]`** to stage multiple videos and **multiple formats per video** in **SQ**, reorder (`Shift-J`/`K`), toggle subs, and hit **`[> Start]`** to download **1-by-1** (or `2x`/`3x` parallel) in **Queue**; `?` for the full keybinding/mouse modal; `q` or `Ctrl-C` to quit.
+**Highlights & Controls**
+- **5 tabs** (`1`–`5` / `Tab` / click): **Search/URL** · **Info** (with Views, Likes from `/next`, Upload Date & thumbnail) · **SQ (Setup Queue / Chain Install)** · **Queue** (animated shimmer progress bars) · **Settings**.
+- **Search & editing:** `/` or click input box for queries, video URLs/IDs, or `@channel`/playlists; `[ Go ]`, `[Undo]` (`Ctrl-Z`), `[Redo]` (`Ctrl-Y`), `[Clear]` (`Ctrl-U`), `Ctrl-W` delete word, bracketed paste, `Up`/`Down` query history, and `[< Back]`/`[>]` navigation; live Arabic shaping while typing.
+- **Filtering & pagination:** instant client-side `[s]ort` (`relevance`/`views`/`newest`/`duration` — preserves loaded pages and marked items), server-side `[u]p` upload-date filter (`hour`/`today`/`week`/`month`/`year`), configurable **`Search fetch count`** (`20`–`100`) in Settings, and **`[n] Load More Results`** continuation bar.
+- **Chain Install (SQ):** mark videos (`Space`, click checkbox, or `a` for all) and press `Shift-D` / click **`[+SQ]`** to stage multiple videos and **multiple formats per video**, apply bulk presets, toggle per-item subtitles, reorder (`Shift-J`/`K`), inspect in Info, and press **`Enter` / `[> Start]`** to download **1-by-1** (default) or `2x`/`3x` parallel.
+- **Thumbnails & Arabic:** toggle `Thumbnail quality` (`auto` / `sixel (HD)` / `halfblock` / `off`, `p` to hide/show preview pane) and `Arabic shaping / RTL` (default **on** on Windows) inside **5 Settings**. Press `?` for the full keybinding/mouse overlay, or `q` / `Ctrl-C` to quit.
 
 ---
 
@@ -336,7 +342,7 @@ Key tabs & controls: `1`–`5` / `Tab` (or click tabs) to switch **Search/URL**,
 | Alpha Harsh Rubric | 82 | **89** | 88 | 86 *(+Deno 83)* | not re-run |
 | Original Harsh Protocol (trend only: `44 → 78 → 85 → 84`) | 85 | — | 84 | 70 *(~76 +Deno)* | not re-run |
 
-Zero hard fails for `mh` in every Alpha.3 run and in the Beta Final Gauntlet (no silent corruption, no stdout pollution, no panic, no hang, no path traversal). Alpha.3 beats `yt-dlp` no-JS on all three Alpha rubrics. The Alpha.4 candidate's full three-harness rerun was aborted on a rate-limited network (ASR timedtext HTTP 429, info p50 gate not met in that environment), so Alpha.3 remains the last verified score on the older rubrics; Beta was scored on the new **Beta Final Gauntlet** rubric (daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10; gate ≥88, zero hard fails; measured at `cbdfc16` with 93/93 pre-run tests). The rubrics are **not** interchangeable. Post-`cbdfc16` architectural and security fixes bring the default test suite to 206 passing on Linux (208 on Windows; 214 with `--features js-decipher`); the live gauntlet was not re-run on the current tree, so the historical 98/100 score applies strictly to `cbdfc16`.
+Zero hard fails for `mh` in every Alpha.3 run and in the Beta Final Gauntlet (no silent corruption, no stdout pollution, no panic, no hang, no path traversal). Alpha.3 beats `yt-dlp` no-JS on all three Alpha rubrics. The Alpha.4 candidate's full three-harness rerun was aborted on a rate-limited network (ASR timedtext HTTP 429, info p50 gate not met in that environment), so Alpha.3 remains the last verified score on the older rubrics; Beta was scored on the new **Beta Final Gauntlet** rubric (daily 23/25, technical 25/25, advanced 25/25, performance 15/15, vs yt-dlp 10/10; gate ≥88, zero hard fails; measured at `cbdfc16` with 93/93 pre-run tests). The rubrics are **not** interchangeable. Post-`cbdfc16` architectural fixes and the `mh-tui` frontend bring the default test suite to 226 passing on Linux (228 on Windows; 234 with `--features js-decipher`); the live gauntlet was not re-run on the current tree, so the historical 98/100 score applies strictly to `cbdfc16`.
 
 ### Alpha Harsh Rubric Detail (Alpha.1 Run) — `mh` Alpha.1 **82** vs `yt-dlp` no-JS **86** / +Deno **83**
 
@@ -439,7 +445,7 @@ flowchart TB
 | Crate | Responsibility |
 | :--- | :--- |
 | `mh-cli` | Fast CLI frontend (`info`, `formats`, `download`, `search`, `browse`, `plugins`) |
-| `mh-tui` | Interactive terminal UI (`ratatui` + `crossterm`) for search/browse, format pairing, live queue, and settings |
+| `mh-tui` | Modern interactive TUI (`ratatui` + `crossterm`) with splash intro, HD Sixel/halfblock thumbnails, Arabic shaping/BiDi, SQ chain-install, live shimmer queue, mouse & keyboard controls |
 | `mh-launcher` | TOML manifest scanner + process launcher |
 | `mh-core` | O(1) DomainRouter + URL normalization · Registry · Selector · M3U8 HLS Parser |
 | `mh-types` | SitePlugin · HostServices · PluginError · Subtitles · Chapters |
