@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 use ratatui::Frame;
 
 use crate::app::{AppState, MouseAction};
+use crate::bidi::shape_display;
 use crate::theme::Theme;
 
 pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
@@ -143,6 +144,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
     );
+    let ar = state.settings.arabic_shaping;
     let rows: Vec<Row> = state
         .sq
         .iter()
@@ -156,7 +158,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                 .join(" ");
             Row::new([
                 Cell::from(format!("{}", idx + 1)),
-                Cell::from(item.title.as_str()),
+                Cell::from(shape_display(&item.title, ar)),
                 Cell::from(item.duration_text.as_deref().unwrap_or("—")),
                 Cell::from(item.view_count_text.as_deref().unwrap_or("—")),
                 Cell::from(fmts).style(Style::default().fg(theme.info)),

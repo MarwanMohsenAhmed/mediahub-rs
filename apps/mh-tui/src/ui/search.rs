@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, 
 use ratatui::Frame;
 
 use crate::app::{AppState, FeedMode, InputMode, MouseAction};
+use crate::bidi::shape_display;
 use crate::theme::Theme;
 use crate::thumbs;
 
@@ -46,6 +47,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                 theme.muted_style()
             },
         ));
+    let ar = state.settings.arabic_shaping;
     let input_line = if state.search.input.is_empty() && !editing {
         Line::from(Span::styled(
             "Click here or press '/' to search or paste a URL...",
@@ -73,7 +75,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         ])
     } else {
         Line::from(Span::styled(
-            state.search.input.as_str(),
+            shape_display(&state.search.input, ar),
             Style::default().fg(theme.fg_primary),
         ))
     };
@@ -368,8 +370,11 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             Row::new([
                 Cell::from(mark),
                 Cell::from(kind_str).style(Style::default().fg(kind_color)),
-                Cell::from(card.title.as_str()),
-                Cell::from(card.channel_name.as_deref().unwrap_or("")),
+                Cell::from(shape_display(&card.title, ar)),
+                Cell::from(shape_display(
+                    card.channel_name.as_deref().unwrap_or(""),
+                    ar,
+                )),
                 Cell::from(card.duration_text.as_deref().unwrap_or("")),
                 Cell::from(card.view_count_text.as_deref().unwrap_or("")),
             ])
@@ -394,9 +399,10 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
 
     let has_more = state.search.continuation.is_some();
     let main_area = if state.show_search_preview && chunks[2].width >= 104 {
+        let preview_w = if chunks[2].width >= 120 { 44 } else { 36 };
         let split = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(60), Constraint::Length(36)])
+            .constraints([Constraint::Min(60), Constraint::Length(preview_w)])
             .split(chunks[2]);
         draw_preview_pane(frame, split[1], state, theme);
         split[0]
@@ -462,7 +468,7 @@ fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         return;
     };
 
-    let thumb_h = inner.height.saturating_sub(6).clamp(4, 11);
+    let thumb_h = inner.height.saturating_sub(5).clamp(5, 14);
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(thumb_h), Constraint::Min(3)])
@@ -503,15 +509,16 @@ fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         );
     }
 
+    let ar = state.settings.arabic_shaping;
     let meta = vec![
         Line::from(Span::styled(
-            card.title.as_str(),
+            shape_display(&card.title, ar),
             Style::default()
                 .fg(theme.fg_primary)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            card.channel_name.as_deref().unwrap_or("—"),
+            shape_display(card.channel_name.as_deref().unwrap_or("—"), ar),
             Style::default().fg(theme.info),
         )),
         Line::from(Span::styled(

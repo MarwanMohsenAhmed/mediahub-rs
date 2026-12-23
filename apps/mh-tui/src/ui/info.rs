@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, 
 use ratatui::Frame;
 
 use crate::app::{format_bytes, format_compact_count, format_duration, AppState, MouseAction};
+use crate::bidi::shape_display;
 use crate::theme::Theme;
 use crate::thumbs;
 
@@ -71,10 +72,11 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         .map(format_compact_count)
         .unwrap_or_else(|| "—".to_string());
 
+    let ar = state.settings.arabic_shaping;
     let meta_lines = vec![
         Line::from(vec![
             Span::styled(
-                format!(" {} ", item.title),
+                format!(" {} ", shape_display(&item.title, ar)),
                 Style::default()
                     .fg(theme.fg_primary)
                     .add_modifier(Modifier::BOLD),
@@ -84,7 +86,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         Line::from(vec![
             Span::styled(" Channel: ", theme.muted_style()),
             Span::styled(
-                item.channel_name.as_deref().unwrap_or("—"),
+                shape_display(item.channel_name.as_deref().unwrap_or("—"), ar),
                 Style::default().fg(theme.info),
             ),
             Span::styled("   Duration: ", theme.muted_style()),

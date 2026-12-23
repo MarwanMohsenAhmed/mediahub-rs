@@ -54,6 +54,12 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                             format!("{} MiB/s", state.settings.rate_limit_mib_s)
                         }
                     }
+                    SettingField::InitialSearchLimit => {
+                        format!("{} videos", state.settings.initial_search_limit)
+                    }
+                    SettingField::ArabicShaping => {
+                        on_off(state.settings.arabic_shaping).to_string()
+                    }
                 }
             };
             let val_style = if is_editing_row {
@@ -68,6 +74,8 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                 Cell::from(value).style(val_style),
                 Cell::from(match field {
                     SettingField::AudioLang => "Enter (blank=auto, e.g. en)",
+                    SettingField::InitialSearchLimit => "h/l or Space (20..100)",
+                    SettingField::ArabicShaping => "On for Windows/conhost",
                     _ if field.is_text() => "Enter to edit",
                     _ => "h/l or Space",
                 })

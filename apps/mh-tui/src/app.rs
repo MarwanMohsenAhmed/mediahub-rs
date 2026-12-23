@@ -260,6 +260,8 @@ pub struct SearchState {
     pub multi_selected: BTreeSet<usize>,
     pub continuation: Option<String>,
     pub loading: bool,
+    /// Target minimum number of cards to load automatically on a fresh search.
+    pub fetch_target: usize,
     pub undo_stack: Vec<(String, usize)>,
     pub redo_stack: Vec<(String, usize)>,
     pub query_history: Vec<String>,
@@ -286,6 +288,7 @@ impl Default for SearchState {
             multi_selected: BTreeSet::new(),
             continuation: None,
             loading: false,
+            fetch_target: 20,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             query_history: Vec::new(),
@@ -961,10 +964,12 @@ pub enum SettingField {
     WeakPc,
     Concurrency,
     RateLimitMbps,
+    InitialSearchLimit,
+    ArabicShaping,
 }
 
 impl SettingField {
-    pub const ALL: [SettingField; 11] = [
+    pub const ALL: [SettingField; 13] = [
         Self::OutputDir,
         Self::MergeFormat,
         Self::AudioCodec,
@@ -976,6 +981,8 @@ impl SettingField {
         Self::WeakPc,
         Self::Concurrency,
         Self::RateLimitMbps,
+        Self::InitialSearchLimit,
+        Self::ArabicShaping,
     ];
 
     pub fn label(self) -> &'static str {
@@ -991,6 +998,8 @@ impl SettingField {
             Self::WeakPc => "Weak-PC mode",
             Self::Concurrency => "Chunk concurrency",
             Self::RateLimitMbps => "Rate limit (MiB/s)",
+            Self::InitialSearchLimit => "Search fetch count",
+            Self::ArabicShaping => "Arabic shaping / RTL",
         }
     }
 
@@ -1013,6 +1022,8 @@ pub struct SettingsState {
     pub weak_pc: bool,
     pub concurrency: usize,
     pub rate_limit_mib_s: u32,
+    pub initial_search_limit: usize,
+    pub arabic_shaping: bool,
     pub selected: usize,
     pub edit_buffer: String,
 }
@@ -1031,6 +1042,8 @@ impl SettingsState {
             weak_pc,
             concurrency: concurrency.clamp(1, 16),
             rate_limit_mib_s: 0,
+            initial_search_limit: 20,
+            arabic_shaping: cfg!(windows),
             selected: 0,
             edit_buffer: String::new(),
         }
@@ -1092,6 +1105,13 @@ impl SettingsState {
             SettingField::RateLimitMbps => {
                 self.rate_limit_mib_s =
                     (self.rate_limit_mib_s as isize + delta).clamp(0, 200) as u32;
+            }
+            SettingField::InitialSearchLimit => {
+                let cur = self.initial_search_limit as isize;
+                self.initial_search_limit = (cur + delta * 20).clamp(20, 100) as usize;
+            }
+            SettingField::ArabicShaping => {
+                self.arabic_shaping = !self.arabic_shaping;
             }
             SettingField::OutputDir | SettingField::AudioLang | SettingField::SubLangs => {}
         }
@@ -2107,10 +2127,37 @@ mod tests {
                 continuation: None,
             },
         );
+        state.search.selected = 0; // "low"
+        state.search.toggle_multi_select();
+        let mut c3 = sample_card("mid", MediaCardKind::Video);
+        c3.view_count_text = Some("50K views".to_string());
+        state.apply_search_page(
+            "test".to_string(),
+            true,
+            FeedPage {
+                title: None,
+                items: vec![c3],
+                continuation: Some("NEXT".to_string()),
+            },
+        );
+        assert_eq!(state.search.results.len(), 3);
         state.search.sort = SortFilter::Views;
         state.search.apply_sort();
+        assert_eq!(state.search.results.len(), 3);
         assert_eq!(state.search.results[0].id, "high");
-        assert_eq!(state.search.results[1].id, "low");
+        assert_eq!(state.search.results[1].id, "mid");
+        assert_eq!(state.search.results[2].id, "low");
+        // Marked selection must follow "low" to its new sorted index (2).
+        assert!(state.search.multi_selected.contains(&2));
+        assert_eq!(state.search.multi_selected.len(), 1);
+
+        // InitialSearchLimit cycles 20..=100 in steps of 20.
+        state.settings.selected = 11; // InitialSearchLimit
+        assert_eq!(state.settings.initial_search_limit, 20);
+        state.settings.adjust_selected(1);
+        assert_eq!(state.settings.initial_search_limit, 40);
+        state.settings.adjust_selected(-2);
+        assert_eq!(state.settings.initial_search_limit, 20);
     }
 
     #[test]

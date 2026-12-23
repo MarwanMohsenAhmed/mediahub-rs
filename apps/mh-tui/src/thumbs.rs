@@ -42,7 +42,10 @@ impl CachedThumb {
         }
         let target_w = max_cols as u32;
         let target_h = (max_rows as u32) * 2;
-        let resized = self.image.resize(target_w, target_h, FilterType::Triangle);
+        // Crop YouTube 4:3 letterboxed thumbnails (e.g. `hqdefault.jpg` 480x360)
+        // to 16:9 so black top/bottom bars do not waste terminal preview rows.
+        let src = crop_letterbox_16_9(&self.image);
+        let resized = src.resize(target_w, target_h, FilterType::Lanczos3);
         let (w, h) = resized.dimensions();
         if w == 0 || h == 0 {
             return Vec::new();
@@ -110,20 +113,49 @@ impl ThumbCache {
     }
 }
 
-/// Picks a medium-resolution thumbnail URL suitable for crisp terminal previews.
+/// Picks a crisp 16:9 thumbnail URL (avoiding 4:3 letterboxed `hqdefault`/`default` when possible).
 pub fn pick_thumbnail_url(thumbs: &[mh_types::Thumbnail]) -> Option<&str> {
     if thumbs.is_empty() {
         return None;
     }
-    // Prefer a compact ~320-480 px wide image to keep downloads tiny and fast.
+    let is_wide = |t: &&mh_types::Thumbnail| match (t.width, t.height) {
+        (Some(w), Some(h)) if h > 0 => (w as f32 / h as f32) >= 1.55,
+        _ => false,
+    };
+    // Prefer 16:9 thumbnails around 300–720 px wide for sharp previews with tiny payloads.
     if let Some(t) = thumbs
         .iter()
-        .filter(|t| t.width.is_some_and(|w| (200..=640).contains(&w)))
-        .min_by_key(|t| t.width.unwrap_or(u32::MAX))
+        .filter(is_wide)
+        .filter(|t| t.width.is_some_and(|w| (300..=720).contains(&w)))
+        .max_by_key(|t| t.width.unwrap_or(0))
+    {
+        return Some(t.url.as_str());
+    }
+    if let Some(t) = thumbs
+        .iter()
+        .filter(is_wide)
+        .max_by_key(|t| t.width.unwrap_or(0))
     {
         return Some(t.url.as_str());
     }
     thumbs.last().map(|t| t.url.as_str())
+}
+
+fn crop_letterbox_16_9(img: &DynamicImage) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+    let aspect = w as f32 / h as f32;
+    // Standard 4:3 YouTube thumbnails (`480x360`, `120x90`) embed 16:9 content between black bars.
+    if (1.25..=1.45).contains(&aspect) {
+        let desired_h = ((w as f32) * 9.0 / 16.0).round() as u32;
+        if desired_h > 0 && desired_h < h {
+            let y_off = (h - desired_h) / 2;
+            return img.crop_imm(0, y_off, w, desired_h);
+        }
+    }
+    img.clone()
 }
 
 /// Downloads and decodes a thumbnail using `NetClient`'s SSRF-safe streaming policy.
@@ -179,5 +211,29 @@ mod tests {
         cache.insert(url.clone(), None);
         assert!(!cache.needs_fetch(&url));
         assert!(cache.get(&url).is_some());
+    }
+
+    #[test]
+    fn picks_16_9_thumbnail_and_crops_4_3_letterbox() {
+        let thumbs = vec![
+            mh_types::Thumbnail {
+                url: "https://i.ytimg.com/vi/x/hqdefault.jpg".to_string(),
+                width: Some(480),
+                height: Some(360),
+            },
+            mh_types::Thumbnail {
+                url: "https://i.ytimg.com/vi/x/mqdefault.jpg".to_string(),
+                width: Some(320),
+                height: Some(180),
+            },
+        ];
+        assert_eq!(
+            pick_thumbnail_url(&thumbs),
+            Some("https://i.ytimg.com/vi/x/mqdefault.jpg")
+        );
+        let box_img = DynamicImage::ImageRgba8(ImageBuffer::new(480, 360));
+        let cropped = crop_letterbox_16_9(&box_img);
+        assert_eq!(cropped.width(), 480);
+        assert_eq!(cropped.height(), 270);
     }
 }

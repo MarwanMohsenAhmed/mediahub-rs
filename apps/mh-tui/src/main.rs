@@ -1,6 +1,7 @@
 //! MediaHub-RS interactive Terminal UI (`mh-tui`) built on `ratatui` + `crossterm`.
 
 mod app;
+mod bidi;
 mod event;
 mod theme;
 mod thumbs;
@@ -370,7 +371,20 @@ fn handle_app_event(
             append,
             page,
         } => {
-            state.apply_search_page(query, append, page);
+            state.apply_search_page(query.clone(), append, page);
+            if state.search.raw_results.len() < state.search.fetch_target {
+                if let Some(cont) = state.search.continuation.clone() {
+                    state.search.loading = true;
+                    let opts = worker::build_search_options(
+                        state.search.sort.as_option(),
+                        state.search.upload_date.as_option(),
+                        state.search.kind.as_option(),
+                        state.search.duration.as_option(),
+                        Some(cont),
+                    );
+                    worker::spawn_search(Arc::clone(dispatcher), tx.clone(), query, opts, true);
+                }
+            }
         }
         AppEvent::BrowseDone {
             target,
@@ -425,6 +439,7 @@ fn submit_input(state: &mut AppState, dispatcher: &Arc<Dispatcher>, tx: &mpsc::S
         InputIntent::Search(query) => {
             state.search.loading = true;
             state.search.mode = FeedMode::Search;
+            state.search.fetch_target = state.settings.initial_search_limit;
             let opts = worker::build_search_options(
                 state.search.sort.as_option(),
                 state.search.upload_date.as_option(),
@@ -770,6 +785,7 @@ fn rerun_active_search(
         return;
     };
     state.search.loading = true;
+    state.search.fetch_target = state.settings.initial_search_limit;
     let opts = worker::build_search_options(
         state.search.sort.as_option(),
         state.search.upload_date.as_option(),
@@ -834,11 +850,11 @@ fn dispatch_mouse_action(
             state.search.sort = state.search.sort.cycle();
             state.search.apply_sort();
             state.input_mode = InputMode::Normal;
-            if state.search.sort == app::SortFilter::Views {
-                rerun_active_search(state, dispatcher, tx);
-            } else {
-                state.set_toast(format!("Sorted by {}", state.search.sort.label()));
-            }
+            state.set_toast(format!(
+                "Sorted {} result(s) by {}",
+                state.search.results.len(),
+                state.search.sort.label()
+            ));
         }
         MouseAction::CycleSearchUploadDate => {
             state.search.upload_date = state.search.upload_date.cycle();
@@ -1102,11 +1118,11 @@ fn handle_key(
             KeyCode::Char('s') => {
                 state.search.sort = state.search.sort.cycle();
                 state.search.apply_sort();
-                if state.search.sort == app::SortFilter::Views {
-                    rerun_active_search(state, dispatcher, tx);
-                } else {
-                    state.set_toast(format!("Sorted by {}", state.search.sort.label()));
-                }
+                state.set_toast(format!(
+                    "Sorted {} result(s) by {}",
+                    state.search.results.len(),
+                    state.search.sort.label()
+                ));
             }
             KeyCode::Char('u') => {
                 state.search.upload_date = state.search.upload_date.cycle();

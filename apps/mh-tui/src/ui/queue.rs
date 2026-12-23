@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{format_bytes, AppState, MouseAction, QueueStatus};
+use crate::bidi::shape_display;
 use crate::theme::Theme;
 
 pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
@@ -149,7 +150,13 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                     .fg(badge_color)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{} ", item.title), header_style),
+            Span::styled(
+                format!(
+                    "{} ",
+                    shape_display(&item.title, state.settings.arabic_shaping)
+                ),
+                header_style,
+            ),
             Span::styled(
                 format!("[{}]{right_meta}", item.spec.label),
                 theme.muted_style(),
